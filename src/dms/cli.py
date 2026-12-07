@@ -1,5 +1,6 @@
 import argparse
 import os
+import socket
 import sys
 
 from .config import AgentSettings, Settings, SettingsError
@@ -64,7 +65,20 @@ def main(argv=None) -> int:
         # 모듈 속성으로 호출한다 -- 테스트가 monkeypatch 로 배선을 스파이할 수
         # 있어야 하고, from-import 로 묶으면 그 시점에 이름이 고정돼 안 통한다.
         wiring.wire_reconnect_event(db, repos)
-        holder = f"controller-{os.getpid()}"
+        # 리스 holder 는 파드마다 달라야 한다(2026-12-07, stepper claim 기아 수정과 함께). 이미지 ENTRYPOINT·매니페스트
+        # command 가 exec 형식이라 모든 컨트롤러 파드가 PID 1 이다 -- 예전 controller-{pid} 는 어느 파드나 controller-1 이라
+        # (같은 holder 는 control.py 의 리스 갱신을 늘 통과한다), 롤아웃이 겹치는 동안(maxSurge 1) 두 파드가 같은 holder 로
+        # 리스를 함께 통과해 같은 루프(stepper 의 제출 포함)를 동시에 돌았다. k8s 파드의 hostname 은 파드 이름이다(컨트롤러는
+        # hostNetwork 가 아니다). 같은 파드 안의 컨테이너 재시작은 hostname·PID 1 이 그대로라 자기 리스를 곧바로 되찾는다
+        # (프로세스마다 난수를 붙이면 재시작마다 리스 만료까지 쉰다). 대가: 파드가 새로 만들어질 때마다(롤아웃·rollout restart·
+        # delete pod·축출) 새 파드는 각 루프에서 옛 파드의 마지막 리스(controller.run_all_once 의 max(interval×3, 30)s)가 만료될
+        # 때까지 skipped_lease 이고, 다시 시도하는 것도 그 루프 간격마다다(run_forever 의 next_due). 옛 PID 1 파드는 SIGTERM 을
+        # 무시해 유예 30s 동안 옛 코드로 계속 돈다 -- 실제 공백은 SIGKILL 뒤 최대 「리스 + 간격」: 기본값으로 리스 30s 루프
+        # (간격 ≤ 10s -- planner·stepper·batch-*·rollout-watcher) 약 35~40s, request-purge·build-watcher 약 1분, reconciler·
+        # artifact-base-check·batch-round-prune 약 2분, pod-gc 약 40분, retention 약 4시간(같은 holder 였던 예전에는 0 -- 대신
+        # 겹치는 동안 두 파드가 같은 루프를 돌았다). 데이터 영향은 없다(정리·갱신이 늦을 뿐). deploy/README.md §12e-3, 줄이는 방안은
+        # BACKLOG 「stepper claim 순환 후속」. 모듈 속성 호출이라 시험이 monkeypatch 로 바꿀 수 있다(from-import 금지).
+        holder = f"controller-{socket.gethostname()}-{os.getpid()}"
         identity_resolver = build_identity_resolver(settings)
         execution_adapter = build_execution_adapter(settings, repos)
         build_runner = build_build_runner(settings, repos)

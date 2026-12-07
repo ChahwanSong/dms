@@ -60,10 +60,14 @@ def test_archive_is_write_once(db):
 
 
 def test_archive_does_not_touch_updated_at(db):
-    # updated_at 은 클레임 순서(claim_steppable ORDER BY updated_at)와 GC 나이
+    # updated_at 은 클레임 순서(claim_steppable ORDER BY updated_at, job_id)와 GC 나이
     # (terminal_jobs_older_than)의 축이다. 박제가 시각을 앞으로 밀면 아직 진행
     # 중인 잡의 클레임 순서가 뒤로 밀리고 GC 가 늦어진다 -- mark_exec_submitted
-    # 와 같은 근거로 이 UPDATE 는 updated_at 을 건드리지 않는다.
+    # 와 같은 근거로 이 UPDATE 는 updated_at 을 건드리지 않는다. updated_at 을
+    # 미는(순서를 정하는) 쓰기는 전이와 그에 딸린 쓰기(set_phase_ref·set_preview·
+    # set_confirmed·set_artifact·배치 확인 도장), D2 보류·요약 지연 touch, 포화 틱
+    # claim 순환(2026-12-07 rotate_claimed)뿐이다. mark_exec_submitted·
+    # archive_diag_logs·set_worker_pool·record_sched_wait 같은 부수 쓰기는 끼어들지 않는다.
     repos = Repositories(db)
     _rid, jid = _job(repos, key="k-touch")
     before = repos.data_jobs.get_job(jid)["updated_at"]

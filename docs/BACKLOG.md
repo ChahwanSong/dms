@@ -389,6 +389,62 @@ host_root_missing. readonly 바깥값의 동료는 그대로 신선한 ready 만
   겹치고, k8s 공용 디렉터리 칸은 에이전트의 덮는 마운트(local·differs)로만 판정한다(「다른 노드와 다름」 differs 를 이 라인이 안 옮긴 것은
   §4 「API 자체 artifact base 점검 후속」).
 
+### stepper claim 순환 후속 — 2026-12-07
+
+CHANGELOG 「stepper claim 기아(선두 차단) 수정 — …」. 지금 동작은 `stepper` 모듈 docstring·`DataJobsRepository.claim_steppable`·
+`rotate_claimed` docstring·`docs/ARCHITECTURE.md` §4 불변식 「stepper claim 순환」. 운영 진단·롤아웃은 `deploy/README.md` §12e.
+
+- 🔍 **(i) planner `list_pending` LIMIT 50 의 같은 모양** — 매 틱 `plan_error` 를 내는 독 요청(상태를 바꾸지 않는다)이 50건 이상이면
+  commit_order 앞자리를 차지해 뒤 요청이 계획되지 않는다(`repositories/requests.py` `list_pending`, `planner.py`). 이번 증상의 원인은
+  아니다(배치 항목 요청은 Planned 까지 갔다). 현실성 낮음 — 재현 시험부터.
+- 🔍 **(ii) 고아 스윕 LIMIT 200 독 행** — `terminal_jobs_with_live_request`(`controller._stepper_step` 의 고아 스윕)는 매번 실패하는 독 행이
+  200건 이상이면 막힌다(현실성 낮음).
+- 🔧 **(iii) 데이터 경로 k8s 호출에 요청 타임아웃이 없다** — `execution_volcano` 의 create·get·delete·`read_pod_log` 에 `_request_timeout` 이
+  없고(롤아웃 경로만 `ROLLOUT_REQUEST_TIMEOUT_SECONDS`) `read_pod_log` 엔 tail·limit_bytes 도 없다(실패 종단 박제는 파드 최대 4개
+  `DIAG_MAX_ENTRIES` 의 로그 전체를 읽은 뒤 꼬리만 남긴다). hang 한 apiserver 연결 하나가 틱을 리스(30s)보다 길게 만들 수 있고, 순환은
+  무한 블록을 풀지 못한다 — claim 상한 10 을 올리지 않는 이유이기도 하다. 처방: 호출마다 요청 타임아웃 + 로그 tail/limit_bytes.
+- 🔍 **(iv) 리스 획득의 SELECT 뒤 무조건 UPDATE**(`ControlRepository.try_acquire_lease`) — holder 를 파드마다 다르게 한 뒤에도(2026-12-07)
+  동시 만료 순간 두 파드가 함께 획득할 창이 남는다. 처방 후보: PG `FOR UPDATE` 또는 조건부 UPDATE 영향 행 수.
+- 💡 **(iv-b) 파드 교체 때 간격이 긴 루프의 공백** — holder 를 파드마다 다르게 한 대가로(2026-12-07) 컨트롤러 파드가 새로 만들어지면
+  (롤아웃·rollout restart·delete pod·축출) 새 파드는 루프마다 죽은 옛 파드의 마지막 리스 `max(간격×3, 30)`s 가 끝날 때까지 기다린다 —
+  기본값으로 pod-gc 약 40분, retention 약 4시간, reconciler·artifact-base-check 약 2분(`deploy/README.md` §12e-3 표). 데이터 영향은 없다.
+  처방 후보: SIGTERM 처리기가 지금 루프를 끝낸 뒤 자기 holder 의 리스를 놓고(`expires_at = now`, holder 일치 조건부) 종료한다(PID 1 이라
+  지금은 신호를 무시한다 — 유예 30s 안에 끝나야 한다), 또는 인계용 리스 길이를 간격과 떼어 낸다(긴 간격 루프의 리스를 짧게 잡고 실행
+  시각은 DB 에 따로 둔다).
+- 🔍 **(v) `_defer_summary` 의 base 점검이 틱 시간 식 밖이다** — 첫 호출이 최대 10s(`artifact_base.CHECK_TIMEOUT_SECONDS`)라 「LDAP 예산
+  B + 3T = 25s」 식에 들지 않는다. 같은 틱에 LDAP 최악과 겹치면 실효 리스(≈29s)를 넘을 수 있다(기존 구멍, 순환과 무관).
+- 💡 **(vi) 규모(steppable N ≥ 수백)** — 스윕 = ⌈N/10⌉ 틱이라 N=300 이면 150초, N=2000 이면 약 17분이다. 먼저 계측: steppable N·스윕 길이
+  (대시보드)와 stderr 느린 틱 줄의 제출 수(결과 값이 종착 상태 문자열이라 제출을 구분하려면 어댑터 계측이 필요하다). 임계를 넘으면 셋 중
+  하나 — 시간 상자형 다중 청크(남은 청크가 폴링뿐이고 경과 < 2s·LDAP 미사용이면 한 번 더 claim), 레인 분리(Pending 예약 k칸 + 나머지, 두
+  레인 모두 순환), 일괄 LIST 폴링(어댑터 인터페이스 변경). **규모에서는 벽시계 창의 재시도 횟수가 스윕에 반비례한다**: 창 안 재시도 =
+  창 / 방문 간격이다. `stepper.SUMMARY_DEFER_MAX_SECONDS`(20분, 요약 확정 지연)는 비포화면 약 240번 다시 읽지만 N 이 대략 2400 을 넘으면
+  둘째 방문에 이미 만료된다(상수 주석에 적었다). D2 재시도(간격 ≥ 60s × 3회)는 하한 간격이라 스윕이 길면 소진까지 더 걸릴 뿐이다. 수정
+  전에는 그런 잡이 아예 방문되지 않았으니 회귀는 아니다 — 스윕 길이 계측을 들일 때 창을 함께 줄이거나(방문 횟수 기준으로 바꾸거나) 본다.
+- 💡 **(vii) 수화 불가 행의 종단 처리** — 지금은 건너뛰고 보고(`claim_row_unreadable`)만 한다. phase_refs 를 못 읽으면 ref 로 k8s 정리를
+  할 수 없어 종단은 운영자 몫이다. **취소 경로도 깨진 행을 못 읽는다** — `cancel_request` 의 첫 읽기 `data_jobs.list_jobs` 가 같은
+  `_hydrate` 라 JSONDecodeError → 500, 요청 삭제는 비종단 잡이라 `request_not_deletable`·`request_job_active`. 그래서 지금 런북
+  (`deploy/README.md` §12e)은 「SQL 로 JSON 칸을 고친 뒤(필요하면) 취소」 하나다. fail-closed 종단 + 라벨 회수(`dms.io/job-id`)로 바꾸려면
+  새 사유 코드(양쪽 등록)와 「DB 손상 → 종단」 결정이 필요하다(취소가 깨진 행을 견디게 바꾸면 런북도 같이).
+- 📝 **(viii) 포화 구간 updated_at 의미 이원화** — steppable N ≥ 10 이면 비종단 updated_at 은 「마지막 변화 또는 마지막 claim」이다(진단
+  규칙 `deploy/README.md` §12e-1). 진단에 「마지막 변화」가 꼭 필요해지면 polled_at 분리(스키마 변경 — CREATE TABLE + `_ensure_columns` +
+  `_ROW_COLUMNS_SANS_DIAG` + 인덱스)를 다시 검토한다.
+- 🔍 **미래 시각 행·시계 스큐**(수정 전도 같음 — 회귀 아님) — 순환은 컨트롤러 시계(`utc_now_iso`)를 찍고 `updated_at < :now` 가드로 미래 행을
+  당기지 않으므로, updated_at 이 컨트롤러 now 보다 뒤인 steppable 행(시계가 앞선 API 파드의 전이 — `set_job_state` 는 호출 프로세스 시계;
+  DB 직접 쓰기)은 포화가 이어지는 동안 갓 순환된 행들 뒤에 선다. 상한이 시계 스큐만큼 늘고, 먼 미래 값이면 무기한이다(문서화:
+  `rotate_claimed` docstring·ARCHITECTURE 「stepper claim 순환」·§12e — 운영자가 고친다). 컨트롤러 시계가 앞으로 튀었다 돌아오면 그 사이
+  순환된 행이 미래 시각을 받아 시계가 따라잡을 때까지 맨 뒤에 묶인다. 근본 처방 후보: claim 정렬 키를 `CASE WHEN updated_at > :now THEN ''
+  ELSE updated_at END, job_id` 로 바꿔 미래 행을 가장 오래된 것으로 접고, 순환 가드를 steppable 행에 한해 `updated_at <> :now` 로(종단 행은
+  상태 가드가 계속 막아 종단 시각 단조성 유지). claim 이 :now 를 받아야 하고 시각을 뒤로 돌리는 첫 쓰기가 된다. 시계 스큐가 실제로
+  관측되면 한다.
+- 📝 **대시보드 근사 오차 문구가 포화 구간을 반영하지 않는다**(기존 부정확성) — `frontend/src/features/dashboard/JobStatsSection.tsx` 의
+  「스테퍼 틱 오차 ±10초」·「스테퍼 틱 5초 오차」(`lib/types.ts` 주석도)는 첫 RUNNING 관측·종단 감지가 매 틱이라고 가정한다. steppable
+  N ≥ 10 이면 한 방문 = ⌈N/10⌉ 틱이라 오차가 ⌈N/10⌉×5s 단위로 는다(백엔드 `metrics.py` 주석은 「스테퍼 방문 ±2회」로 고쳤다). 수정 전에는
+  포화 시 오차가 무한이었으니 악화는 아니다 — 프런트는 이번에 바꾸지 않았다.
+- 🔍 **라이브 실증** — 아직(다음 dms 태그 — dms 이미지만, 에이전트·잡 이미지 무변경): 테스트베드에서 장기 폴링 잡 10건 이상 + 늦은
+  Pending 을 만들어 Pending 이 ⌈N/10⌉+1 틱 안에 제출되는지, 컨트롤러 롤아웃 중 새 파드가 `skipped_lease` 로 기다렸다 인계하는지(두 파드가
+  같은 루프를 함께 돌지 않는지 — `component_leases.holder` 가 `controller-<파드 이름>-1`), 이벤트 `stepper_rotation_failed`·
+  `claim_row_unreadable` 이 0 인지.
+
 ## 2. 의도적 보류 (결정 — "미구현"이 아님)
 
 - ⏸ **회원가입 메일 인증** — 더미(email 기록만, 검증 없음, `routes_auth.py::signup`).
@@ -468,9 +524,9 @@ host_root_missing. readonly 바깥값의 동료는 그대로 신선한 ready 만
   - 릴리스 실패 사유에 API 시작 게이트 정보: 게이트에 막힌 새 파드는 Running·unready 라 `rollout_failed:ProgressDeadlineExceeded…`
     만 남는다. rollout_watcher 가 `api_base_checks` 의 신선·waiting 행(「새 파드 X(노드 Y): 아티팩트 경로 점검 실패 — 사유」)을 덧붙이는
     것은 사유 문자열 형식(200자 절단·포탈 prefix 번역)과 맞물려 이번엔 뺐다 — 관리 화면의 API 파드 목록이 그 사실을 보인다.
-  - 지연 중 잡이 클레임 앞자리를 차지한다: 요약을 미룬 잡은 폴링 중 실행 잡처럼 `updated_at` 을 갱신하지 않아 `claim_steppable`(10건)
-    앞에 선다 — 컨트롤러 쪽 base 장애 동안 끝난 잡이 10건을 넘으면 다른 잡의 진행이 최대 상한(20분)까지 늦을 수 있다(장시간 실행 잡
-    10건과 같은 기존 성질).
+  - ✅ (해소) 지연 중 잡이 클레임 앞자리를 차지한다: 요약을 미루는 잡은 2026-11-23 리뷰 뒤 `data_jobs.touch` 로 큐 뒤로 가고, 「장시간
+    실행 잡 10건과 같은 기존 성질」(일반 폴링 선두 차단)은 2026-12-07 포화 틱 claim 순환이 닫았다(§1 「stepper claim 순환 후속 —
+    2026-12-07」). 남은 것은 규모에서 지연 창 안 재시도 횟수가 스윕에 반비례한다는 점뿐이다(그 절 (vi)).
 
 - 📝 **파일 크기 분포에 구간별 용량이 없다**(2026-10-21, d183). dscan(포크 1b93d54)의 `file_size_histogram` 은 구간별 **개수**만
   쓴다(시간 히스토그램만 bytes). 그래서 사용량 화면은 개수·비중만 보인다 — 「1 GiB 넘는 파일이 용량의 몇 %」는 못 말한다. 해법:

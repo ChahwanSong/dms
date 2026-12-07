@@ -97,3 +97,33 @@ def test_controller_once_wires_the_reconnect_event_hook(tmp_path, monkeypatch):
                         lambda db, repos: wired.append(real(db, repos)))
     assert main(["controller", "--once"]) == 0
     assert len(wired) == 1
+
+
+def test_controller_lease_holder_is_unique_per_pod(tmp_path, monkeypatch, capsys):
+    # 2026-12-07(stepper claim 기아 수정과 함께): holder 가 controller-{pid} 이면 이미지 ENTRYPOINT·매니페스트 command 가
+    # exec 형식이라 모든 컨트롤러 파드가 PID 1 -- controller-1 로 같다. 롤아웃이 겹치는 동안(maxSurge 1) 두 파드가 같은
+    # holder 로 리스를 함께 통과해 같은 루프(stepper 의 제출 포함)를 동시에 돈다. holder 는 파드(hostname = 파드 이름)마다
+    # 달라야 한다. 같은 파드 안의 컨테이너 재시작(hostname·PID 1 그대로)은 자기 리스를 곧바로 되찾는다.
+    # (dms.cli 가 쓰는 socket·os 모듈 객체를 그대로 바꾼다 -- 수정 전 cli 에는 socket 이름이 없어도 시험은 import 된다.)
+    import os
+    import socket
+    url = f"sqlite:///{tmp_path}/c.db"
+    monkeypatch.setenv("DMS_DATABASE_URL", url)
+    monkeypatch.setenv("DMS_SHARED_TOKEN", "t")
+    monkeypatch.setenv("DMS_ADMIN_TOKEN", "a")
+    monkeypatch.setenv("DMS_SESSION_SECRET", "s")
+    assert main(["migrate"]) == 0
+    monkeypatch.setattr(os, "getpid", lambda: 1)
+    monkeypatch.setattr(socket, "gethostname", lambda: "pod-a")
+    capsys.readouterr()
+    assert main(["controller", "--once"]) == 0
+    assert "job-stepper=ok" in capsys.readouterr().out.split()
+    monkeypatch.setattr(socket, "gethostname", lambda: "pod-b")          # 롤아웃이 겹친 새 파드(PID 도 1)
+    assert main(["controller", "--once"]) == 0
+    assert "job-stepper=skipped_lease" in capsys.readouterr().out.split()
+    monkeypatch.setattr(socket, "gethostname", lambda: "pod-a")          # 같은 파드의 컨테이너 재시작
+    assert main(["controller", "--once"]) == 0
+    assert "job-stepper=ok" in capsys.readouterr().out.split()
+    holder = Database.connect(url).query_one(
+        "SELECT holder FROM component_leases WHERE component = 'loop:job-stepper'")["holder"]
+    assert holder == "controller-pod-a-1"

@@ -44,9 +44,10 @@ _DRIVEN_BATCH_STATES = ("PreviewReady", "Previewing", "Running")
 # 계획 유예·오류 이벤트(planner._record_defer_event · run_once 의 plan_error) -- 요청이 Pending 에 머무는 이유를 남기는 유일한
 # 흔적이다. 고르는 것은 요청마다 가장 최근 하나(MAX(id)).
 _PLANNING_NOTE_EVENTS = ("awaiting_requested_nodes", "identity_propagating", "plan_error")
-# 「지금 상태에 들어온 시각」. updated_at 은 상태 밖의 쓰기(set_phase_ref·LDAP 보류 touch·배치 확인 도장)로도 움직여 대기
-# 시작점이 될 수 없다 -- 그 상태로의 마지막 전이 시각이 정답이다(Executing 의 실행 제출 자기 전이도 그대로 따른다:
-# 「실행 중」의 나이는 실행 vcjob 제출부터다). 전이 행이 없는 행(직접 INSERT·옛 데이터)만 updated_at 으로 접는다.
+# 「지금 상태에 들어온 시각」. updated_at 은 상태 밖의 쓰기(set_phase_ref·set_preview·set_confirmed·set_artifact·배치 확인
+# 도장·touch(LDAP 보류·요약 확정 지연)·포화 틱 claim 순환 -- 2026-12-07 stepper.run_once)로도 움직여 대기 시작점이 될 수
+# 없다 -- 그 상태로의 마지막 전이 시각이 정답이다(Executing 의 실행 제출 자기 전이도 그대로 따른다: 「실행 중」의 나이는
+# 실행 vcjob 제출부터다). 전이 행이 없는 행(직접 INSERT·옛 데이터)만 updated_at 으로 접는다.
 # idx_transitions_entity (entity_kind, entity_id, id) 가 잡마다의 탐색을 인덱스 범위로 만든다.
 _ENTERED_AT = """COALESCE((SELECT MAX(t.at) FROM state_transitions t
                            WHERE t.entity_kind = 'data_job' AND t.entity_id = j.job_id
@@ -179,8 +180,10 @@ class MetricsRepository:
 
         # 실행시간(슬라이스 31, 방법 A: 스키마 무변경 파생 계산):
         #   epoch(updated_at) - epoch(exec_submitted_at) - sched_wait_seconds
-        # = 첫 RUNNING 관측 -> 종단의 근사(오차는 스테퍼 틱 ±2회 -- sched_wait 의
-        # "근사" 규약과 동일). duration 과 같은 이유로 앱측에서 뺀다(시각 차의
+        # = 첫 RUNNING 관측 -> 종단의 근사(오차는 스테퍼 방문 ±2회 -- sched_wait 의
+        # "근사" 규약과 동일. steppable 잡이 claim 상한(10) 이상인 포화 구간이면
+        # 한 방문 = ⌈N/10⌉ 틱이다 -- 2026-12-07 claim 순환; 비포화면 매 틱).
+        # duration 과 같은 이유로 앱측에서 뺀다(시각 차의
         # SQL 이식성 없음). 종단 & 두 재료 NOT NULL 인 행만 표본이다 -- 비종단은
         # "아직 실행 중"이지 표본도 제외도 아니다(duration 의 종단 한정과 같은 규칙).
         exec_rows = self._db.query(

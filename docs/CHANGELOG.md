@@ -95,6 +95,116 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
   10.10.10.11~15. 실 Chrome: 컨트롤 상태 화면 힌트 문구 동일 + 「권장 값 채우기」로
   입력이 그 목록으로 채워짐(캡처 d126-no-proxy-hint.png).
 
+### ✅ stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리·리스 holder 파드 고유화 — **구현**(2026-12-07, dms-ssc, 배포 전)
+
+운영 사고(2026-12-07, dms-ssc): 배치 sync 자식이 몇 시간째 Pending 이었다. 같은 결함의 dms-k8s 이식은 그 라인 6ea892f4·fd187067(같은
+날 구현·라이브 실증)이고, 이 항목은 ssc 코드(LDAP 예산·2패스·리스 holder 가 다르다) 기준 설계 최종판으로 옮긴 것이다. 태그는 사용자가
+빌드할 때 채운다.
+
+- **증상**: 배치 sync 12건 + scan 14건(Pending 26)이 몇 시간째 Pending — vcjob·PodGroup·파드 0, Pending 잡의 `updated_at` = 생성 시각
+  그대로(한 번도 집히지 않음), Pending→* 전이 0, 로그에 예외·느린 틱 경고 없음. 같은 시각 scan Running 10건(updated_at 이 Pending 보다 모두
+  앞섬)이 돌았고 Running→Succeeded 는 틱당 1건씩 이어졌다(줄 밖에 숨어 있던 **이미 끝난** 잡이 한 자리씩 드러나는 모양).
+- **근본 원인**: `data_jobs.claim_steppable` 은 비종단 다섯 상태를 `ORDER BY updated_at LIMIT 10` 으로 집는데(동률 키 없음), 상태 그대로인
+  폴링(파드·vcjob PENDING/RUNNING)·step_error·「다음 틱 재시도」는 `updated_at` 을 쓰지 않는다. 오래 도는 잡이 10건 이상이면 그 10건이 매 틱
+  앞자리를 다시 차지한다 → ① **제출 기아**(뒤의 Pending·막 확인된 Executing·Preflight 후속 제출 — 대기가 앞쪽 잡의 수행 시간에 묶여
+  무기한), ② **완료 감지 지연**(11번째 이후 폴링 잡 — 숨은 채 vcjob TTL 24h 를 넘기면 GC 뒤 `execution_failed` 거짓 실패; 감지 안 된 완료가
+  배치 슬롯을 쥐어 새 자식도 멈춘다), ③ **독 행**(매 틱 step_error 행은 한 자리 영구 점유, JSON 이 깨진 행은 claim 의 `_hydrate` 가 예외를
+  던져 **stepper 전체**가 매 틱 멈춘다). 기존 D2 보류 touch·요약 확정 지연 touch 는 증상별 처방이라 일반 폴링을 덮지 못했다. 같은 근에서
+  **리스 holder `controller-{pid}`** 가 모든 컨트롤러 파드에서 `controller-1`(exec 형식 ENTRYPOINT·command → PID 1)이라, 롤아웃이 겹치는
+  동안(maxSurge 1) 두 파드가 같은 holder 로 리스를 함께 통과해 같은 루프를 동시에 돌았다. 다른 컴포넌트(batch_orchestrator·planner·
+  고아 스윕·batch_scheduler·request_purges·pod_gc·제출 게이트)는 이번 원인이 아니다(planner LIMIT 50·고아 스윕 LIMIT 200 의 잠재 위험은
+  BACKLOG).
+- **택한 설계**: ① **포화 틱 claim 순환** — `run_once` 가 claim 직후(스텝 전) 집힌 행 + 수화 불가 행 = 10 이면 그 잡 전부를
+  `DataJobsRepository.rotate_claimed` 한 문장으로 `updated_at = now`(steppable 상태·`updated_at < now` 조건부, 전이·사유 코드 없음, PG 는 하위
+  질의 `ORDER BY job_id FOR UPDATE SKIP LOCKED` — 잠금을 기다리지 않는다) → steppable 잡(ConfirmPending 제외) N 건이면 모두 ⌈N/10⌉(+1 동률)
+  틱 안에 한 번 스텝된다(DB 영속 라운드로빈, 스키마 변경 없음). 비포화 틱(N < 10)은 쓰기 0 — 동작·쓰기·updated_at 의미가 종전과 같다.
+  ② **동률 키 job_id**(1초 해상도 — 순환된 행끼리는 늘 같은 초). ③ **claim 행 단위 수화 격리** — 깨진 JSON 행은 건너뛰고
+  `claim_row_unreadable`(그 요청에, 같은 잡 10분 감속)로 보고하고 포화 판정·순환에 넣는다(`active_worker_pools` 선례). 순환 실패는 스텝을 막지
+  않고 `stepper_rotation_failed`(10분 감속), 진단 기록(`claim_row_unreadable`·`stepper_rotation_failed`·1패스와 2패스의 `step_error`)의 실패도 try 로 격리
+  (dms-k8s fd187067 리뷰 후속과 같다 — 진단 실패가 그 틱의 나머지 스텝·2패스를 끊으면 포화 틱엔 한 스윕을 통째로 잃는다). 느린 틱 stderr 줄에
+  `claimed=`·`saturated=` 를 더했다. ④ **리스 holder = `controller-<hostname>-<pid>`**(k8s hostname = 파드 이름 — 같은 파드 재시작은 리스를
+  곧바로 되찾는다). **그대로 둔 것**: 2패스·D1·D2(제출 LDAP 는 1패스, 큐 대기 LDAP 는 2패스 — 「틱의 첫 LDAP 사용 = 계수되는 제출 시도」
+  유지; claim 집합 안에서는 여전히 폴링 잡이 제출 잡보다 앞에 올 수 있어 2패스가 필요하다), D2 보류 touch·요약 지연 touch(비포화 틱의 순서
+  장치이자 결정 지점 표기 — 주석만), 확인 게이트(confirm_gated·배치 도장·회차 CAS·자동 확인·단건 사람 확인), per_node_limit·재클램프·drain
+  (drain 이 claim·순환보다 먼저), limit 10, 스키마·사유 코드·프런트.
+- **기각한 대안**: (a) 제출/폴링 분리 claim — 「제출 대상」을 상태로 가를 수 없고(Preflight 성공 감지 = 같은 스텝의 제출, Executing 에 제출·
+  폴링 혼재) 폴링 쪽 r > k 의 완료 감지가 여전히 무기한. (b) 상태별 쿼터 — 상태 **안**에서는 가장 오래된 몇 건만 반복(Running 25건이면 감지가
+  지금보다 나빠진다). (c) `polled_at` 컬럼 — 의미는 깨끗하지만 스키마 변경(CREATE TABLE + `_ensure_columns` + `_ROW_COLUMNS_SANS_DIAG` + 인덱스)이
+  필요하고, 포화 조건 순환의 의미 변화는 포화 구간에 한정되고 소비자 감사로 깨지는 곳이 0이다. (d) 프로세스 메모리 커서 — 재시작·리스 이동에
+  리셋되고 시험 사이에 샌다(상한도 1틱 나쁘다). (e) limit 상향 — 어떤 유한 L 이든 장기 잡이 L 건이면 같은 사고이고 틱 시간이 L 에 선형
+  (L=20 이면 느린 apiserver 에서 25 + 9 = 34s > 실효 리스 29s → 리스 탈취·동시 실행). 그 밖에 일괄 LIST 폴링·레인 분리는 규모 대책으로
+  BACKLOG. 무조건 순환(설계 v1)은 비포화에서도 쓰기·의미 변화만 낳아 포화 조건으로 좁혔다.
+- **N 별 상한**(포화일 때 — 비포화 N < 10 이면 모든 잡이 매 틱 5s):
+
+  | steppable N | 스윕 ⌈N/10⌉ 틱 | 픽업·완료 감지 상한(+1 동률) | 앞쪽 10건 폴링 간격(전 → 후) |
+  |---|---|---|---|
+  | 9 | 1(비포화) | 5s | 5s → 5s |
+  | 16 | 2 | ≤ 15s | 5s → 10s |
+  | 25 | 3 | ≤ 20s | 5s → 15s |
+  | **36(이번 운영: Running 10 + Pending 26)** | **4** | **≤ 25s** | **5s → 20s** |
+  | 64(배치 max_concurrency 상한 하나) | 7 | ≤ 40s | 5s → 35s |
+  | 300 | 30 | ≤ 155s | 5s → 150s |
+  | 2000 | 200 | ≤ 1005s(≈17분) | 5s → 1000s |
+
+  수정 전에는 앞쪽 10건만 5s 마다, 나머지는 **무기한**(운영: 수 시간~21시간)이었다. 앞쪽 10건 기준으로는 후퇴지만 L 스텝/틱 예산 아래 균등
+  공정성의 최적이 스윕 간격이다. 전이마다 큐 뒤로 가므로 파이프라인 한 단계(sync 미리보기 3방문·실행 3방문·scan 3방문)는 방문마다 최대 한
+  스윕을 더한다. sched_wait·실행시간 측정 오차도 「틱 ±2회」에서 「방문 ±2회」가 됐다(`metrics.py` 주석). vcjob TTL 24h 는 N=2000 의
+  스윕(≈17분)보다 훨씬 길어 거짓 실패가 생기지 않는다.
+- **틱 시간 영향**: 한 틱 최대 스텝 수(10)와 스텝 하나의 모양이 그대로라 **최악 포락선은 같다**. 더하는 것은 포화 틱의 UPDATE 1문장(PG16
+  실측 0.40~0.52ms, 종단 200k + 비종단 36)과 claim 동률 키(0.10 → 0.11ms)뿐이다. 정직하게 적으면: 문서화된 「LDAP 예산 B + 3T = 25s < 리스
+  30s」는 비 LDAP 일을 0 으로 본 식이고, 실효 리스는 초 절사로 ≈29s, 느린 apiserver 의 제출 10건 틱이면 25 + 10 × 0.45 = 29.5s > 29s 다 —
+  **이 구멍은 수정 전부터 있었다**(Pending 10건이 맨 앞인 틱은 늘 가능). 그래서 limit 10 은 역사적 값으로 두고 올리지 않는다. 분포는 바뀐다:
+  기아 상태의 틱은 폴링뿐이라 쌌고(≈0.1s), 풀리는 동안은 제출이 섞인 틱이 연달아 온다(평시 0.6~1.1s, 느림 최대 4.5s — 「원래 했어야 할 일」).
+  이번 경로(배치 자식·root)는 LDAP 를 쓰지 않는다. 큐 대기 잡의 2패스 재확인은 「앞 10자리면 매 틱」에서 「스윕마다 한 번」으로 줄어 LDAP
+  부하가 준다. 순환 쓰기는 포화 구간 최대 2행/s(인덱스 셋이라 HOT 아님), 비포화 0. 컨트롤러 단일 커넥션 RLock 점유도 그 문장 하나, API 는
+  별도 커넥션이라 영향 없음.
+- **updated_at 진단 의미 변화**: 비종단 steppable 잡의 `updated_at` 은 비포화 구간(N < 10)에서 종전대로 「마지막 변화」, 포화 구간(N ≥ 10)
+  에서 「마지막 변화 또는 마지막 claim」이다(종단 잡은 종단 시각 그대로). 상태 진입 시각은 `state_transitions`(`metrics._ENTERED_AT`). 「Pending
+  의 updated_at = 생성 시각이고 step_error 없음 → 한 번도 안 집힘」은 두 구간 모두에서 맞고, 「폴링 잡 updated_at 이 오래됨 = 안 닿음」은 포화
+  구간에서만 맞는다 — 새 진단식: N ≥ 10 인데 `now − updated_at` > (⌈N/10⌉ + 1) × 6s + 10s 인 steppable 잡이 있으면 stepper 가 닿지 못하는
+  것이다(실효 틱 5~6초 — 패스마다 1초 쉼·초 절사; 포화가 한 스윕 넘게 이어지고 컨트롤러 인계 뒤 ⌈N/10⌉ + 1 틱 지난 뒤에만 —
+  `deploy/README.md` §12e-1). 단서: 순환은 컨트롤러 시계를 찍어 상한이 쓰는 프로세스 사이 시계 스큐만큼 늘고, now 보다 미래인 updated_at 은
+  포화 동안 집히지 않는다(수정 전도 같음 — BACKLOG).
+- **시험**: 새 `tests/test_stepper_claim_rotation.py`(기아 재현 — Running 10·25 + 늦은 scan·sync Pending, 뒤쪽 완료 감지 25-20·12-11, step_error
+  독 행, 포화 틱 순환 계약(전이 없음), 비포화 쓰기 0 가드, 깨진 행 건너뜀·보고·순환, 깨진 행 둘의 잡별 감속, 순환 실패 감속, 진단 기록 실패가 틱·2패스를 끊지 않음, 순환이
+  닿은 제출이 그 틱의 첫 LDAP 사용(D2 의미 보존)), `tests/test_repo_data_jobs_stepper.py`(동률 키, `rotate_claimed` 조건 — 종단·ConfirmPending·
+  미래 시각·없는 id·빈 목록 SQL 0, PG·sqlite SQL 모양, 깨진 행 보고), `tests/test_cli.py`(holder 파드 고유 — pod-a 통과·pod-b skipped_lease·
+  같은 파드 재시작 즉시 재획득). 기존 touch 시험 넷(D2 보류 셋·요약 지연 하나)은 잡 1~2건(비포화)이라 순환 없이 touch 를 계속 고정한다.
+  `tests/test_repo_diag_logs.py` 는 주석만(순서를 정하는 쓰기 목록).
+- 검증: 새 시험 29건(claim 순환 23·저장소 5·cli 1). 대상 6파일(claim 순환·저장소 stepper·cli·diag_logs·보조 그룹·요약 지연) 124건을
+  수정 전 src(5f8a39ce)에서 돌리면 **27 실패**(새 시험 중 가드 2건 `unsaturated_tick_writes_nothing`·`drain_skips_claim_and_rotation` 만
+  통과 — 기아 재현·순환 계약·깨진 행(잡별 감속 포함)·순환 실패·진단 격리·느린 틱 줄·LDAP 2패스 맞물림·동률 키·SQL 모양·holder 가 모두 빨강), 수정 뒤
+  **124 passed**. 변이 14종(포화 순환 제거·매 틱 무조건 순환·동률 키 제거·순환 SKIP LOCKED 제거·수화 격리 제거·`updated_at < now` 제거·
+  state 가드 제거·수화 불가 행을 포화/순환에서 뺌·step_error 기록 try 제거·D2 touch 제거·요약 지연 touch 제거·holder `controller-{pid}`·
+  순환을 스텝 뒤로·`claim_row_unreadable` 감속 키에서 job_id 제거 — 리뷰가 찾은 생존 변이, `unreadable_rows_are_throttled_per_job` 을
+  더해 잡았다) + 덤(`_rotate`·`_note_unreadable` 기록 try 제거, 2패스 step_error 기록 try 제거 — `queued_recheck_step_error_event_failure_does_not_abort_the_pass`) 모두 시험 1건 이상 빨강 — 살아남은 변이 0. 흔들림: claim 순환·저장소·
+  보조 그룹·요약 지연·배치 orchestrator(scan·sync) 124건 3회 연속 통과(잡별 감속 시험 추가 전). 실 PostgreSQL 16.15 일회용 클러스터(저장소 `migrate`, psycopg
+  3.3.6): 36건(Running 10 + Pending 26, 그중 13건 같은 초)의 claim 이 (updated_at, job_id) 순, claim+순환 4회(⌈36/10⌉)에 36건 전부,
+  다른 커넥션이 `FOR UPDATE` 로 쥔 행은 건너뛰고 나머지 9행을 0.4ms 에 밀었다(같은 상황의 평범한 UPDATE 는 statement_timeout 1s 로
+  끊김), 다른 커넥션이 취소한 행·ConfirmPending 행은 그대로(8행), JSON 이 깨진 행은 `unreadable` 로 보고하고 순환 대상에는 든다(10행).
+  백엔드 전체 4630 passed, 38 skipped(실패 0).
+- **문서**: ARCHITECTURE §4 새 불변식 「stepper claim 순환」(틱 시간 정직 계산·updated_at 의 뜻·미는 쓰기 목록)·흐름도(+ sync/rm 실행 단계도
+  Executing 유지 — Running 은 scan 전용, 드리프트)·리스 규약에 holder 모양·모듈 표·보조 그룹 2패스 괄호·repositories 목록·결합점,
+  `deploy/README.md` 새 §12e 「stepper 큐 진단·컨트롤러 롤아웃」, BACKLOG 「stepper claim 순환 후속 — 2026-12-07」 + 요약 지연 claim 자리 항목
+  해소 표기, `metrics.py`·`stepper.py`·`data_jobs.py`·`cli.py` 주석.
+- **운영 주의**: ① **컨트롤러 롤아웃** — holder 가 첫 롤아웃부터 옛 파드(`controller-1`)와 새 파드(`controller-<파드>-1`) 사이에 달라, 새
+  파드는 루프마다 옛 파드의 마지막 리스(`max(간격×3, 30)`s)가 만료될 때까지 `skipped_lease` 이고 재시도는 그 루프 간격마다다. 옛 PID 1
+  파드는 SIGTERM 을 무시해 유예 30s 를 (옛 코드로) 더 돈 뒤 SIGKILL — 그 뒤 **루프별 공백은 최대 「리스 + 간격」**: 기본값으로 리스 30s
+  루프(planner·stepper·batch-*·rollout-watcher) 약 35~40초(새 코드 인계는 SIGTERM 뒤 약 60초), request-purge·build-watcher 약 1분,
+  reconciler·artifact-base-check·batch-round-prune 약 2분, **pod-gc 약 40분, retention 약 4시간**(같은 holder 였던 예전에는 0). 데이터
+  영향 없음 — 릴리스 직후 pod-gc·retention 이 안 도는 것은 정상이다. 같은 공백은 컨트롤러 파드를 새로 만드는 모든 경우(rollout restart·
+  delete pod·축출)에 생긴다(`deploy/README.md` §12e-3, 줄이는 방안은 BACKLOG). 대신 겹치는 동안 두 컨트롤러가 같은 루프를 함께 도는
+  일이 없어진다. drain 절차는 필수가 아니다. ② **릴리스 후 첫 틱들**(운영 스냅숏 N 36, stepper 인계(SIGTERM 뒤 약 60초) 뒤): 1틱 Running 10건이 집혀 큐 뒤로(숨은
+  완료 감지 시작), 2틱 가장 오래된 Pending 10건(scan)이 preflight 제출, 3틱 나머지 scan 4 + sync 6(같은 초 → job_id 순), 4틱 sync 6 + 순환된
+  Running 4 — **Pending 26건 전부가 약 4틱(≈20초) 안에** 제출된다. ③ **Pending 26 폭주 부하**: preflight 파드 create 틱당 ≤ 10, 15~20초에
+  26건(nsync 면 잡당 2파드) — preflight 파드는 CPU 요청이 없다. 그 뒤 실행·미리보기 vcjob 이 워커 CPU 요청과 함께 제출되고 `per_node_limit`
+  은 정적 allocatable 기준이라 실제 경합은 Volcano gang 큐가 받는다(PodGroup Pending 이 일시적으로 느는 것은 정상). 배치는 자기
+  `max_concurrency` 만큼만, 미리보기 뒤엔 사람 확인(또는 켜 둔 자동 확인). 배치 자식은 root 라 LDAP 0. ④ 숨어 있던 완료의 vcjob 이 TTL 로
+  이미 지워졌다면 `execution_failed` 로 기록된다(새 피해가 아니라 이미 난 피해가 드러남 — 릴리스 전 Running 잡의 vcjob 존재 대조로 셀 수
+  있다). ⑤ 관측점: 큐 현황 「픽업」 단계가 약 20초 안에 빠짐, `Pending→Preflight`(actor stepper) 전이, 이벤트 `stepper_rotation_failed`·
+  `claim_row_unreadable` 0(뒤가 나면 취소·삭제가 아니라 SQL 로 그 JSON 칸을 먼저 고친다 — 취소 라우트도 같은 수화라 500, 요청 삭제는 비종단
+  거부), 느린 틱 줄은 평소 0. ⑥ 스키마 변경이 없어 옛 이미지로 되돌려도 DB 는 안전하다(기아만 돌아온다).
+
 ### ✅ 마운트 현황 — 「어디에도 안 붙은 열」 흔적 넓히기(한 노드 장애가 퍼지지 않게)·writable 없는 정상 칸 = 정상·아티팩트 경로 읽기 전용은 늘 문제 — **완료·실증**(2026-11-27, d208, dms-ssc)
 
 dms-k8s 세션이 d207 이식 리뷰에서 찾은 퍼짐(사용자 경유 전달)과 두 라인 의미 차이 둘을 dms-k8s 210cd166 에 맞췄다(f1b4f25).

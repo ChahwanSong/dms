@@ -496,7 +496,29 @@ class DataJobsRepository:
 
     _STEPPABLE_STATES = ("Pending", "Preflight", "PreviewRunning", "Executing", "Running")
 
-    def claim_steppable(self, *, limit: int = 10):
+    def claim_steppable(self, *, limit: int = 10, unreadable: "list | None" = None):
+        """stepper 한 틱이 스텝할 비종단 잡(_STEPPABLE_STATES -- ConfirmPending 은 확인 게이트라 들지 않는다)을
+        (updated_at, job_id) 순 최대 limit 건. **순수 읽기**다 -- 큐 순환(rotate_claimed)은 호출자 stepper.run_once 가
+        포화 틱에만 한다(2026-12-07 claim 기아 운영 사고: 배치 sync 자식이 몇 시간째 Pending·제출 0. 상태 그대로인 폴링·
+        step_error 는 updated_at 을 쓰지 않아, 오래 도는 잡이 limit 건 이상이면 그 잡들이 매 틱 앞자리를 다시 차지해 뒤의
+        Pending·막 확인된 Executing 이 무기한 제출되지 않고 limit 밖 폴링 잡의 완료도 감지되지 않았다). 쓰기를 여기 넣지
+        않는 이유: claim 을 읽기로 보는 호출자(저장소 계약 시험이 claim 을 두 번 불러 순서를 단언한다·스냅숏 주입 시험)가
+        있고, 순환은 포화 판정(수화 불가 행 포함) 뒤에만 해야 한다.
+
+        동률 키 job_id: 시각 해상도가 1초라 같은 시각이 흔하다(계획 묶음 -- 운영 sync 12건이 전부 같은 초, 순환된 행끼리는
+        늘 같은 초). 정렬기 마음대로 두지 않고 결정적으로 만든다(terminal_jobs_older_than·succeeded_scans·active_worker_pools
+        선례). PG 는 FOR UPDATE SKIP LOCKED 접미(autocommit 이라 사실상 그 순간 잠긴 행만 건너뛴다 -- 배타는 컨트롤러 리스의
+        몫), sqlite 는 단일 커넥션 RLock 이 이미 직렬화한다.
+
+        행 단위 수화 격리(DB 가 신뢰 경계 -- active_worker_pools 선례): JSON 컬럼이 깨진 행 하나가 claim 전체(= stepper
+        의 모든 제출·완료 감지)를 매 틱 죽이지 않게, 그 행은 결과에서 빼고 unreadable 목록(주어졌으면)에
+        {job_id, request_id, error(예외 이름)} 로 보고한다 -- stepper 가 감속 이벤트(claim_row_unreadable)로 드러내고 포화
+        판정·순환에 넣는다. 고치는 것은 운영자 몫이다(phase_refs·worker_pool 을 못 읽으면 k8s 정리도 신원 판정도 못 한다 --
+        deploy/README.md §12e). unreadable 을 생략한 호출자도 예외를 받지 않고 그 행만 빠진다.
+
+        limit 10 은 역사적 값이다 -- 틱 시간 불변식(LDAP 예산 + 진행 중 한 단계 < 리스 30s, docs/ARCHITECTURE.md 「stepper
+        claim 순환」)상 올리지 않는다. 한 틱의 스텝 수가 limit 에 선형이고 데이터 경로 k8s 호출에는 요청 타임아웃이 없어,
+        느린 apiserver 가정에서는 limit 10 으로도 이미 리스 여유를 넘을 수 있다(기존 구멍)."""
         placeholders = ", ".join(f":s{i}" for i in range(len(self._STEPPABLE_STATES)))
         params = {f"s{i}": v for i, v in enumerate(self._STEPPABLE_STATES)}
         params["n"] = limit
@@ -504,8 +526,56 @@ class DataJobsRepository:
         rows = self._db.query(
             f"""SELECT {_ROW_COLUMNS_SANS_DIAG} FROM data_jobs
                 WHERE state IN ({placeholders})
-                ORDER BY updated_at LIMIT :n{suffix}""", params)
-        return [self._hydrate(r) for r in rows]
+                ORDER BY updated_at, job_id LIMIT :n{suffix}""", params)
+        out = []
+        for r in rows:
+            job_id, request_id = r.get("job_id"), r.get("request_id")   # _hydrate 가 행을 제자리에서 바꾸므로 먼저 잡는다
+            try:
+                out.append(self._hydrate(r))
+            except Exception as exc:  # noqa: BLE001 -- DB 신뢰 경계: 깨진 한 행이 claim(= stepper 전체)을 죽이지 않게
+                if unreadable is not None:
+                    unreadable.append({"job_id": job_id, "request_id": request_id, "error": type(exc).__name__})
+        return out
+
+    def rotate_claimed(self, job_ids) -> int:
+        """포화 틱 claim 순환(2026-12-07, stepper.run_once): 이번 틱에 집힌 잡의 updated_at 을 now 로 밀어 claim 큐 뒤로
+        보낸다. 상태 그대로인 폴링·step_error(「다음 틱 재시도」 포함)는 updated_at 을 쓰지 않으므로, 이 순환이 없으면 오래
+        도는 잡 limit 건이 매 틱 앞자리를 다시 차지한다(선두 차단). 순환이 있으면 steppable 잡(_STEPPABLE_STATES --
+        ConfirmPending 제외) N 건이 ⌈N/limit⌉(+1 동률) 틱 안에 모두 한 번 스텝된다. 스텝 **전에** 부르는 이유: 스텝의 결과·
+        예외와 무관하게 순환이 이미 끝나 있게 한다(스텝 중 예외가 나도, 프로세스가 죽어도 그 틱의 순환은 남는다 -- 다만 무한
+        블록은 순환으로 풀리지 않는다).
+
+        단서: 이 상한은 순환이 찍는 컨트롤러 시계 기준이다 -- updated_at 이 컨트롤러 now 보다 **미래**인 steppable 행(시계가
+        앞선 API 파드의 전이 -- set_job_state 는 호출 프로세스 시계를 쓴다; DB 직접 쓰기)은 포화가 이어지는 동안 갓 순환된
+        행들 뒤에 서서 컨트롤러 시계가 그 값을 지날 때까지 집히지 않는다. 그래서 상한은 쓰는 프로세스 사이 시계 스큐만큼
+        늘고, 먼 미래 값(직접 쓰기)이면 운영자가 고친다(deploy/README.md §12e). 수정 전 코드도 같다(회귀 아님).
+
+        - 조건부: steppable 상태이고 updated_at < now 인 행만 민다. claim 과 이 문장 사이에 종단(취소)되거나 ConfirmPending
+          으로 간 잡은 건드리지 않는다(종단 시각 단조성·확인 게이트 무관). 시각을 뒤로 돌리지 않는다(위 단서). 같은 초에
+          이미 now 인 행도 다시 쓰지 않는다.
+        - 전이가 아니다: 상태·reason_code·state_transitions 를 남기지 않는다(touch 와 같은 계약 -- 일어나지 않은 전이).
+        - 잠금을 기다리지 않는다: PG 는 하위 질의가 job_id 순 FOR UPDATE SKIP LOCKED 로 자기가 잠근 행만 민다 -- API
+          취소(set_job_state FOR UPDATE)·set_phase_ref FOR UPDATE·배치 확인 도장이 쥔 행은 건너뛰고 다음 포화 틱에 다시
+          순환된다. 대기 그래프에 들어가지 않으니 교착의 한쪽이 될 수 없다(prune_events 선례). sqlite 는 단일 커넥션
+          RLock 이 직렬화한다.
+        - 한 문장·멱등. 빈 목록이면 SQL 을 내지 않고 0. 자리표시자는 claim 상한(≤10)이라 청크가 필요 없다. 스키마 변경 없음.
+
+        반환 = 실제로 민 행 수(execute_count)."""
+        ids = list(job_ids)
+        if not ids:
+            return 0
+        job_ph = ", ".join(f":j{i}" for i in range(len(ids)))
+        state_ph = ", ".join(f":s{i}" for i in range(len(self._STEPPABLE_STATES)))
+        params = {f"j{i}": v for i, v in enumerate(ids)}
+        params.update({f"s{i}": v for i, v in enumerate(self._STEPPABLE_STATES)})
+        params["now"] = utc_now_iso()
+        lock = " FOR UPDATE SKIP LOCKED" if self._db.dialect == "postgresql" else ""
+        return self._db.execute_count(
+            f"""UPDATE data_jobs SET updated_at = :now
+                WHERE job_id IN (SELECT job_id FROM data_jobs
+                                  WHERE job_id IN ({job_ph}) AND state IN ({state_ph})
+                                        AND updated_at < :now
+                                  ORDER BY job_id{lock})""", params)
 
     # 비종단 = 지금 노드 CPU 를 예약했거나(실행·미리보기 vcjob) 곧 예약할(Pending·ConfirmPending 등) 잡.
     _ACTIVE_STATES = tuple(s.value for s in DataJobState if s not in TERMINAL_DATA_JOB_STATES)
@@ -587,10 +657,18 @@ class DataJobsRepository:
 
     def touch(self, job_id, *, expected_state) -> bool:
         """LDAP 재확인 보류(stepper D2, 2026-10-07): 상태·전이는 그대로 두고 updated_at 만 now 로 민다 --
-        claim_steppable(ORDER BY updated_at LIMIT n)의 큐 뒤로 가서 보류 중인 잡이 매 틱 앞자리를 차지해 다른 잡을
+        claim_steppable(ORDER BY updated_at, job_id LIMIT n)의 큐 뒤로 가서 보류 중인 잡이 매 틱 앞자리를 차지해 다른 잡을
         굶기지 않게 한다. 조건부 UPDATE(state = expected_state)라 그 사이 취소·종단된 잡은 no-op 이다. state_transitions
-        행을 남기지 않는다 -- 일어나지 않은 전이다(보류 사실은 stepper 가 events 로 남긴다). 비종단 잡의 updated_at
-        소비자(metrics 수행시간·pod-gc·retention)는 종단 잡만 보므로 무해하다."""
+        행을 남기지 않는다 -- 일어나지 않은 전이다(보류 사실은 stepper 가 events 로 남긴다). 요약 확정을 미루는 잡
+        (2026-11-23, stepper._defer_summary -- 컨트롤러 쪽 base 접근 불가)도 같은 이유로 이것을 부른다. updated_at 소비자
+        가운데 metrics 수행시간·pod-gc·retention 은 종단 잡만 본다. 비종단을 보는 소비자도 무해하다: active_worker_pools 는
+        순서 어림값, metrics._ENTERED_AT 은 전이 행이 없을 때만의 대체값(진입 시각은 state_transitions), 요청 삭제의 조용한
+        창은 더 보수적이 될 뿐이다.
+
+        2026-12-07 부터 「집힌 잡은 큐 뒤로」의 일반 장치는 run_once 의 포화 틱 순환(rotate_claimed)이다 -- 이 두 처방(D2
+        보류·요약 지연)은 증상별이라 일반 폴링 기아를 덮지 못했다. 이 touch 는 비포화 틱(모든 steppable 행이 매 틱 집힘)의
+        다음 틱 처리 순서(D2 「틱의 첫 LDAP 사용 = 계수되는 제출 시도」)와 결정 지점 표기로 남는다 -- 포화 틱에서는 순환이
+        같은 초를 이미 찍었으니 다시 써도 무해하다."""
         return self._db.execute_count(
             "UPDATE data_jobs SET updated_at = :now WHERE job_id = :j AND state = :s",
             {"now": utc_now_iso(), "j": job_id, "s": expected_state}) == 1

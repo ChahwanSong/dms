@@ -1510,6 +1510,117 @@ BACKLOG 「sync 진행률 후속」의 라이브 실증 항목.
 
 ---
 
+## 12e. stepper 큐 진단·컨트롤러 롤아웃 (2026-12-07)
+
+사고(운영, 2026-12-07): 배치 sync 자식이 몇 시간째 Pending 이었다 — vcjob·PodGroup·파드가 하나도 없었고, Pending 잡의 `updated_at` 은
+생성 시각 그대로였으며 Pending→* 전이가 0건이었다. 같은 시각 scan Running 10건(몇 시간짜리)이 stepper claim 10자리(`updated_at` 순
+LIMIT 10)를 매 틱 다시 차지했다 — 상태 그대로인 폴링과 step_error 는 `updated_at` 을 쓰지 않는다. 2026-12-07 부터 stepper 는 **포화
+틱**(한 틱에 집힌 행 = 상한 10, JSON 이 깨진 행 포함)에서만 집힌 잡 전부를 스텝 전에 큐 뒤로 보낸다(`docs/ARCHITECTURE.md` §4 불변식
+「stepper claim 순환」). 그래서 steppable(Pending·Preflight·PreviewRunning·Executing·Running — 확인 대기 ConfirmPending 은 세지 않는다)
+잡이 N 건이면 모든 잡이 ⌈N/10⌉ 틱(+1, 틱 5s) 안에 한 번 스텝된다 — 픽업·완료 감지 공통 상한(지연 0 이 아니라 이 상한 안으로
+묶인다). 예: N=16 이면 ≤ 15초, N=36 이면 ≤ 25초, 배치 하나(max_concurrency 최대 64)면 ≤ 40초(실효 틱은 5~6초라 초 수는 조금 늘 수
+있다 — §12e-1). 대신 맨 앞 10건만 5초마다 폴링되던
+것이 모두 한 스윕(⌈N/10⌉×5s) 간격이 된다(N=36 이면 앞쪽 Running 의 완료 감지가 5초 → 최대 20초 — 배치 슬롯도 그만큼 늦게 풀린다).
+단서: 순환은 컨트롤러 시계를 찍으므로 상한은 파드 사이 시계 스큐만큼 늘고, `updated_at` 이 지금보다 **미래**인 steppable 잡(시계가
+앞선 API 파드의 전이, DB 직접 쓰기)은 포화가 이어지는 동안 컨트롤러 시계가 그 값을 지날 때까지 집히지 않는다 — 먼 미래 값이면
+`UPDATE data_jobs SET updated_at = '<지금 UTC, 2026-12-07T05:00:00Z 꼴>' WHERE job_id = '<id>'` 로 고친다.
+
+### 12e-1. `updated_at` 읽는 법(비종단 잡)
+
+| steppable N | 비종단 잡의 `updated_at` 뜻 |
+|---|---|
+| N < 10 | 종전 그대로 「마지막 변화」(전이·phase ref 기록·미리보기/확인/결과 기록·LDAP 보류·요약 지연). 매 틱 전부 집히므로 기아는 구조적으로 불가능하다 |
+| N ≥ 10 | 「마지막 변화 **또는** 마지막 claim」 — 포화 틱의 순환이 상태·전이 없이 시각만 민다 |
+
+- 상태에 **들어온** 시각은 `state_transitions`(포탈 대시보드 「큐 현황」의 대기 시작점과 같은 규칙 — `metrics._ENTERED_AT`)로 본다.
+  `updated_at` 으로 보지 마라.
+- **진단 규칙**: steppable N ≥ 10 인데 `now − updated_at` > (⌈N/10⌉ + 1) × 6s + 10s 인 steppable 잡이 있으면 stepper 가 그 잡에
+  닿지 못하는 것이다 — 아래 이벤트(특히 `stepper_rotation_failed`)와 컨트롤러 로그(`stepper: tick …s ldap …s/10s circuit=… claimed=…
+  saturated=…` — 20초 넘는 틱·LDAP 서킷·예산 소진 틱만, 평소 0줄)를 본다. N < 10 에서는 폴링 잡의 `updated_at` 이 오래돼도 정상이다(매
+  틱 집힌다).
+  - **언제 쓰나**: N ≥ 10 이 한 스윕(⌈N/10⌉ 틱) 넘게 이어졌고, 컨트롤러 인계(롤아웃·재시작 — §12e-3) 뒤 ⌈N/10⌉ + 1 틱 이상 지난 뒤에만.
+    그 전에는 첫 스윕이 아직 닿지 않은 잡의 `updated_at` 이 몇 분~몇 시간 묵어 있는 것이 정상이다(N 이 막 10 을 넘은 순간, 인계 공백
+    뒤, §12e-4 처럼 기아가 풀리는 동안 — 한 스윕 안에 저절로 풀린다).
+  - **왜 6s 인가**: 틱 간격은 정확히 5초가 아니다 — 컨트롤러는 패스마다 1초 쉬고 다음 실행 시각을 패스 시작 기준으로 잡으므로, 같은
+    패스의 일(stepper 틱 + 같은 5초 간격의 batch 루프)만큼 다음 1초 경계로 밀려 실효 간격이 5~6초다. `updated_at` 은 초 단위 절사라
+    관측이 1초 더 늦을 수도 있다. 고정 5s 로 계산하면 N 이 대략 100 을 넘는 정상 상태에서도 스윕 끝 잡이 걸린다. 한 패스의 일이 4초를
+    넘을 만큼 느리면 6s 대신 「그 패스 시간 + 1s」로 계산한다(느린 틱 줄은 20초 넘는 틱만 찍는다).
+- 「Pending 잡의 `updated_at` = 생성 시각이고 `step_error` 가 없다」는 두 구간 모두에서 「한 번도 집히지 않았다」다.
+- 확인 대기(ConfirmPending)는 claim 대상이 아니다 — 사람·배치 확인 게이트(자동 확인 포함)는 그대로다.
+
+조회 예(읽기 전용):
+
+```sql
+-- steppable N 과 가장 오래 못 닿은 잡
+SELECT state, COUNT(*) AS n, MIN(updated_at) AS oldest
+  FROM data_jobs WHERE state IN ('Pending','Preflight','PreviewRunning','Executing','Running') GROUP BY state;
+-- 최근 stepper 전이(릴리스 직후 Pending→Preflight 가 나와야 한다)
+SELECT from_state, to_state, COUNT(*) FROM state_transitions
+ WHERE entity_kind = 'data_job' AND actor = 'stepper' AND at >= '<UTC 시각>' GROUP BY from_state, to_state;
+```
+
+### 12e-2. 지켜볼 이벤트(포탈 요청 활동·`events` 테이블, 정상이면 0)
+
+| 이벤트 | 뜻 | 할 일 |
+|---|---|---|
+| `stepper_rotation_failed`(component stepper, request 없음, 10분에 1회) | 순환 UPDATE 가 실패했다 — DB 쓰기 장애. 스텝은 계속하지만 실패가 이어지면 기아가 돌아온다 | DB 상태(`/readyz`·PG 파드) 확인 |
+| `claim_row_unreadable`(그 요청에, 같은 잡 10분에 1회) | 잡 행의 JSON 컬럼(options·worker_pool·precondition·result_summary·preview_summary·volcano_job_ref·phase_refs)이 깨져 stepper 가 그 행을 건너뛴다(예전엔 이런 행 하나가 stepper 전체를 멈췄다). 그 잡은 스텝·전이되지 않는다(payload `error` 는 예외 이름뿐 — 어느 칸인지는 행을 읽어 찾는다) | **먼저 SQL 로 잡 행의 깨진 JSON 칸을 유효한 JSON 으로 고친다**(원래 값을 알면 그 값). 고치면 다음 틱에 이어지고, 원래 값을 몰라 그 잡을 끝내려면 고친 **뒤** 포탈에서 취소한다(phase_refs 를 잃었으면 `kubectl --context <ctx> -n dms get vcjob,pod -l dms.io/job-id=<job id>` 로 남은 객체를 확인). 고치기 전에는 취소·삭제로 치울 수 없다 — 취소 라우트의 첫 읽기 `list_jobs` 가 같은 수화를 거쳐 500 이 나고, 요청 삭제는 비종단 잡이라 거부된다(`request_not_deletable`·`request_job_active`) |
+
+`step_error`(기존)도 같이 본다 — 포화 구간에서는 같은 잡의 `step_error` 가 매 틱이 아니라 스윕마다 한 번 남는다.
+
+### 12e-3. 컨트롤러 롤아웃 — 리스 holder 가 파드마다 다르다
+
+같은 릴리스부터 컨트롤러 루프 리스 holder 가 `controller-<pid>` 에서 `controller-<파드 이름>-<pid>` 로 바뀐다. 예전에는 모든 컨트롤러
+파드가 PID 1 이라 holder 가 모두 `controller-1` 이었고, 롤아웃이 겹치는 동안(Deployment 기본 maxSurge 1) 옛 파드와 새 파드가 같은
+holder 로 리스를 **함께 통과해 같은 루프(stepper 의 제출 포함)를 동시에 돌았다**. 이제는:
+
+- 롤아웃이 겹치는 동안 새 파드는 모든 루프에서 `skipped_lease` 다. 옛 파드는 SIGTERM 처리기가 없는 PID 1 이라 신호를 무시하고 유예
+  (기본 30s)가 끝나 SIGKILL 될 때까지 **옛 코드로 계속 돈다**(리스도 계속 갱신). 새 파드는 루프마다 옛 파드가 마지막으로 갱신한 리스
+  (`max(간격×3, 30)`s)가 만료된 뒤에야 인계하고, 다시 시도하는 것도 그 루프 간격마다다. 그래서 **실제로 아무도 루프를 돌지 않는 공백은
+  SIGKILL 뒤 최대 「리스 + 간격」** 이고 루프마다 다르다(기본값, 같은 holder 였던 예전에는 0):
+
+  | 루프(기본 간격 → 리스) | SIGKILL 뒤 최대 공백 |
+  |---|---|
+  | planner·rollout-watcher(10s)·job-stepper·batch-scheduler·batch-orchestrator·batch-delete(5s) → 30s | 약 35~40초(새 코드 인계는 SIGTERM 뒤 약 60초) |
+  | request-purge·build-watcher(15s → 45s) | 약 1분 |
+  | storage-reconciler·artifact-base-check·batch-round-prune(30s → 90s) | 약 2분 |
+  | pod-gc(600s → 1800s) | 약 40분 — 종단 잡 파드가 평소(10분 주기)보다 오래 남는다 |
+  | retention(3600s → 10800s) | 약 4시간 — events·agent_reports 정리(켰다면 노드 기록 자동 정리)가 밀린다 |
+
+  데이터 영향은 없다(제출·감지·정리·갱신이 그만큼 늦을 뿐이고, 죽은 파드의 리스는 반드시 만료된다). 릴리스 직후 pod-gc·retention 이
+  수십 분~몇 시간 안 도는 것은 **정상**이다 — 장애로 보지 마라. 같은 공백은 롤아웃뿐 아니라 컨트롤러 파드를 **새로 만드는** 모든 경우
+  (`rollout restart`·`delete pod`·축출·노드 장애)에 생긴다. 리스 상태는 `SELECT component, holder, expires_at FROM component_leases
+  WHERE component LIKE 'loop:%'` 로 본다. 공백을 줄이는 방안(종료 시 자기 리스 반납)은 BACKLOG 「stepper claim 순환 후속」.
+- **겹치는 동안 두 컨트롤러가 같은 루프를 함께 도는 일이 없어진다**(같은 preflight 파드 이름 create 의 AlreadyExists → 거짓 거부 같은
+  이중 실행 피해가 사라진다). 남는 동시 실행 조건은 「한 루프의 한 틱 > 실효 리스(≈29s)」뿐이다(BACKLOG 「stepper claim 순환 후속」).
+- 첫 롤아웃(옛 이미지 → 이 릴리스)부터 holder 가 달라 안전하다. 되돌림(옛 이미지)도 그 롤아웃 한 번은 안전하지만, 옛 코드끼리의 이후
+  롤아웃은 다시 겹친다.
+- 같은 파드 안의 컨테이너 재시작은 hostname·PID 가 그대로라 자기 리스를 곧바로 되찾는다(재시작 지연 없음). `kubectl exec` 로 같은
+  파드에서 `dms controller --once` 를 돌리면 PID 가 달라 holder 가 다르다(종전과 같음 — 도는 컨트롤러가 리스를 쥐고 있으면 `skipped_lease`).
+- drain 절차는 필수가 아니다. 그래도 쓰고 싶으면: drain 켬 → 롤아웃 → `kubectl --context <ctx> -n dms get pods` 로 새 컨트롤러 파드
+  하나만 남은 것을 확인 → drain 끔.
+
+### 12e-4. 릴리스 직후 첫 틱들
+
+쌓인 기아가 있으면(예: Running 10 + scan Pending 14 + sync Pending 12 = N 36) 위 stepper 인계(SIGTERM 뒤 약 60초) 뒤:
+
+1. 1틱: 기존 Running 10건이 집히고 포화라 스텝 전에 큐 뒤로 간다. 숨어 있던 완료가 이 틱부터 감지된다.
+2. 2틱: 가장 오래된 Pending 10건이 preflight 파드를 제출하고 Preflight 로 간다(전이로 큐 뒤).
+3. 3~4틱: 나머지 Pending 이 제출된다 — **Pending 26건 전부가 약 4틱(≈20초) 안에** 풀린다. 그 뒤로는 모든 잡이 스윕마다 방문된다.
+
+부하: preflight 파드 create 가 틱당 ≤ 10(nsync 면 잡당 2파드), 약 15~20초 동안 26건 — preflight·exec_preflight 파드는 CPU 요청이
+없어 노드 CPU 상한 경합 대상이 아니다. preflight 가 끝나면 scan 은 실행 vcjob, sync 는 미리보기 vcjob 을 워커 CPU 요청과 함께 제출한다.
+`per_node_limit` 은 정적 allocatable 기준이라 제출은 통과하고 실제 경합은 Volcano gang 큐가 받는다 — 도는 scan 이 CPU 를 쥐고 있으면
+새 vcjob 이 PodGroup Pending 으로 기다리는 것이 **정상**이다. 배치 자식은 자기 `max_concurrency` 만큼만 돌고, 미리보기가 끝나면
+ConfirmPending → 사람 확인(또는 켜 둔 자동 확인)이다(확인 게이트는 바뀌지 않았다). 배치 자식·root 잡은 LDAP 를 쓰지 않는다.
+
+숨어 있던 완료의 vcjob 이 TTL(`DMS_VCJOB_TTL_SECONDS`, 기본 24h)로 이미 지워졌다면 그 잡은 `execution_failed` 로 기록된다 — 새로 난
+피해가 아니라 이미 난 피해가 드러나는 것이다(릴리스 전에 Running 잡의 vcjob 존재를 대조하면 미리 셀 수 있다). 관측점: 대시보드 큐
+현황의 「픽업」 단계가 약 20초 안에 빠지고, `state_transitions` 에 `Pending→Preflight`(actor stepper)가 나타나야 한다. 스키마 변경이
+없어 옛 이미지로 되돌려도 DB 는 안전하다(순환으로 밀린 `updated_at` 은 옛 코드에도 정상값 — 기아만 돌아온다).
+
+---
+
 ## 13. 두 번째 클러스터(`dmsk8s`) — dms-k8s 브랜치 소관 (2026-10-21 구축, 2026-10-22 브랜치 분리)
 
 같은 호스트의 k8s 클러스터(컨텍스트 `dmsk8s`, https://dms-k8s.local VIP 10.20.20.101, `pkg-01:5001`, 태그 `kN`, LDAP 없음)의

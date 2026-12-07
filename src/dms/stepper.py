@@ -6,6 +6,22 @@
 상태를 바꾸지 않는 보류(재시도 3번, 간격 ≥ 60s -- 시도 횟수는 events 가 카운터다, 스키마 변경 없음)이고, 한 틱 안
 에서는 서킷(한 번 불가를 보면 나머지는 LDAP 를 부르지 않는다)과 LDAP 시간 예산(identity.LDAP_TICK_BUDGET_SECONDS)
 이 루프 리스 30s 를 지킨다. JobStepper 는 틱마다 새로 만들어지므로 인스턴스 필드 = 틱 상태다(지속 상태는 DB).
+
+claim 순환(2026-12-07 -- 운영 사고: 배치 sync 자식이 몇 시간째 Pending·제출 0, 앞에는 몇 시간짜리 scan Running 10건):
+claim_steppable 은 steppable 잡(ConfirmPending 제외)을 (updated_at, job_id) 순 _CLAIM_LIMIT(10)건 집는데, 상태 그대로인
+폴링(vcjob·파드 PENDING/RUNNING)과 step_error(「다음 틱 재시도」 포함)는 updated_at 을 쓰지 않는다. 그래서 오래 도는 잡이
+10건 이상이면 그 10건이 매 틱 앞자리를 다시 차지해 뒤의 Pending·막 확인된 Executing 이 무기한 제출되지 않고 11번째 이후
+폴링 잡의 완료도 감지되지 않았다(선두 차단 -- D2 보류·요약 확정 지연의 touch 는 증상별 처방이라 일반 폴링을 덮지 못했다).
+run_once 는 **포화 틱**(집힌 행 = 상한, 수화 불가 행 포함)에만 집힌 잡 전부를 스텝 전에 한 문장으로 큐 뒤로 보낸다
+(DataJobsRepository.rotate_claimed) -- steppable 잡이 N 건이면 모두 ⌈N/10⌉(+1 동률) 틱 안에 한 번 스텝된다(제출·완료 감지
+공통 상한 -- 지연 0 이 아니라 스윕 상한이다; 쓰는 프로세스 사이 시계 스큐만큼 늘고, now 보다 미래인 updated_at 은 컨트롤러
+시계가 그 값을 지날 때까지 순환된 행 뒤에 선다 -- rotate_claimed docstring). 비포화 틱은 모든 행이 이미 집혔으니 쓰지
+않는다(updated_at 의미 종전 그대로, 폴링 자체는 여전히 updated_at 을 쓰지 않는다). 되돌리지 말 것: 폴링·step_error 를
+「포화여도 updated_at 불변」으로 돌리면 사고가 재발하고, 상한을 키우는 것은 해법이 아니다(어떤 유한 상한이든 장기 잡이
+그만큼이면 같은 사고이고, 틱 시간이 상한에 선형이라 리스 30s 불변식을 깎는다 -- 데이터 경로 k8s 호출에 요청 타임아웃이
+없다). JSON 이 깨진 행은 claim 이 건너뛰고 보고한다(claim_row_unreadable, 감속) -- 예전엔 그런 한 행이 claim 을 예외로 죽여
+stepper 전체가 멈췄다. 진단 이벤트 감속 표식(_throttle_marks)은 프로세스 메모리다(_summary_deferrals 선례 -- 위의 「인스턴스
+필드 = 틱 상태」의 예외는 둘 다 진단·시계용이고 정확성은 DB 가 정한다).
 """
 import hashlib
 import json
@@ -42,10 +58,23 @@ _SLOW_TICK_SECONDS = 20     # 이보다 긴 틱은 stderr 에 시간 줄을 남�
 # (base 수준 판정)면 확정을 이 상한까지 미룬다. 상한은 vcjob 이 GC 되기(ttlSecondsAfterFinished = vcjob_ttl_seconds, 기본
 # 86400) 한참 **전**이어야 한다 -- GC 뒤 poll 은 FAILED(객체 없음)라 SUCCEEDED 잡이 실패로 둔갑한다. 그래서 TTL 이 있으면
 # min(20분, TTL/2). JobStepper 는 매 틱 새로 만들어져 시각·경고 표식은 모듈(프로세스 메모리)에 둔다 -- 컨트롤러가 재시작하면
-# 다시 센다(재시작마다 최대 상한 한 번 더 -- TTL/2 여유가 그 몫이다).
+# 다시 센다(재시작마다 최대 상한 한 번 더 -- TTL/2 여유가 그 몫이다). 상한은 벽시계라 창 안에서 다시 읽는 횟수 = 창 / 방문
+# 간격이다 -- 비포화면 매 틱(5s → 약 240번)이지만 포화 구간(2026-12-07 claim 순환)의 방문 간격은 ⌈steppable N/10⌉×5s 라
+# N 이 대략 2400 을 넘으면 둘째 방문에 이미 만료된다(수정 전에는 claim 상위 10 밖의 그런 잡이 아예 방문되지 않았다 --
+# BACKLOG 「stepper claim 순환 후속」의 규모 항목).
 SUMMARY_DEFER_MAX_SECONDS = 20 * 60
 _summary_deferrals: dict = {}      # job_id -> 처음 미룬 monotonic
 _summary_defer_warned: set = set()  # 경고 이벤트를 이미 남긴 job_id(잡마다 1회)
+# claim 상한(2026-12-07 claim 순환 -- 모듈 docstring). 역사적 값이고 **올리지 않는다**: 한 틱의 스텝 수가 이 값에 선형이고
+# (데이터 경로 k8s 호출 create·get·delete·read_pod_log 에 요청 타임아웃이 없다) 틱 시간 불변식(LDAP 예산 B 10s + 진행 중 한
+# 단계 3T 15s = 25s < 리스 30s)을 이미 빠듯하게 쓴다 -- 느린 apiserver 가정의 제출 10건(≈4.5s)이면 10 으로도 실효 리스(≈29s)를
+# 넘을 수 있다(기존 구멍, docs/ARCHITECTURE.md 「stepper claim 순환」). 공정성은 상한이 아니라 포화 틱 순환이 준다.
+_CLAIM_LIMIT = 10
+# 진단 이벤트 감속(claim_row_unreadable·stepper_rotation_failed): 같은 키는 10분에 한 번. 매 틱(5s) 같은 실패가 events 를
+# 쌓지 않게 하되, stderr 만이면 파드 재시작에 사라지므로 이벤트로 남긴다. 표식은 프로세스 메모리(_summary_deferrals 선례 --
+# JobStepper 는 틱마다 새로 만들어진다). 재시작하면 다시 한 번 남는다.
+_EVENT_THROTTLE_SECONDS = 600
+_throttle_marks: dict = {}         # key -> 마지막으로 기록한 monotonic
 
 
 def _summary_fingerprint(summary):
@@ -287,7 +316,19 @@ class JobStepper:
             return {}
         t0 = self._monotonic()
         results = {}
-        for job in self._repos.data_jobs.claim_steppable():
+        unreadable: list = []
+        claimed = self._repos.data_jobs.claim_steppable(limit=_CLAIM_LIMIT, unreadable=unreadable)
+        n_rows = len(claimed) + len(unreadable)
+        # 포화 틱 claim 순환(2026-12-07, 모듈 docstring): 집힌 행이 상한과 같으면 그 뒤에 아직 안 집힌 잡이 있을 수 있다 --
+        # 집힌 잡 전부를 **스텝 전에** 한 문장으로 큐 뒤로 보낸다(스텝의 결과·예외·멈춤 전에 이미 끝나 있게). 비포화 틱은
+        # (그 순간 잠기지 않은) steppable 행이 전부 집혔으니 순서가 기아를 만들 수 없다 -- 아무것도 쓰지 않는다. 수화 불가
+        # 행도 자리를 차지했으니 포화 판정과 순환에 넣는다(넣지 않으면 그 행이 앞자리를 영구 점유한다).
+        saturated = n_rows >= _CLAIM_LIMIT
+        if saturated:
+            self._rotate([j["job_id"] for j in claimed] + [u["job_id"] for u in unreadable], n_rows)
+        for row in unreadable:
+            self._note_unreadable(row)
+        for job in claimed:
             jid = job["job_id"]
             try:
                 results[jid] = self._step_one(job)
@@ -297,25 +338,87 @@ class JobStepper:
                 results[jid] = f"error:{type(exc).__name__}"
                 # 전이를 남기지 못한 실패 -- stderr로만 새면 파드 재시작에 사라진다. claim 스냅숏 뒤 행이 사라진
                 # 잡(요청 삭제 -- 종단 전이의 KeyError 등)은 request_id=NULL 로 남긴다: 지워진 id 로 쓰면 어디서도
-                # 안 보이는 고아 이벤트다(id 는 payload 에 둔다).
-                gone = self._job_gone(jid)
-                self._repos.observability.record_event(
-                    component="stepper", severity="error", event_type="step_error",
-                    message=f"{type(exc).__name__}: {exc}"[:500],
-                    payload=({"job_id": jid, "request_id": job.get("request_id"), "job_deleted": True}
-                             if gone else None),
-                    request_id=None if gone else job.get("request_id"))
+                # 안 보이는 고아 이벤트다(id 는 payload 에 둔다). 이 진단 기록의 실패도 틱을 끊지 않는다(2026-12-07 --
+                # _note_unreadable·_rotate 와 같은 원칙): 밖으로 던지면 그 틱의 나머지 집힌 잡이 스텝되지 않고(2패스도
+                # 건너뛴다), 포화 틱이면 그 잡들은 이미 순환으로 큐 뒤에 가 있어 한 스윕(⌈steppable N/10⌉ 틱)을 통째로 잃는다.
+                try:
+                    gone = self._job_gone(jid)
+                    self._repos.observability.record_event(
+                        component="stepper", severity="error", event_type="step_error",
+                        message=f"{type(exc).__name__}: {exc}"[:500],
+                        payload=({"job_id": jid, "request_id": job.get("request_id"), "job_deleted": True}
+                                 if gone else None),
+                        request_id=None if gone else job.get("request_id"))
+                except Exception as diag_exc:  # noqa: BLE001 -- 진단 기록이 그 틱의 나머지 스텝을 막으면 안 된다
+                    logger.warning("step_error event not recorded job=%s: %s", jid, diag_exc)
         # 2패스: vcjob 큐 대기 재확인은 제출이 LDAP 예산을 먼저 쓴 **뒤에** 한다 -- 그 틱의 첫 LDAP 사용은 언제나
-        # 계수되는 제출 시도라 "한 번 불가를 보면 나머지는 보류"(D2)가 문언 그대로 성립하고 폴링 잡이 제출을 굶기지
-        # 않는다(폴링은 updated_at 을 갱신하지 않아 claim 앞쪽에 선다).
+        # 계수되는 제출 시도라 "한 번 불가를 보면 나머지는 보류"(D2)가 문언 그대로 성립한다. claim 집합 안의 처리 순서는
+        # (updated_at, job_id) -- 마지막 변화(또는 포화 틱의 마지막 claim) 순이라, 상태 그대로 폴링되는 큐 대기 잡이 제출
+        # 잡보다 앞에 올 수 있다. 순환(2026-12-07)은 claim 집합의 **구성**만 바꾸고 이 처리 순서 규칙은 그대로라 2패스는
+        # 여전히 필요하다.
         self._run_queued_rechecks(results)
         elapsed = self._monotonic() - t0
         if (elapsed > _SLOW_TICK_SECONDS or self._ldap_circuit_open
                 or self._ldap_spent >= LDAP_TICK_BUDGET_SECONDS):
-            # 틱 시간 불변식(예산 + 진행 중 한 단계 < 리스 30s)의 운영 측정점. 서킷·예산이 걸린 틱도 남긴다.
+            # 틱 시간 불변식(예산 + 진행 중 한 단계 < 리스 30s)의 운영 측정점. 서킷·예산이 걸린 틱도 남긴다. claimed·saturated
+            # 는 claim 순환의 측정점이다(포화가 이어지면 스윕 = ⌈steppable N/10⌉ 틱 -- ConfirmPending 은 claim 대상이 아니라
+            # 세지 않는다).
             print(f"stepper: tick {elapsed:.1f}s ldap {self._ldap_spent:.1f}s/{LDAP_TICK_BUDGET_SECONDS}s "
-                  f"circuit={'open' if self._ldap_circuit_open else 'closed'}", file=sys.stderr)
+                  f"circuit={'open' if self._ldap_circuit_open else 'closed'} "
+                  f"claimed={n_rows} saturated={'yes' if saturated else 'no'}", file=sys.stderr)
         return results
+
+    # ---- claim 순환·수화 불가 행(2026-12-07) ----
+
+    def _throttled(self, key) -> bool:
+        """진단 이벤트 감속: 같은 key 를 _EVENT_THROTTLE_SECONDS 안에 다시 기록하지 않는다. True = 지금 기록해도 된다(표식을
+        찍는다). 시계가 뒤로 간 표식(다른 시계로 찍힘 -- 주입 시계)은 지난 것으로 본다."""
+        now = self._monotonic()
+        if len(_throttle_marks) > 1000:
+            # 사라진 잡의 표식이 쌓이지 않게 -- 감속 창 2배 지난 것을 걷는다(_summary_deferrals 선례).
+            for stale in [k for k, t in _throttle_marks.items() if now - t > 2 * _EVENT_THROTTLE_SECONDS]:
+                _throttle_marks.pop(stale, None)
+        last = _throttle_marks.get(key)
+        if last is not None and 0 <= now - last < _EVENT_THROTTLE_SECONDS:
+            return False
+        _throttle_marks[key] = now
+        return True
+
+    def _rotate(self, job_ids, n_rows) -> None:
+        """포화 틱 순환(DataJobsRepository.rotate_claimed). 실패해도 스텝은 계속한다 -- 그 틱의 공정성만 늦을 뿐 정확성과
+        무관하고, 다음 포화 틱에 같은 잡이 다시 앞에 와서 순환된다. 다만 실패가 이어지면 기아가 조용히 돌아오므로 stderr
+        와 감속 이벤트(stepper_rotation_failed)로 드러낸다. 진단 기록 자체의 실패도 스텝을 막지 않는다."""
+        ids = [j for j in job_ids if j is not None]
+        try:
+            self._repos.data_jobs.rotate_claimed(ids)
+        except Exception as exc:  # noqa: BLE001 -- 순환 실패가 스텝(제출·완료 감지)을 막지 않게
+            print(f"stepper: claim rotation failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            if self._throttled(("rotation_failed",)):
+                try:
+                    self._repos.observability.record_event(
+                        component="stepper", severity="error", event_type="stepper_rotation_failed",
+                        message=f"{type(exc).__name__}: {exc}"[:500], payload={"claimed": n_rows})
+                except Exception as diag_exc:  # noqa: BLE001 -- 진단 기록이 그 틱의 모든 스텝을 막으면 안 된다
+                    logger.warning("stepper_rotation_failed event not recorded: %s", diag_exc)
+
+    def _note_unreadable(self, row) -> None:
+        """claim 이 건너뛴 수화 불가 행(JSON 컬럼 깨짐 -- DataJobsRepository.claim_steppable)을 보고한다. 스텝·전이하지
+        않는다: phase_refs·worker_pool 을 못 읽으면 k8s 정리도 신원 판정도 할 수 없어 종단 처리는 운영자 몫이다 -- 잡 행의
+        깨진 JSON 칸을 SQL 로 유효한 JSON 으로 고친다(deploy/README.md §12e). 고치기 전에는 취소·삭제로 치울 수 없다: 취소
+        라우트는 list_jobs 의 같은 수화를 거쳐 500 이 나고, 요청 삭제는 비종단 잡이라 거부된다. 같은 행은 감속 창마다 한 번.
+        진단 기록 실패는 스텝을 막지 않는다."""
+        jid = row.get("job_id")
+        if not self._throttled(("claim_row_unreadable", jid)):
+            return
+        print(f"stepper: unreadable job row skipped job={jid} error={row.get('error')}", file=sys.stderr)
+        try:
+            self._repos.observability.record_event(
+                component="stepper", severity="error", event_type="claim_row_unreadable",
+                message=f"job={jid} {row.get('error')}"[:500],
+                payload={"job_id": jid, "error": row.get("error")},
+                request_id=row.get("request_id"))
+        except Exception as diag_exc:  # noqa: BLE001 -- 진단 기록이 그 틱의 모든 스텝을 막으면 안 된다
+            logger.warning("claim_row_unreadable event not recorded job=%s: %s", jid, diag_exc)
 
     # ---- 보조 그룹 LDAP 재확인(D1·D2) ----
 
@@ -462,9 +565,13 @@ class JobStepper:
                 print(f"stepper queued recheck error on {jid}: {type(exc).__name__}: {exc}",
                       file=sys.stderr)
                 results[jid] = f"error:{type(exc).__name__}"
-                self._repos.observability.record_event(
-                    component="stepper", severity="error", event_type="step_error",
-                    message=f"{type(exc).__name__}: {exc}"[:500], request_id=job.get("request_id"))
+                # 진단 기록 실패는 그 틱의 남은 2패스 재확인을 끊지 않는다(2026-12-07 -- run_once 1패스 step_error 와 같은 원칙).
+                try:
+                    self._repos.observability.record_event(
+                        component="stepper", severity="error", event_type="step_error",
+                        message=f"{type(exc).__name__}: {exc}"[:500], request_id=job.get("request_id"))
+                except Exception as diag_exc:  # noqa: BLE001 -- 진단 기록이 남은 재확인을 막으면 안 된다
+                    logger.warning("step_error event not recorded job=%s: %s", jid, diag_exc)
 
     def _queued_recheck_one(self, job, phase):
         """2패스 한 건. LDAP 불가·서킷·예산·사용자별 조회 오류는 **아무것도 하지 않는다**(미계수·무이벤트 -- 제출 때
@@ -1061,6 +1168,8 @@ class JobStepper:
                         request_id=job.get("request_id"))
                     return self._fail_closed(job, reason_code="ldap_unavailable")
             # 보류: 상태 불변, claim 큐 뒤로만(다른 잡을 굶기지 않는다). 다음 틱에 같은 분기로 _build_spec 에 다시 온다.
+            # 2026-12-07 부터 이 touch 는 비포화 틱의 순서 장치(다음 틱의 처리 순서 -- 「틱의 첫 LDAP 사용 = 계수되는 제출
+            # 시도」)이자 결정 지점 표기다 -- 포화 틱에서는 run_once 순환이 이미 뒤로 보냈다(같은 초 재기록, 무해).
             self._repos.data_jobs.touch(job["job_id"], expected_state=job["state"])
             return job["state"]
         except IdentityRecheckExhausted as exc:
@@ -1191,7 +1300,8 @@ class JobStepper:
             if summary is None and self._defer_summary(job, ref):
                 # 이번 틱은 확정하지 않는다(다음 틱이 다시 읽는다 -- _defer_summary). 큐 뒤로 민다(D2 보류와 같은 touch):
                 # claim_steppable 이 updated_at 순 10건이라, 미루는 잡이 앞자리를 차지하면 새 제출·다른 완료 잡이 상한(20분)
-                # 동안 굶는다(2026-11-23 리뷰). 지연 시계는 프로세스 메모리라 뒤로 가도 그대로 흐른다.
+                # 동안 굶는다(2026-11-23 리뷰). 지연 시계는 프로세스 메모리라 뒤로 가도 그대로 흐른다. 2026-12-07 부터 포화
+                # 틱에서는 run_once 순환이 이미 뒤로 보냈다 -- 이 touch 는 비포화 틱의 순서 장치이자 결정 지점 표기로 남는다.
                 self._repos.data_jobs.touch(job["job_id"], expected_state=job["state"])
                 return job["state"]
             _summary_deferrals.pop(job["job_id"], None)
