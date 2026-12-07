@@ -3390,6 +3390,42 @@ strategy 는 replicas 1 의 기본값과 같다). 그래서 이 버전 뒤 **첫
 새 파드」다(`/readyz` 가 503 `{"status":"starting"}`). 마이그레이션은 자동(`api_base_checks` 테이블, `control_state.artifact_base_check_node` 칸 — 기배포
 행은 NULL = 노드 모름). 옛 이미지로 내리면 게이트·점검만 멈추고 테이블·칸은 남는다(코드 읽기 — **미검증**).
 
+## 12f. stepper 큐 진단 — claim 순환 (2026-12-07)
+
+사고(dms-ssc 운영, 같은 결함이 이 라인 BACKLOG 에 2026-10-27 기록돼 있었다): 배치 sync 12건이 몇 시간째 Pending 이었다 — vcjob·
+PodGroup·파드가 하나도 없었고, Pending 잡의 `updated_at` 은 생성 시각 그대로였다. 같은 시각 scan Running 10건(21시간짜리)이 stepper
+claim 10자리를 매 틱 다시 차지했다(상태 그대로인 폴링은 `updated_at` 을 쓰지 않는다). 2026-12-07 부터 stepper 는 **포화 틱**(한 틱에
+집힌 잡 = 상한 10)에서만 집힌 잡 전부를 스텝 전에 큐 뒤로 보낸다(`docs/ARCHITECTURE.md` §4 불변식 「stepper claim 순환」). 그래서
+steppable(Pending·Preflight·PreviewRunning·Executing·Running) 잡이 N 건이면 모든 잡이 ⌈N/10⌉ 틱(+1, 틱 5s) 안에 한 번 스텝된다 —
+픽업·완료 감지 공통 상한. 예: N=36 이면 ≤ 25초, 배치 하나(최대 64)면 ≤ 40초.
+
+**`updated_at` 읽는 법**(비종단 잡):
+
+| steppable N | 비종단 잡의 `updated_at` 뜻 |
+|---|---|
+| N < 10 | 종전 그대로 「마지막 변화」(전이·phase ref 기록·보류). 매 틱 전부 집히므로 기아는 구조적으로 불가능하다 |
+| N ≥ 10 | 「마지막 변화 **또는** 마지막 claim」 — 포화 틱의 순환이 상태·전이 없이 시각만 민다 |
+
+- 상태에 **들어온** 시각은 `state_transitions`(포탈 대시보드 「큐 현황」의 대기 시작점과 같은 규칙)로 본다. `updated_at` 으로 보지 마라.
+- **N ≥ 10 인데 `now − updated_at` > ⌈N/10⌉×5s + 10s 인 steppable 잡이 있으면** stepper 가 그 잡에 닿지 못하는 것이다 — 아래 이벤트와
+  컨트롤러 로그(`stepper: tick …s claimed=… saturated=…` — 20초 넘는 틱만, 평소 0줄)를 본다.
+- 「Pending 잡의 `updated_at` = 생성 시각이고 `step_error` 가 없다」는 두 구간 모두에서 「한 번도 집히지 않았다」다.
+- 확인 대기(ConfirmPending)는 claim 대상이 아니다 — 사람·배치 확인 게이트는 그대로다.
+
+**지켜볼 이벤트**(포탈 요청 활동·`events` 테이블, 정상이면 0):
+
+| 이벤트 | 뜻 | 할 일 |
+|---|---|---|
+| `stepper_rotation_failed`(request 없음, 10분에 1회) | 순환 UPDATE 가 실패했다 — DB 쓰기 장애. 스텝은 계속하지만 실패가 이어지면 기아가 돌아온다 | DB 상태(`/readyz`·CNPG) 확인 |
+| `claim_row_unreadable`(그 요청에, 같은 잡 10분에 1회) | 잡 행의 JSON 컬럼(worker_pool·phase_refs 등)이 깨져 stepper 가 그 행을 건너뛴다(예전엔 이런 행 하나가 stepper 전체를 멈췄다). 그 잡은 스텝·전이되지 않는다 | 행을 고치거나 그 요청을 취소·삭제한다 |
+
+깨진 행은 실행 관문(rm 경로 겹침)에서 「돌고 있을 수 있음」으로 보여 **경로가 겹치는 잡을 계속 보류시킨다**(겹치는 잡에 이벤트
+`path_overlap_hold` — 상대 요청 id 가 그 깨진 행의 요청이다). 깨진 행을 정리하면 다음 틱에 이어진다.
+
+릴리스 직후 쌓인 기아가 있으면 첫 틱에 장기 잡 10건이 순환되고 2틱째부터 가장 오래된 Pending 이 제출된다. 그동안 숨어 있던 완료의
+vcjob 이 TTL(`DMS_VCJOB_TTL_SECONDS`, 기본 24h)로 이미 지워졌다면 그 잡은 `execution_failed` 로 기록된다 — 새로 난 피해가 아니라
+이미 난 피해가 드러나는 것이다. 스키마 변경이 없어 옛 이미지로 되돌려도 DB 는 안전하다(기아만 돌아온다).
+
 ## 14. 일상 운영·점검·문제 해결
 
 ### 14-1. 헬스·점검
@@ -3527,6 +3563,7 @@ kubectl --context <ctx> get pv | grep dms-pgdata                        # Releas
 | 413 `request_too_large`(포탈 「요청 본문이 서버 상한(기본 20 MiB)을 넘습니다 — …」) | 요청 본문 > `DMS_MAX_REQUEST_BODY_BYTES`(기본 20MiB) — 클러스터 안 에이전트 요청에도 걸린다. 사용자 요청이면 배치를 나눠 제출, 에이전트 요청(api 로그의 413)이면 키를 올린다 | §2g-2·§3-4 (b) |
 | 잡이 오래 Pending(미리보기·실행 vcjob 이 시작하지 않음) | 포탈 운영 → 대시보드 「큐 현황」: 큐 `dms-data` 배지(Closed = Volcano 쪽에서 닫혔다 — 클러스터 운영자)와 「지금 대기 중」의 PodGroup 사유(`queue_reader`). 클러스터에서: `kubectl --context <ctx> get queue dms-data -o jsonpath='{.status.state}'`(Open 이어야 한다), `kubectl --context <ctx> -n dms get vcjob,podgroup \| grep <job id 앞 12자>` → `kubectl --context <ctx> -n dms describe vcjob <이름>`(이벤트의 Unschedulable 사유). 흔한 원인: 노드 CPU 상한(`procs_per_node`), 다른 잡이 코어를 차지함, 후보 노드 cordon·배치 제외, Volcano 스케줄러 장애. **DMS 의 시한(미리보기·실행·점검 600초)은 파드가 노드에 붙은 뒤부터 센다**(`execution_manifests._apply_task_deadlines`, `stepper.PREFLIGHT_DEADLINE_SECONDS`) — 노드 CPU 상한이 제출 크기보다 작다고 알려진 경우만 `node_cpu_insufficient` 로 끝내고(`stepper._raise_if_cpu_short`), 그 밖의 이유로 끝내 배치되지 않는 잡은 스스로 끝나지 않는다 — 원인을 풀거나 요청 상세에서 취소한다 | §6-4·§14-3 |
 | `node_cpu_insufficient` | 정책의 `procs_per_node` 를 노드 CPU 상한 이하로 | §6-4 |
+| 잡이 Pending 인 채 `updated_at` 이 생성 시각 그대로(제출 0)·Running 이 많을 때 완료가 늦게 잡힌다 | stepper claim 순환(2026-12-07) 뒤에는 스윕 상한(⌈N/10⌉×5s) 안에 풀린다. 넘으면 이벤트 `stepper_rotation_failed`(DB 쓰기)·`claim_row_unreadable`(깨진 잡 행)과 컨트롤러 로그 `stepper: tick …s claimed=… saturated=…` | §12f |
 | `no_ready_sync_candidate` | 에이전트 보고가 오래됐거나 그 스토리지 마운트가 없다. 재부팅 직후면 1~2분 뒤 | 14-3 |
 | 노드 화면에 옛 이름(호스트 이름 변경·클러스터에서 뺀 노드)이 「리포트 지연」으로 영원히 남음 | 노드 화면의 행은 보고가 올 때만 바뀐다 — 「기록 삭제」(세션 관리자, 409 `node_fresh`·`node_in_use:<근거>`) 또는 자동 정리(`DMS_AGENT_NODE_FORGET_SECONDS`, 기본 꺼짐) | §14-3 |
 | 제출 403·409·422 | 권한 경로별 사유 | §10-1 |

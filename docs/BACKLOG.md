@@ -595,6 +595,29 @@ CHANGELOG 「단일·배치 등록 상단 스테퍼 — …」. 지금 동작은
 - 📝 **브라우저 뒤로 가기의 뜻이 「이전 단계」다** — 제출 뒤 상세에서 뒤로 가면 빈 폼의 옛 단계 항목을 지나야 떠난다(히스토리를 가지칠 수단이
   없어 제출 성공 이동은 push 그대로 — 사이드바 링크로 떠난다).
 
+### stepper claim 순환 후속 — 2026-12-07
+
+CHANGELOG 「stepper claim 기아(선두 차단) 수정 — …」. 지금 동작은 `stepper` 모듈 docstring·`DataJobsRepository.claim_steppable`·
+`rotate_claimed` docstring·`docs/ARCHITECTURE.md` §4 불변식 「stepper claim 순환」. 운영 진단은 `deploy/README.md` §12f.
+
+- 🔍 **planner `list_pending` LIMIT 50 의 같은 모양** — 매 틱 `plan_error` 를 내는 독 요청(상태를 바꾸지 않는다)이 50건 이상이면 commit_order
+  앞자리를 차지해 뒤 요청이 계획되지 않는다(`repositories/requests.py` `list_pending`, `planner.py`). 현실성 낮음 — 재현 테스트부터.
+- 🔍 **고아 스윕 LIMIT 200 독 행** — `terminal_jobs_with_live_request` 는 행 단위 격리지만 매번 실패하는 독 행이 200건 이상이면 막힌다(현실성 낮음).
+- 🔧 **데이터 경로 k8s 호출에 요청 타임아웃이 없다** — `execution_volcano` 의 create·get·delete·`read_pod_log` 에 `_request_timeout` 이 없고
+  (롤아웃·`list_pod_briefs` 만 10s) `read_pod_log` 엔 tail·limit_bytes 도 없다. hang 한 apiserver 연결 하나가 틱을 리스(30s)보다 길게 만들 수
+  있다 — claim 상한 10 을 올리지 않는 이유이기도 하다. 처방: 호출마다 요청 타임아웃 + 로그 tail/limit_bytes.
+- 🔍 **리스 획득의 SELECT 뒤 무조건 UPDATE**(`ControlRepository.try_acquire_lease`) — holder 가 파드마다 달라도(2026-10-25) 동시 만료 순간 두
+  파드가 함께 획득할 창이 있다. 처방 후보: PG `FOR UPDATE` 또는 조건부 UPDATE 영향 행 수. B3 CAS 가 이중 진행은 막는다.
+- 💡 **수화 불가 행의 종단 처리** — 지금은 건너뛰고 보고만 한다(실행 관문은 그 행을 단계 2 로 보고 겹치는 잡을 계속 보류시킨다). k8s 는
+  phase_refs 없이도 라벨 조회(`unrecorded_refs(job_id, [])`)로 객체를 찾을 수 있어 fail-closed 종단 + 라벨 회수가 가능하다. 새 사유 코드(양쪽
+  등록)와 「DB 손상 → 종단」 결정이 필요하다.
+- 💡 **규모(steppable N ≥ 수백)** — 스윕 = ⌈N/10⌉ 틱이라 N=640 이면 5분이다. 비종단 steppable N·스윕 길이 계측(대시보드)과 어댑터 제출 수
+  계측을 먼저 둔다. 임계를 넘으면 시간 상자형 다중 청크·레인 분리(Pending 예약 k칸 + 나머지, 두 레인 모두 순환)·일괄 LIST 폴링 가운데 하나.
+- 📝 **포화 구간 updated_at 의미 이원화** — steppable N ≥ 10 이면 비종단 updated_at 은 「마지막 변화 또는 마지막 claim」이다(진단 규칙
+  `deploy/README.md` §12f). 진단에 「마지막 변화」가 꼭 필요해지면 `last_polled_at` 분리(원 BACKLOG 의 처방 후보)를 다시 본다.
+- 📝 **dms-ssc 반영** — 같은 수정(포화 틱 순환·동률 키·수화 격리·진단 기록 try 보강)을 사용자가 별도 세션에서 dms-ssc 에 옮긴다(ssc 는 리스
+  holder 파드 고유화까지 필요 — dms-k8s 는 2026-10-25 부터 `cli.controller_holder`).
+
 ### ③ 공용 디렉터리(SHARED_DIR) 후속 — 2026-11-03
 
 CHANGELOG 「③ 공용 디렉터리」, 설계 v6(`docs/history/specs/2026-11-03-dms-k8s-prod-design.md`) 9절 「③ 공유 FS 세부」·10절 T3,
@@ -934,12 +957,15 @@ testbed 저장소. 2026-11-06 신규 테스트베드 항목(9·10·12·13 워커
 - ~~**빌드 파드 GC 도 200건 창 고착**~~ — 해소(2026-10-26, CHANGELOG 「BACKLOG 결정 묶음 구현」 — `builds.pods_gc_at` 완료 표시).
 - ~~**빌드 삭제 docstring 의 거짓 전제**~~ — 해소(2026-10-26, CHANGELOG 「BACKLOG 결정 묶음 구현」 — `routes_builds.delete_build` 가 행을 지우기
   전에 빌드·프로브 파드를 terminate, 실패면 502 `build_pod_cleanup_failed`).
-- 🔧 **claim_steppable 의 클레임 굶주림**(2026-10-27 코드 읽기로 발견, 기존 결함 — 재현 테스트부터) — `data_jobs.claim_steppable` 은 updated_at
+- ~~🔧 **claim_steppable 의 클레임 굶주림**~~ — 해소(2026-12-07, CHANGELOG 「stepper claim 기아(선두 차단) 수정」 — 포화 틱 순환
+  `rotate_claimed`·동률 키 job_id; dms-ssc 운영 사고로 드러났다. 후속은 §1 「stepper claim 순환 후속 — 2026-12-07」). 원 기록:
+  (2026-10-27 코드 읽기로 발견, 기존 결함 — 재현 테스트부터) — `data_jobs.claim_steppable` 은 updated_at
   오래된 순 LIMIT 10 인데 상태가 바뀌지 않는 단순 폴링은 updated_at 을 밀지 않는다 — 오래 도는·Volcano 대기 잡이 10개를 넘으면 그보다 새 잡은
   틱마다 클레임되지 못한다(배치 max_concurrency 는 64까지). 지금은 실행 관문 보류만 `touch_held` 로 민다. 처방 후보: 클레임 순서를 별도
   칼럼(last_polled_at)으로, 또는 폴링마다 민다(updated_at 을 나이·GC 기준으로 쓰는 곳 — `mark_exec_submitted` 가 일부러 안 건드리는 이유 — 을
   먼저 본다).
-- 🔧 **깨진 JSON 행 하나가 stepper 틱 전체를 멈춘다**(같은 발견) — steppable 행의 `phase_refs`·`worker_pool`·`options` 가 깨진 JSON 이면
+- ~~🔧 **깨진 JSON 행 하나가 stepper 틱 전체를 멈춘다**~~ — 해소(2026-12-07, 같은 CHANGELOG 항목 — claim 행 단위 수화 격리, 그 행은 건너뛰고
+  `claim_row_unreadable` 로 보고; fail-closed 종단은 후속 (v)). 원 기록: (같은 발견) — steppable 행의 `phase_refs`·`worker_pool`·`options` 가 깨진 JSON 이면
   `claim_steppable` 안의 `_hydrate` 가 예외를 올려 매 틱 모든 잡이 멈춘다. 처방: 행 단위 격리(그 행만 이벤트를 남기고 건너뛰거나 fail-closed
   종단 — DB 가 신뢰 경계).
 - 🔧 **pod-gc·취소의 ref 미검증 terminate**(DB 신뢰 경계) — 요청 삭제 정리는 ref 가 **그 잡의 DMS 명명**일 때만 지운다(`purge_runner.parse_ref` —

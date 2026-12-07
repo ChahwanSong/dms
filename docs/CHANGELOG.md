@@ -54,6 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
+| 12-07 | — | stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리(dms-ssc 운영 사고 이식) |
 | 11-27 | d52 | 마운트 현황 판정 구멍 둘 — 끊긴 마운트가 「없음」으로 숨던 것·어느 노드에도 안 붙은 스토리지가 「문제 0」이던 것(dms-ssc d207 리뷰 이식) |
 | 11-27 | d49~d51 | 단일·배치 등록 상단 스테퍼 — 단일 작업 4단계·배치 생성 5단계(초안 1)·단계 게이트 순수 함수·Enter 는 다음 단계·제출 더블클릭 그물 |
 | 11-27 | d49~d51 | sync 진행률 — 작업 상세 진행 중 실행·미리보기 행의 dsync·nsync 진행 칸 + mpirun 출력 스트리밍·출력 상한(큰 디렉터리 효율화) |
@@ -114,6 +115,67 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 ---
 
 ## 상세 기록 (최신순)
+
+### 🔧 stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리(dms-ssc 운영 사고 이식) — **구현**(2026-12-07, 배포 전)
+
+사용자(2026-12-07): ssc 운영의 stepper 기아 증상을 보고하며 「근본 해결책으로 starvation 이슈 해결해서 실증 및 푸시까지」, 이어서 「해당
+이슈가 dms-k8s 에도 동일하게 발생할거라 생각해. 일단 이 이슈 및 해결책 구현을 dms-k8s 에 푸시한 뒤, dms-ssc 는 내가 별도 세션에서 적용 및
+푸시 요청할게.」 — 그래서 이 항목은 dms-k8s 라인 구현이다(dms-ssc·main 은 건드리지 않았다).
+
+- **관측(dms-ssc 운영)**: 배치 sync 12건이 몇 시간째 Pending — vcjob·PodGroup·파드 0, Pending 잡 `updated_at` = 생성 시각 그대로(한 번도
+  집히지 않음), Pending→ 전이 0. 같은 시각 scan Running 10건(21시간짜리)이 돌았고 Running→Succeeded 는 틱당 1건이었다.
+- **근본 원인**: `data_jobs.claim_steppable` 은 비종단 다섯 상태를 `ORDER BY updated_at LIMIT 10` 으로 집는데, 상태 그대로인 폴링(vcjob·파드
+  PENDING/RUNNING)과 step_error(B3 `SubmitUndecided`·`poll_failed` 같은 「다음 틱 재시도」 포함)는 `updated_at` 을 쓰지 않는다. 오래 도는 잡이
+  10건 이상이면 그 10건이 매 틱 앞자리를 다시 차지한다 → ① 제출 기아(뒤의 Pending·막 확인된 Executing — 사람이 확인한 sync 도), ② 완료
+  감지 지연(11번째 이후 폴링 잡 — 숨은 채 vcjob TTL 24h 를 넘기면 GC 뒤 `execution_failed` 거짓 실패), ③ 독 행(매 틱 step_error 행은 한 자리
+  영구 점유, JSON 이 깨진 행은 claim 자체를 예외로 죽여 stepper 전면 정지). k8s claim 은 ssc 와 한 글자도 다르지 않아 같은 사고가 그대로
+  재현됐다(Running 10 + 늦은 Pending 6 → 20틱 제출 0, Running 25 중 #20 의 완료 40틱 미감지). **이 결함은 이 라인 BACKLOG 에 2026-10-27
+  코드 읽기로 이미 기록돼 있었다**(「claim_steppable 의 클레임 굶주림」·「깨진 JSON 행 하나가 stepper 틱 전체를 멈춘다」). 그 뒤 증상별 처방만
+  두 번 들어갔다 — 실행 관문 보류 `touch_held`(2026-10-27)·요약 확정 지연 `touch_held`(2026-11-23). 일반 폴링은 처방 밖이었다.
+- **택한 설계**(대안 6개 비교·공정성 증명은 ssc 설계 최종판, 이식 설계는 같은 세션 산출물 design-k8s.md): ① **포화 틱 claim 순환** —
+  `run_once` 가 집힌 행(+ 수화 불가 행) = 10 인 틱에서만 집힌 잡 전부를 **스텝 전에** `DataJobsRepository.rotate_claimed` 한 문장으로
+  `updated_at = now`(steppable 상태·`updated_at < now` 조건부, 전이·사유 코드 없음, PG 하위 질의 `ORDER BY job_id FOR UPDATE SKIP LOCKED` —
+  잠금을 기다리지 않는다) → 비종단 N 건이면 모든 잡이 ⌈N/10⌉(+1 동률) 틱 안에 스텝(DB 영속 LRU 라운드로빈, 스키마 변경 없음). 비포화
+  틱(N < 10)은 쓰기 0 — 폴링 자체는 여전히 `updated_at` 을 쓰지 않는다(부수 쓰기 docstring 넷의 「클레임 순서에 끼어들지 않는다」 의도 유지 —
+  폴링이 쓰지 말아야 한다는 규약은 코드·문서 어디에도 없었고 원 BACKLOG 는 오히려 「폴링마다 민다」를 처방 후보로 적었다). ② **동률 키
+  job_id**(1초 해상도 — 순환된 행끼리는 늘 같은 초). ③ **claim 행 단위 수화 격리** — 깨진 JSON 행은 건너뛰고 `claim_row_unreadable`(그 요청에,
+  10분 감속)로 보고, 포화 판정·순환에 넣는다(`active_worker_pools`·`overlap_gate_jobs` 선례). 순환 실패는 스텝을 막지 않고
+  `stepper_rotation_failed`(10분 감속). **k8s 보강**: 두 진단 기록을 try 로 감쌌다(`_note_adopted` 선례 — 진단 기록 실패가 그 틱의 모든 스텝을
+  막지 않게; dms-ssc 로 옮길 때 같이 가져간다). 기각: limit 상향(어떤 유한 상한이든 장기 잡이 그만큼이면 같은 사고 + 틱 시간 선형), 폴링마다
+  쓰기(비포화에도 쓰기 증폭·의미 변화), 새 컬럼(스키마 변경 없이 같은 효과).
+- **그대로 둔 것**: 확인 게이트(ConfirmPending 은 claim 대상 아님 — `domain.confirm_gated`·배치 도장·회차 CAS·자동 확인·단건 사람 확인),
+  `per_node_limit`·재클램프·drain(drain 이 claim·순환보다 먼저 — 가드 시험), 실행 관문(기다림 순서는 commit_order·단계 — claim 순서 무관),
+  B3 CAS, `touch_held` 두 곳(코드 그대로 — 비포화 틱의 순서 장치이자 결정 지점 표기, 주석만), limit 10, 스키마·사유 코드·프런트(미지
+  event_type 은 요청 활동이 원문 그대로 그린다). 리스 holder 는 이미 파드별(`cli.controller_holder`, 2026-10-25 — ssc 설계의 holder 고유화는
+  해당 없음, ARCHITECTURE 리스 규약 줄에 holder 모양이 없던 드리프트만 고쳤다). LDAP·2패스는 이 라인에 없어(2026-10-26 삭제) ssc 의 LDAP 예산
+  계산·「LDAP 첫 사용 제출」 시험은 뺐다.
+- **틱 시간·DB**: 최악 모형(느린 apiserver 호출당 200ms × 무거운 제출 10 + base 점검 10s) ≈ 18.5s < 실효 리스 ≈29s — 순환은 스텝 수·모양을
+  바꾸지 않아 포락선이 같다. 더하는 것은 포화 틱의 UPDATE 1문장(k8s 실스키마 PG16 실측 0.27~0.42ms, 종단 200k + 비종단 36)과 그만큼의
+  컨트롤러 단일 커넥션 RLock 점유뿐이다(API 는 별도 프로세스·커넥션). updated_at 을 담은 인덱스가 넷이라 HOT 갱신은 아니지만 포화 구간
+  최대 2행/s. 풀리는 몇 틱은 밀린 제출 10건짜리 틱이다(「원래 했어야 할 일」 — N=36 이면 약 4틱 뒤 정상 분포).
+- **updated_at 의미**: 비종단 steppable 잡은 비포화 구간 「마지막 변화」, 포화 구간 「마지막 변화 또는 마지막 claim」. 상태 진입 시각은
+  state_transitions(`metrics._ENTERED_AT` — 주석의 상태 밖 쓰기 목록에 기존 누락 `touch_held` 와 순환을 더했다). 종단 잡만 보는 소비자(GC·만료·
+  base 점검 표본·metrics 수행시간)는 무관. `PV_OWNER_READ_ATTEMPTS`(20)는 「틱」이 아니라 「방문」 수가 됐다(주석).
+- **시험**(재현부터 — 수정 전 18 red: sqlite·실제 PG16 둘 다): 새 `tests/test_stepper_claim_rotation.py` — 기아 재현(Running 10·25 + 늦은
+  scan·sync Pending), 확인된 sync 의 exec_preflight, 뒤쪽 완료 감지(25-20·12-11 — 모든 ref 가 상한 안에 폴링), 「다음 틱 재시도」 독 행
+  (step_error·k8s 고유 `SubmitUndecided`), 순환 계약(전이 없음), 비포화 쓰기 0·drain 가드, 깨진 행 건너뜀·보고·순환, 순환 실패 감속, 진단 기록
+  실패가 스텝을 막지 않음. `test_repo_data_jobs_stepper.py` — 동률 키, `rotate_claimed` 조건(종단·ConfirmPending·미래 시각·없는 id·빈 목록 SQL
+  0), PG·sqlite SQL 모양, 깨진 행 보고, `touch_held` 가드, **PG 전용 실제 잠금**(다른 커넥션의 FOR UPDATE 를 lock_timeout 2s 안에 건너뜀). 기존
+  시험: `test_rm_holds_…`(보류 rm 시각을 2000 으로 심고 `>` — 비포화라 `touch_held` 고정을 이 시험이 맡는다), `test_held_jobs_rotate_out_of_the_
+  claim_front`(포화 13건 — 순환만으로 통과해 `touch_held` 고정이 풀린다; 실시각 같은 초 동률로 7/30 흔들려 시각을 명시), `test_corrupt_phase_
+  refs_…`(run_once 단언 — 깨진 행은 건너뛰고 겹치는 잡은 계속 보류, fail-closed 유지).
+- **검증**: 재현 다섯 파일 수정 후 sqlite 79 passed·1 skipped / PG16 80 passed, 포화 시험 두 파일 20회 반복 20/20, stepper·batch·overlap·
+  data_jobs·controller·submit·claim 서브셋 3회 1524 passed ×3, 백엔드 전수 6688 passed · 20 skipped. 변이 13개(touch_held 두 곳·순환 없음·
+  무조건 순환·수화 불가 행 미계수·감속 없음·진단 try 제거 둘·동률 키 제거·순환 상태·시각 가드 제거·순환 잠금 대기·행 격리 제거)가 sqlite·PG
+  모두 red.
+- **문서**: ARCHITECTURE §4 새 불변식 「stepper claim 순환」·흐름도(+ sync/rm 은 실행 단계도 Executing 유지 — Running 은 scan 전용, 드리프트)·
+  리스 holder 모양(드리프트)·느린 틱 줄·모듈 표·결합점, `deploy/README.md` 새 §12f 「stepper 큐 진단」 + §14-4 한 줄, BACKLOG 두 항목 해소 +
+  「stepper claim 순환 후속 — 2026-12-07」(planner LIMIT 50 독 요청·고아 스윕 독 행·데이터 경로 k8s 호출 요청 타임아웃·리스 획득 창·수화 불가 행
+  종단·규모·의미 이원화·dms-ssc 반영).
+- **운영 주의**: 릴리스 직후 쌓인 기아가 있으면 1틱째 장기 잡 10건이 순환되고 2틱째부터 가장 오래된 Pending 이 제출된다. 숨어 있던 완료의
+  vcjob 이 이미 TTL 로 지워졌다면 `execution_failed` 로 기록된다(새 피해가 아니라 이미 난 피해가 드러남). 관측점: 이벤트
+  `stepper_rotation_failed`·`claim_row_unreadable` 0, `Pending→Preflight`(actor=stepper) 전이, `submit_wait_seconds` 꼬리. 스키마 변경이 없어
+  되돌림 안전(기아만 돌아온다). 테스트베드 실증·태그는 빌드할 때 채운다.
 
 ### 🔧 마운트 현황 판정 구멍 둘 — 끊긴 마운트가 「없음」으로 숨던 것·어느 노드에도 안 붙은 스토리지가 「문제 0」이던 것(dms-ssc d207 리뷰 이식) — **완료·실증**(2026-11-27, d52)
 

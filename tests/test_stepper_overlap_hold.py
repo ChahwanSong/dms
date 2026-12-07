@@ -170,19 +170,21 @@ def test_wait_graph_has_no_cycle_and_someone_progresses():
 
 # ---- 보류·해제 -----------------------------------------------------------------------------------------------------
 
-def test_rm_holds_while_overlapping_sync_executes_then_proceeds(repos):
+def test_rm_holds_while_overlapping_sync_executes_then_proceeds(repos, db):
     adapter = StubExecutionAdapter()
     k_rid, k_jid = sync_job(repos, "data", "backup", refs=("exec_preflight", "execution"))
     adapter.script(f"stub-execution-{k_jid}", [ExecStatus.RUNNING] * 10)
     j_rid, j_jid = rm_job(repos, "data/old")
-    before = repos.data_jobs.get_job(j_jid)["updated_at"]
+    # 보류될 잡의 시각을 과거로 심는다 -- 잡 2건(비포화)이라 run_once 의 포화 틱 claim 순환(2026-12-07)은 일어나지 않으므로,
+    # 이 값을 움직이는 것은 실행 관문 보류의 touch_held 뿐이다(같은 초 비교 `>=` 로는 touch 가 없어도 통과했다).
+    db.execute("UPDATE data_jobs SET updated_at = '2000-01-01T00:00:00Z' WHERE job_id = :j", {"j": j_jid})
     results = _stepper(repos, adapter).run_once()
     assert results[j_jid] == "held"
     assert _phases(adapter, j_jid) == []                        # exec_preflight 를 내지 않았다
     job = repos.data_jobs.get_job(j_jid)
     assert job["state"] == "Executing"
     assert job["worker_pool"]["overlap_hold"] == {"request_id": k_rid, "phase": "exec_preflight"}
-    assert job["updated_at"] >= before
+    assert job["updated_at"] > "2000-01-01T00:00:00Z"           # 보류가 claim 큐 뒤로 밀었다(touch_held)
     holds = _events(repos, j_rid, "path_overlap_hold")
     assert len(holds) == 1
     assert holds[0]["payload"]["conflict_request_id"] == k_rid
@@ -257,12 +259,19 @@ def test_corrupt_phase_refs_of_the_other_hold_fail_closed(repos, db):
     db.execute("UPDATE data_jobs SET phase_refs = :p, state = 'Executing' WHERE job_id = :j",
                {"p": "{broken", "j": k_jid})
     j_rid, j_jid = sync_job(repos, "data/sub", "x")
-    # (깨진 phase_refs 행은 claim_steppable 의 JSON 해석에서 틱 전체를 멈추므로 관문을 직접 부른다 -- 관문의 후보 질의는
-    # 그 행을 "corrupt" 로 싣고 단계 2(돌고 있을 수 있다)로 본다.)
+    # 관문의 후보 질의는 깨진 phase_refs 행을 "corrupt" 로 싣고 단계 2(돌고 있을 수 있다)로 본다 -- 관문을 직접 불러 판정을
+    # 고정한다.
     assert repos.requests.overlap_gate_jobs()[0]["phase_refs"] == "corrupt"
     job = repos.data_jobs.get_job(j_jid)
     assert _stepper(repos, adapter)._overlap_hold(job, GATE_START, "exec_preflight") is True
     assert _events(repos, j_rid, "path_overlap_hold")[0]["payload"]["conflict_level"] == 2
+    # 실제 틱도 돈다(2026-12-07 claim 행 단위 수화 격리 -- 예전엔 깨진 행 하나가 claim_steppable 의 JSON 해석에서 틱 전체를
+    # 멈췄다): 깨진 행은 건너뛰고 보고만 하며(스텝·전이 없음), 겹치는 잡은 그 행 때문에 계속 보류된다(fail-closed 유지).
+    results = _stepper(repos, adapter).run_once()
+    assert results[j_jid] == "held"
+    assert k_jid not in results
+    assert len(_events(repos, k_rid, "claim_row_unreadable")) == 1
+    assert db.query_one("SELECT state FROM data_jobs WHERE job_id = :j", {"j": k_jid})["state"] == "Executing"
 
 
 def test_non_dict_worker_pool_is_not_held_but_fails_closed(repos, db):
@@ -344,16 +353,27 @@ def test_scan_earlier_at_gate_goes_before_later_rm(repos, db):
 
 def test_held_jobs_rotate_out_of_the_claim_front(repos, db):
     """보류 잡 10건 이상이 클레임 앞자리(updated_at 오름차순 LIMIT 10)를 차지해도, 보류마다 updated_at 을 밀어 풀어 줄
-    잡(실행 중인 상대)이 결국 클레임된다 -- 그렇지 않으면 영원히 보류다."""
+    잡(실행 중인 상대)이 결국 클레임된다 -- 그렇지 않으면 영원히 보류다.
+
+    (2026-12-07 부터는 잡 13건 -- 포화 -- 이라 run_once 의 포화 틱 claim 순환과 touch_held 가 함께 풀어 준다. 이 시험은 e2e
+    생존성으로 남고, touch_held 자체의 고정은 비포화 시험 test_rm_holds_while_overlapping_sync_executes_then_proceeds 의
+    updated_at 단언이 맡는다.)
+
+    시각은 명시한다: 시험 틱은 한 초 안에 돌아 순환·touch_held 가 찍는 실시각이 모두 같은 초다. 그대로 두면 상대 k 와 밀린
+    보류 잡이 같은 시각이 되어 claim 순서가 동률 키(job_id = uuid)에 달린다 -- 수정 뒤 실측 7/30 실패. 그래서 k 는 보류 잡보다
+    뒤·실시각보다 앞으로 심고, 틱마다 그 틱에 쓰인 시각을 틱 번호 시각으로 옮겨 운영 루프(5s 간격 -- 틱마다 다른 초)를
+    흉내 낸다. (수정 전 코드는 sqlite 의 동률 순서 = 삽입 순으로 먼저 만든 k 가 이겨 통과했다.)"""
     adapter = StubExecutionAdapter()
     k_rid, k_jid = sync_job(repos, "data", "backup", refs=("exec_preflight", "execution"))
     adapter.script(f"stub-execution-{k_jid}", [ExecStatus.RUNNING])   # 한 번 더 폴링되면 성공
     held = [rm_job(repos, f"data/d{i}") for i in range(12)]
     db.execute("UPDATE data_jobs SET updated_at = '2000-01-01T00:00:00Z' WHERE job_id <> :k", {"k": k_jid})
-    for _ in range(6):
+    db.execute("UPDATE data_jobs SET updated_at = '2000-01-01T00:00:01Z' WHERE job_id = :k", {"k": k_jid})
+    for t in range(6):
         _stepper(repos, adapter).run_once()
         if repos.data_jobs.get_job(k_jid)["state"] == "Succeeded":
             break
+        db.execute("UPDATE data_jobs SET updated_at = :a WHERE updated_at > '2001'", {"a": f"2000-01-01T01:00:{t:02d}Z"})
     assert repos.data_jobs.get_job(k_jid)["state"] == "Succeeded"
 
 
