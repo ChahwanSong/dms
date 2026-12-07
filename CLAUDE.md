@@ -193,7 +193,7 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 
 ## 테스트·검증
 
-- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~10분, 6668+ passed · 19 skipped — 2026-11-27 마운트 현황 판정 구멍 둘·이식 리뷰 후속 기준)
+- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~10분, 6690+ passed · 20 skipped — 2026-12-07 stepper claim 기아(선두 차단) 수정 기준)
 - 프론트: `cd frontend && npx vitest run` (2432+ passed, 137 파일 — 2026-11-27 마운트 현황 판정 구멍 둘·이식 리뷰 후속 기준) · `npx tsc -b`
 - e2e(실 브라우저): `cd frontend && npm run test:e2e` (43 passed, 19 spec — 빌드 포함, 2026-11-26 sync 진행률·단계별 등록 기준) — **CI 없음, 수기 게이트**(이미지 빌드 전 게이트는
   `deploy/README.md` §8 「이미지 빌드 전 게이트」)

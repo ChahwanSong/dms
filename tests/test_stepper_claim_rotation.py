@@ -13,7 +13,7 @@ step_error 로 끝난 스텝(B3 SubmitUndecided 「결과 모름 -- 다음 틱 �
 깨진 행)도 여기서 재현한다. 실행 관문 보류·요약 확정 지연의 touch_held 는 증상별 처방이라 일반 폴링은 덮지 못한다.
 
 기대 동작(설계 -- 포화 틱 claim 순환): 집힌 행이 claim 상한(10)과 같은 틱이면 집힌 잡 전부를 스텝 전에 큐 뒤로 보낸다. 그래서
-비종단 N 건이면 모든 잡이 ⌈N/10⌉(+1 동률) 틱 안에 한 번 스텝된다. 집힌 행이 10보다 적은 틱(비포화)은 모든 행이 이미 집혔으니
+steppable 잡(ConfirmPending 제외)이 N 건이면 모두 ⌈N/10⌉(+1 동률) 틱 안에 한 번 스텝된다(지연 0 이 아니라 스윕 상한). 집힌 행이 10보다 적은 틱(비포화)은 모든 행이 이미 집혔으니
 아무것도 쓰지 않는다(가드). 상태·전이는 남기지 않는다(touch_held 와 같은 계약).
 
 결정성: 막는 잡(폴링 RUNNING·독 행)의 시각을 2000년으로 심는다. 수정 전에는 그 잡들에 쓰기가 없으니 대상 잡은 어떤 틱에서도
@@ -176,7 +176,7 @@ class _H:
 
 
 def _bound(n):
-    """설계 상한: 비종단 N 건이면 ⌈N/10⌉ 틱(+1 동률 -- 대상의 마지막 쓰기와 같은 초에 일어난 순환)."""
+    """설계 상한: steppable N 건이면 ⌈N/10⌉ 틱(+1 동률 -- 대상의 마지막 쓰기와 같은 초에 일어난 순환)."""
     return math.ceil(n / _LIMIT) + 1
 
 
@@ -410,3 +410,57 @@ def test_diagnostic_event_failure_does_not_block_steps(db, monkeypatch, event_ty
     assert attempted == [event_type]                                         # 진단 기록을 시도는 했다
     assert all(results.get(j) == "Running" for j in running), results       # 도는 잡은 모두 폴링됐다
     assert set(h.adapter.polled) >= {f"x-exec-{j}" for j in running}
+
+
+def test_step_error_event_failure_does_not_abort_the_tick(db, monkeypatch):
+    # (2026-12-07 리뷰) 스텝 예외의 step_error 기록(DB 쓰기)이 실패해도 run_once 밖으로 던지지 않는다 -- 던지면 그 틱의 나머지
+    # 집힌 잡이 스텝되지 않고, 포화 틱이면 그 잡들은 이미 순환으로 큐 뒤에 가 있어 한 스윕을 통째로 잃는다(수정 전에는 다음 틱
+    # 맨 앞이었다). _note_unreadable·_rotate 의 진단 기록과 같은 원칙.
+    h = _H(db)
+    jobs = [h.running(_at(i)) for i in range(12)]
+    claimed = [jid for jid, _ref in jobs[:_LIMIT]]
+    bad_jid, bad_ref = jobs[0]                                               # claim 맨 앞(가장 오래됨)
+    real_poll = h.adapter.poll
+
+    def poll(ref):
+        if ref == bad_ref:
+            raise RuntimeError("apiserver hiccup")
+        return real_poll(ref)
+    monkeypatch.setattr(h.adapter, "poll", poll)
+    real = h.repos.observability.record_event
+    attempted = []
+
+    def flaky(**kw):
+        if kw.get("event_type") == "step_error":
+            attempted.append(kw.get("request_id"))
+            raise RuntimeError("events insert failed")
+        return real(**kw)
+    monkeypatch.setattr(h.repos.observability, "record_event", flaky)
+    results = h.tick()                                                       # 예외 없이 돈다
+    assert attempted == [h.request_id(bad_jid)]                              # 기록을 시도는 했다
+    assert results[bad_jid] == "error:RuntimeError"
+    assert all(results.get(j) == "Running" for j in claimed[1:]), results   # 뒤의 집힌 잡 9건도 그 틱에 폴링됐다
+    assert set(h.adapter.polled) >= {f"x-exec-{j}" for j in claimed[1:]}
+
+
+def test_unreadable_row_repaired_by_sql_resumes_and_becomes_cancellable(db):
+    # (2026-12-07 리뷰 -- deploy/README.md §12f 「claim_row_unreadable」의 「할 일」 고정) 깨진 행은 고치기 전에는 취소·삭제로
+    # 치울 수 없다: 취소 라우트(routes_requests.cancel_request)의 첫 읽기 list_jobs 가 같은 수화로 예외(→ 500)이고, 요청 삭제는
+    # 비종단이라 거부된다. 런북이 말하는 길은 「JSON 칸을 SQL 로 유효한 JSON 으로 고친다」 하나다 -- 고치면 다음 틱에 이어지고
+    # 취소 경로의 읽기도 된다.
+    h = _H(db)
+    bad = h.job("scan", "2000-01-01T00:30:00Z")
+    rid = h.request_id(bad)
+    good_wp = h.db.query_one("SELECT worker_pool FROM data_jobs WHERE job_id = :j", {"j": bad})["worker_pool"]
+    h.db.execute("UPDATE data_jobs SET worker_pool = '{broken' WHERE job_id = :j", {"j": bad})
+    h.tick()
+    assert h.raw_state(bad) == "Pending" and len(h.events("claim_row_unreadable")) == 1
+    with pytest.raises(ValueError):                                          # JSONDecodeError -- 취소 라우트는 500
+        h.repos.data_jobs.list_jobs(request_id=rid)
+    refused = h.repos.request_purges.delete_terminal(rid, actor="admin", artifact_base=None, quiet_seconds=0)
+    assert refused == {"deleted": False, "reason": "request_not_deletable"}
+    h.db.execute("UPDATE data_jobs SET worker_pool = :wp WHERE job_id = :j", {"wp": good_wp, "j": bad})   # 운영자 수리
+    assert [j["job_id"] for j in h.repos.data_jobs.list_jobs(request_id=rid)] == [bad]   # 취소 경로의 읽기가 된다
+    h.tick()
+    assert h.raw_state(bad) != "Pending"                                     # 다음 틱에 이어진다
+    assert len(h.events("claim_row_unreadable")) == 1

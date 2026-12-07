@@ -653,12 +653,16 @@ class DataJobsRepository:
     def rotate_claimed(self, job_ids) -> int:
         """포화 틱 claim 순환(2026-12-07, stepper.run_once): 이번 틱에 집힌 잡의 updated_at 을 now 로 밀어 claim 큐 뒤로
         보낸다. 상태 그대로인 폴링·step_error(B3 SubmitUndecided 「다음 틱 재시도」 포함)는 updated_at 을 쓰지 않으므로, 이 순환이
-        없으면 오래 도는 잡 limit 건이 매 틱 앞자리를 다시 차지한다(선두 차단). 순환이 있으면 비종단 N 건이 ⌈N/limit⌉(+1 동률)
-        틱 안에 모두 한 번 스텝된다.
+        없으면 오래 도는 잡 limit 건이 매 틱 앞자리를 다시 차지한다(선두 차단). 순환이 있으면 steppable 잡(_STEPPABLE_STATES --
+        ConfirmPending 제외) N 건이 ⌈N/limit⌉(+1 동률) 틱 안에 모두 한 번 스텝된다. 단서(2026-12-07 리뷰): 이 상한은 순환이
+        찍는 컨트롤러 시계 기준이다 -- updated_at 이 컨트롤러 now 보다 **미래**인 steppable 행(시계가 앞선 API 파드의 전이,
+        set_job_state 는 호출 프로세스 시계를 쓴다; DB 직접 쓰기)은 포화가 이어지는 동안 갓 순환된 행들 뒤에 서서 컨트롤러 시계가
+        그 값을 지날 때까지 집히지 않는다. 그래서 상한은 쓰는 프로세스 사이 시계 스큐만큼 늘고, 먼 미래 값(직접 쓰기)이면 운영자가
+        고친다(deploy/README.md §12f). 수정 전 코드도 같다(회귀 아님). 근본 처방 후보는 BACKLOG 「stepper claim 순환 후속」.
 
         - 조건부: steppable 상태이고 updated_at < now 인 행만 민다. claim 과 이 문장 사이에 종단(취소)되거나 ConfirmPending 으로
           간 잡은 건드리지 않는다(종단 시각 단조성·확인 게이트 무관). 시각을 뒤로 돌리지 않는다(시계가 앞선 다른 프로세스가 미래
-          시각을 찍은 행은 이미 큐 맨 뒤다). 같은 초에 이미 now 인 행도 다시 쓰지 않는다.
+          시각을 찍은 행은 이미 순환된 행들보다 뒤다 -- 위 단서). 같은 초에 이미 now 인 행도 다시 쓰지 않는다.
         - 전이가 아니다: 상태·reason_code·state_transitions 를 남기지 않는다(touch_held 와 같은 계약 -- 일어나지 않은 전이).
         - 잠금을 기다리지 않는다: PG 는 하위 질의가 job_id 순 FOR UPDATE SKIP LOCKED 로 자기가 잠근 행만 민다 -- API 취소
           (set_job_state FOR UPDATE)·record_phase_ref FOR UPDATE·배치 확인 도장이 쥔 행은 건너뛰고 다음 포화 틱에 다시 순환된다.

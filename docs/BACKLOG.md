@@ -610,13 +610,34 @@ CHANGELOG 「stepper claim 기아(선두 차단) 수정 — …」. 지금 동�
   파드가 함께 획득할 창이 있다. 처방 후보: PG `FOR UPDATE` 또는 조건부 UPDATE 영향 행 수. B3 CAS 가 이중 진행은 막는다.
 - 💡 **수화 불가 행의 종단 처리** — 지금은 건너뛰고 보고만 한다(실행 관문은 그 행을 단계 2 로 보고 겹치는 잡을 계속 보류시킨다). k8s 는
   phase_refs 없이도 라벨 조회(`unrecorded_refs(job_id, [])`)로 객체를 찾을 수 있어 fail-closed 종단 + 라벨 회수가 가능하다. 새 사유 코드(양쪽
-  등록)와 「DB 손상 → 종단」 결정이 필요하다.
+  등록)와 「DB 손상 → 종단」 결정이 필요하다. **취소 경로도 깨진 행을 못 읽는다**(2026-12-07 리뷰 확인 — `cancel_request` 의 첫 읽기
+  `data_jobs.list_jobs` 와 `get_job` 이 같은 `_hydrate` 라 JSONDecodeError → 500, `terminate_job` 까지 가지 못한다; 요청 삭제는 비종단 잡이라
+  `request_not_deletable`·`request_job_active`). 그래서 지금 런북(`deploy/README.md` §12f)은 「SQL 로 JSON 칸을 고친 뒤 취소」 하나다 — 시험
+  `test_unreadable_row_repaired_by_sql_resumes_and_becomes_cancellable` 이 이 전제를 고정한다(취소가 깨진 행을 견디게 바꾸면 런북·시험을 같이).
 - 💡 **규모(steppable N ≥ 수백)** — 스윕 = ⌈N/10⌉ 틱이라 N=640 이면 5분이다. 비종단 steppable N·스윕 길이 계측(대시보드)과 어댑터 제출 수
   계측을 먼저 둔다. 임계를 넘으면 시간 상자형 다중 청크·레인 분리(Pending 예약 k칸 + 나머지, 두 레인 모두 순환)·일괄 LIST 폴링 가운데 하나.
+  **벽시계 창의 재시도 횟수가 스윕에 반비례한다**(2026-12-07 리뷰): 창 안 재시도 = 창 / 방문 간격이다. `execution_volcano.SUBMIT_UNDECIDED_WINDOW_SECONDS`
+  (300s, 「create 결과 모름 + 다시 읽으니 없음」)는 N 이 대략 600 을 넘어 스윕 ≥ 300s 면 다시 만들기를 한 번만 해 보고 `submit_failed`(비포화는
+  약 60번), `stepper.SUMMARY_DEFER_MAX_SECONDS`(20분)는 N 이 대략 2400 을 넘으면 둘째 방문에 만료된다. 수정 전에는 그런 잡이 아예 방문되지 않았으니
+  회귀는 아니다 — 스윕 길이 계측을 들일 때 이 창들을 함께 본다(두 상수 주석에 적었다).
 - 📝 **포화 구간 updated_at 의미 이원화** — steppable N ≥ 10 이면 비종단 updated_at 은 「마지막 변화 또는 마지막 claim」이다(진단 규칙
   `deploy/README.md` §12f). 진단에 「마지막 변화」가 꼭 필요해지면 `last_polled_at` 분리(원 BACKLOG 의 처방 후보)를 다시 본다.
-- 📝 **dms-ssc 반영** — 같은 수정(포화 틱 순환·동률 키·수화 격리·진단 기록 try 보강)을 사용자가 별도 세션에서 dms-ssc 에 옮긴다(ssc 는 리스
-  holder 파드 고유화까지 필요 — dms-k8s 는 2026-10-25 부터 `cli.controller_holder`).
+- 🔍 **미래 시각 행은 포화 동안 claim 되지 않는다**(2026-12-07 리뷰, 수정 전도 같음 — 회귀 아님) — 순환은 컨트롤러 시계(`utc_now_iso`)를 찍고
+  `updated_at < :now` 가드로 미래 행을 당기지 않으므로, updated_at 이 컨트롤러 now 보다 뒤인 steppable 행(시계가 앞선 API 파드의 전이 —
+  `set_job_state` 는 호출 프로세스 시계; DB 직접 쓰기)은 포화가 이어지는 동안 갓 순환된 행들 뒤에 선다. 상한이 시계 스큐만큼 늘고 먼 미래 값이면
+  무기한이다(문서화: `rotate_claimed` docstring·ARCHITECTURE 「stepper claim 순환」·§12f — 운영자가 고친다). 근본 처방 후보: claim 정렬 키를
+  `CASE WHEN updated_at > :now THEN '' ELSE updated_at END, job_id` 로 바꿔 미래 행을 가장 오래된 것으로 접고, 순환 가드를 steppable 행에
+  한해 `updated_at <> :now` 로(종단 행은 상태 가드가 계속 막아 종단 시각 단조성 유지). claim 이 :now 를 받아야 하고 시각을 뒤로 돌리는 첫 쓰기가
+  된다 — 「now 로 접기」만으로는 안 된다(매 틱 직전 회차에 순환된 행이 그보다 앞서 계속 굶는다). 시계 스큐가 실제로 관측되면 한다.
+- 📝 **대시보드 근사 오차 문구가 포화 구간을 반영하지 않는다**(2026-12-07 리뷰, 기존 부정확성) — `frontend/src/features/dashboard/JobStatsSection.tsx`
+  의 「스테퍼 틱 오차 ±10초」·「스테퍼 틱 5초 오차」(`lib/types.ts` 주석도)는 첫 RUNNING 관측·종단 감지가 매 틱이라고 가정한다. steppable N ≥ 10
+  이면 한 방문 = ⌈N/10⌉ 틱이라 오차가 ⌈N/10⌉×5s 단위로 는다(백엔드 `metrics.py` 주석은 「스테퍼 방문 ±2회」로 고쳤다). 수정 전에는 포화 시 오차가
+  무한이었으니 악화는 아니다 — 프런트는 이번에 바꾸지 않았다.
+- 📝 **dms-ssc 반영 필요** — 같은 수정(포화 틱 순환·동률 키·수화 격리·진단 기록 try 보강 셋 — `claim_row_unreadable`·`stepper_rotation_failed`·
+  `step_error`)과 문서 단서(미래 시각 행·창 재시도·§12f 의 「SQL 수리 뒤 취소」)를 사용자가 별도 세션에서 dms-ssc 에 옮긴다(사용자 결정
+  2026-12-07 — 이 세션은 dms-k8s 만). ssc 는 리스 holder 파드 고유화까지 필요하고(dms-k8s 는 2026-10-25 부터 `cli.controller_holder`), LDAP
+  예산·2패스(dms-k8s 엔 없음)의 틱 시간 계산과 「LDAP 첫 사용 제출」 시험이 더 든다 — ssc 기준 설계 최종판과 부분 패치는 이 세션 산출물
+  (`~/.claude/jobs/18e6f484/tmp/ssc-starve/handoff/`).
 
 ### ③ 공용 디렉터리(SHARED_DIR) 후속 — 2026-11-03
 
@@ -965,7 +986,7 @@ testbed 저장소. 2026-11-06 신규 테스트베드 항목(9·10·12·13 워커
   칼럼(last_polled_at)으로, 또는 폴링마다 민다(updated_at 을 나이·GC 기준으로 쓰는 곳 — `mark_exec_submitted` 가 일부러 안 건드리는 이유 — 을
   먼저 본다).
 - ~~🔧 **깨진 JSON 행 하나가 stepper 틱 전체를 멈춘다**~~ — 해소(2026-12-07, 같은 CHANGELOG 항목 — claim 행 단위 수화 격리, 그 행은 건너뛰고
-  `claim_row_unreadable` 로 보고; fail-closed 종단은 후속 (v)). 원 기록: (같은 발견) — steppable 행의 `phase_refs`·`worker_pool`·`options` 가 깨진 JSON 이면
+  `claim_row_unreadable` 로 보고; fail-closed 종단은 후속 절 「stepper claim 순환 후속 — 2026-12-07」의 「수화 불가 행의 종단 처리」). 원 기록: (같은 발견) — steppable 행의 `phase_refs`·`worker_pool`·`options` 가 깨진 JSON 이면
   `claim_steppable` 안의 `_hydrate` 가 예외를 올려 매 틱 모든 잡이 멈춘다. 처방: 행 단위 격리(그 행만 이벤트를 남기고 건너뛰거나 fail-closed
   종단 — DB 가 신뢰 경계).
 - 🔧 **pod-gc·취소의 ref 미검증 terminate**(DB 신뢰 경계) — 요청 삭제 정리는 ref 가 **그 잡의 DMS 명명**일 때만 지운다(`purge_runner.parse_ref` —

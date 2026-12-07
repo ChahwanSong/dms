@@ -3396,8 +3396,11 @@ strategy 는 replicas 1 의 기본값과 같다). 그래서 이 버전 뒤 **첫
 PodGroup·파드가 하나도 없었고, Pending 잡의 `updated_at` 은 생성 시각 그대로였다. 같은 시각 scan Running 10건(21시간짜리)이 stepper
 claim 10자리를 매 틱 다시 차지했다(상태 그대로인 폴링은 `updated_at` 을 쓰지 않는다). 2026-12-07 부터 stepper 는 **포화 틱**(한 틱에
 집힌 잡 = 상한 10)에서만 집힌 잡 전부를 스텝 전에 큐 뒤로 보낸다(`docs/ARCHITECTURE.md` §4 불변식 「stepper claim 순환」). 그래서
-steppable(Pending·Preflight·PreviewRunning·Executing·Running) 잡이 N 건이면 모든 잡이 ⌈N/10⌉ 틱(+1, 틱 5s) 안에 한 번 스텝된다 —
-픽업·완료 감지 공통 상한. 예: N=36 이면 ≤ 25초, 배치 하나(최대 64)면 ≤ 40초.
+steppable(Pending·Preflight·PreviewRunning·Executing·Running — 확인 대기 ConfirmPending 은 세지 않는다) 잡이 N 건이면 모든 잡이
+⌈N/10⌉ 틱(+1, 틱 5s) 안에 한 번 스텝된다 — 픽업·완료 감지 공통 상한(지연 0 이 아니라 이 상한 안으로 묶인다). 예: N=25 면 ≤ 20초,
+N=36 이면 ≤ 25초, 배치 하나(최대 64)면 ≤ 40초. 단서: 순환은 컨트롤러 시계를 찍으므로 상한은 파드 사이 시계 스큐만큼 늘고,
+`updated_at` 이 지금보다 **미래**인 steppable 잡(시계가 앞선 API 파드의 전이, DB 직접 쓰기)은 포화가 이어지는 동안 컨트롤러 시계가
+그 값을 지날 때까지 집히지 않는다 — 먼 미래 값이면 `UPDATE data_jobs SET updated_at = '<지금 UTC, 2026-12-07T05:00:00Z 꼴>' WHERE job_id = '<id>'` 로 고친다.
 
 **`updated_at` 읽는 법**(비종단 잡):
 
@@ -3417,7 +3420,7 @@ steppable(Pending·Preflight·PreviewRunning·Executing·Running) 잡이 N 건�
 | 이벤트 | 뜻 | 할 일 |
 |---|---|---|
 | `stepper_rotation_failed`(request 없음, 10분에 1회) | 순환 UPDATE 가 실패했다 — DB 쓰기 장애. 스텝은 계속하지만 실패가 이어지면 기아가 돌아온다 | DB 상태(`/readyz`·CNPG) 확인 |
-| `claim_row_unreadable`(그 요청에, 같은 잡 10분에 1회) | 잡 행의 JSON 컬럼(worker_pool·phase_refs 등)이 깨져 stepper 가 그 행을 건너뛴다(예전엔 이런 행 하나가 stepper 전체를 멈췄다). 그 잡은 스텝·전이되지 않는다 | 행을 고치거나 그 요청을 취소·삭제한다 |
+| `claim_row_unreadable`(그 요청에, 같은 잡 10분에 1회) | 잡 행의 JSON 컬럼(options·worker_pool·precondition·result_summary·preview_summary·volcano_job_ref·phase_refs)이 깨져 stepper 가 그 행을 건너뛴다(예전엔 이런 행 하나가 stepper 전체를 멈췄다). 그 잡은 스텝·전이되지 않는다(payload `error` 는 예외 이름뿐 — 어느 칸인지는 행을 읽어 찾는다) | 잡 행의 깨진 JSON 칸을 SQL 로 유효한 JSON 으로 고친다(원래 값을 알면 그 값). 고치면 다음 틱에 이어지고, 원래 값을 몰라 그 잡을 끝내려면 고친 **뒤** 포탈에서 취소한다(phase_refs 를 잃었으면 `kubectl --context <ctx> -n dms get vcjob,pod -l dms.io/job-id=<job id>` 로 남은 객체를 확인). 고치기 전에는 취소·삭제로 치울 수 없다 — 취소 라우트는 같은 수화를 거쳐 500 이 나고, 요청 삭제는 비종단 잡이라 거부된다(`request_not_deletable`·`request_job_active`) |
 
 깨진 행은 실행 관문(rm 경로 겹침)에서 「돌고 있을 수 있음」으로 보여 **경로가 겹치는 잡을 계속 보류시킨다**(겹치는 잡에 이벤트
 `path_overlap_hold` — 상대 요청 id 가 그 깨진 행의 요청이다). 깨진 행을 정리하면 다음 틱에 이어진다.

@@ -109,6 +109,9 @@ class K8sTransient(Exception):
 # 다시 읽어 보니 객체가 **없거나 삭제 중인** 제출(409·create 결과 모름 뒤)을 다음 틱으로 미루는 상한(초, 이름별 첫 관측부터). 넘기면 종전
 # submit_failed -- 웹훅 장애 같은 지속 5xx 가 잡을 영원히 Pending 에 붙잡지 않게. 객체가 있는지조차 모르는 경우(다시 읽기 실패)는
 # 상한 없이 미룬다: 접으면 객체는 돌고 잡만 FAILED 인 B3 그대로이고, 폴링도 같은 GET 실패를 상한 없이 step_error 로 남긴다.
+# 창 안 재시도 횟수 = 창 / 방문 간격(2026-12-07 리뷰): 비포화면 매 틱(5s → 약 60번)이지만 stepper claim 포화 구간의 방문 간격은
+# ⌈steppable N/10⌉×5s 라(stepper 모듈 docstring 「claim 순환」), 스윕이 창보다 길면(N 이 대략 600 초과) 다시 만들기를 한 번만
+# 해 보고 submit_failed 다. 규모 계측(스윕 길이)을 들일 때 이 창을 함께 본다(BACKLOG 「stepper claim 순환 후속」).
 SUBMIT_UNDECIDED_WINDOW_SECONDS = 300
 
 # 잡 id 를 라벨 셀렉터에 넣기 전 형식 검사(DB 신뢰 경계 -- 쉼표·연산자가 섞이면 셀렉터가 넓어진다). k8s 라벨 값 문법.
