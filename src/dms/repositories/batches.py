@@ -1,6 +1,7 @@
 import uuid
 from ..db import Database, dump_json, load_json, utc_now_iso
-from ..domain import TERMINAL_REQUEST_STATES, confirm_gated
+from ..domain import SKIP_PREVIEW_OPERATIONS, TERMINAL_REQUEST_STATES, confirm_gated
+from ..skip_preview import SKIP_PREVIEW_ACTOR
 from .data_jobs import DataJobsRepository
 from .requests import batch_match
 
@@ -46,6 +47,9 @@ ROUND_VIAS = ("rescan", "schedule")
 # batch_id 를 담지만 배치 기록 삭제(delete)가 지우지 않는 테이블: requests -- 자식 요청은 실행 감사 이력이라 보존하고(delete
 # docstring), 배치 단위 삭제(delete_batch)는 요청 삭제 몸통(_purge_locked)이 batch_id 로 전부 지운다.
 BATCH_DELETE_EXEMPT_TABLES = ("requests",)
+# 미리보기 생략 배치의 대기열 감사(batch/skip_preview_items_queued, 2026-12-08)에 싣는 seq 목록 상한(실패분 재실행 수천 건에서
+# 감사 행이 커지지 않게 -- count 는 전체 수다).
+_QUEUED_AUDIT_SEQS = 200
 
 # 배치 항목 상태(라우트·orchestrator 가 쓰는 전부). 상세 요약(view=summary)의 status_counts 가 이 키를 0 으로 먼저 깐다 --
 # 화면의 상태 칩이 「0개」를 「모름」과 구별해 보이게(0 은 정상값). 밖의 값(DB 변조)은 그 이름 그대로 센다.
@@ -561,7 +565,32 @@ class BatchesRepository:
             return None, None
         return _hydrate(row), (self.list_items(batch_id) if with_items else [])
 
-    def update_item_payload(self, batch_id, seq, payload, *, only_queued: bool, validate=None) -> bool:
+    def _audit_skip_preview_queued(self, batch, *, actor, via, seqs, now) -> None:
+        """미리보기 생략이 켜진 배치에 항목이 새로 대기열에 들어간 사실의 감사 행(2026-12-08) -- 항목 쓰기와 **같은 트랜잭션**에서
+        부른다(add_item·update_item_payload·reset_items_to_queued·reset_failed_items). 생략 배치는 진행 중 Running 을 유지하므로
+        (routes_batches._reopen_after_new_queued) Previewing → Running 넘김 감사(batch/skip_preview_run)가 남지 않는다 -- 그 공백을
+        「누가 무엇을 넣었나」로 메운다. actor = 라우트의 사람(audit_actor) -- None(시험 픽스처·다른 호출자)이면 쓰지 않는다. batch =
+        트랜잭션 안에서 읽은 배치 행. 생략이 유효한지(보류 여부)와 무관하게 「생략이 켜진 배치에 실행 대상이 들어갔다」로 남긴다
+        (보류였으면 그 항목은 미리보기를 거친다 -- 판정은 orchestrator 몫). after = {via, seqs(앞 _QUEUED_AUDIT_SEQS 개), count,
+        operation, skip_preview_by, status(읽은 행의 상태)}."""
+        if actor is None or batch is None or batch.get("skip_preview_by") is None or not seqs:
+            return
+        ordered = sorted(seqs)
+        self._db.execute(
+            """INSERT INTO audit_log (mutation_class, operation, target_key, actor, before_state, after_state, at)
+               VALUES ('batch', 'skip_preview_items_queued', :key, :actor, NULL, :a, :at)""",
+            {"key": batch["batch_id"], "actor": actor, "at": now,
+             "a": dump_json({"via": via, "seqs": ordered[:_QUEUED_AUDIT_SEQS], "count": len(ordered),
+                             "operation": batch.get("operation"), "skip_preview_by": batch.get("skip_preview_by"),
+                             "status": batch.get("status")})})
+
+    def _batch_row_for_audit(self, batch_id):
+        """대기열 감사용 배치 행 읽기(reset_* -- 항목 UPDATE 뒤라 잠금 순서 batch_items → batches 그대로)."""
+        return self._db.query_one(
+            "SELECT batch_id, operation, status, skip_preview_by FROM batches WHERE batch_id = :b", {"b": batch_id})
+
+    def update_item_payload(self, batch_id, seq, payload, *, only_queued: bool, validate=None,
+                            queued_audit_actor=None) -> bool:
         """항목 편집 = payload 교체 + **Queued 리셋**(request_id/reason_code NULL).
         종단 항목의 payload 만 바꾸면 "이 payload 가 그 결과를 냈다"는 거짓 기록이
         된다(실행 기록 위조 금지) — 편집된 항목은 항상 미실행으로 되돌린다(리셋
@@ -573,7 +602,9 @@ class BatchesRepository:
 
         validate(batch, items)(2026-10-21): 잠근 배치 행과 지금 항목 목록으로 편집 뒤 배치 규칙을 판정하는 콜백
         (_lock_items_then_batch docstring). 던지면 트랜잭션째 롤백되고 예외가 호출자로 간다(라우트 422). 배치 행이
-        없으면(그 사이 삭제) False -- 아무것도 쓰지 않는다."""
+        없으면(그 사이 삭제) False -- 아무것도 쓰지 않는다.
+        queued_audit_actor(2026-12-08): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via update --
+        _audit_skip_preview_queued)."""
         guard = " AND status = 'Queued'" if only_queued else ""
         with self._db.transaction():
             batch, items = self._lock_items_then_batch(batch_id)
@@ -592,6 +623,8 @@ class BatchesRepository:
             if n == 0:
                 return False
             self._recount(batch_id)
+            self._audit_skip_preview_queued(batch, actor=queued_audit_actor, via="update", seqs=[seq],
+                                            now=utc_now_iso())
         return True
 
     def delete_item(self, batch_id, seq, *, only_queued: bool) -> bool:
@@ -613,7 +646,7 @@ class BatchesRepository:
             self._recount(batch_id)
         return True
 
-    def add_item(self, batch_id, payload, *, validate=None) -> "int | None":
+    def add_item(self, batch_id, payload, *, validate=None, queued_audit_actor=None) -> "int | None":
         """항목 추가: seq = MAX(seq)+1(빈 배치는 0). COUNT 가 아닌 이유: 중간
         삭제로 구멍이 있으면 COUNT 는 살아있는 꼬리 seq 와 PK 충돌하거나 구멍을
         재사용해 "seq = 등록 순서" 의미가 흐려진다(releases.seq 의 MAX+1 관례와
@@ -624,7 +657,8 @@ class BatchesRepository:
         배치가 지워지면(배치 단위 삭제·배치 기록 삭제) 배치 없는 고아 항목이 생겼다(2026-10-10) -- 트랜잭션 첫 문장들에서
         배치 행을 다시 본다(_lock_items_then_batch -- PG 는 항목 행 → 배치 행 잠금).
         validate(batch, items)(2026-10-21): 추가 뒤 배치 규칙(rm 겹침·스토리지 동질성) 판정 콜백 -- 잠금 뒤 읽은 목록으로
-        보므로 동시 추가·수정이 서로의 항목을 못 본 채 둘 다 통과하지 않는다. 던지면 롤백 + 호출자로(라우트 422)."""
+        보므로 동시 추가·수정이 서로의 항목을 못 본 채 둘 다 통과하지 않는다. 던지면 롤백 + 호출자로(라우트 422).
+        queued_audit_actor(2026-12-08): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via add)."""
         now = utc_now_iso()
         with self._db.transaction():
             batch, items = self._lock_items_then_batch(batch_id)
@@ -644,6 +678,7 @@ class BatchesRepository:
                    VALUES (:b,:s,:p,'Queued',NULL,NULL,:now,:now)""",
                 {"b": batch_id, "s": seq, "p": dump_json(payload), "now": now})
             self._recount(batch_id)
+            self._audit_skip_preview_queued(batch, actor=queued_audit_actor, via="add", seqs=[seq], now=now)
         return seq
 
     def replace_items(self, batch_id, items, *, validate=None) -> "bool | None":
@@ -1078,6 +1113,51 @@ class BatchesRepository:
                                      WHERE batch_id = :b AND status NOT IN ({ph}))""",
             {"now": utc_now_iso(), "b": batch_id, "cur": from_status}) == 1
 
+    def current_round_seq(self, batch_id) -> int:
+        """이 배치의 지금 회차 = MAX(batch_rounds.round_seq), 행이 없으면 0(생성 회차 -- 회차 경계는 _rescan_locked 만 남긴다).
+        미리보기 생략의 승인 기록(data_jobs.skip_preview_grant.round_seq)·보류 경고 키(batch_orchestrator._SKIP_HELD_ROUND)·넘김
+        감사(skip_preview_run)가 같은 값을 쓴다(2026-12-08). 실패분·선택 재실행·항목 추가는 회차를 만들지 않는다."""
+        row = self._db.query_one("SELECT COALESCE(MAX(round_seq), 0) AS n FROM batch_rounds WHERE batch_id = :b",
+                                 {"b": batch_id})
+        return int(row["n"])
+
+    def enter_running_skipping_preview(self, batch_id, *, by, env_listed, summary) -> bool:
+        """미리보기 생략 배치의 Previewing → Running 넘김(2026-12-08, batch_orchestrator._enter_running_skipping_preview) + 감사 행,
+        한 트랜잭션. 이 감사 행(batch/skip_preview_run, actor skip_preview.SKIP_PREVIEW_ACTOR)이 그 회차의 기존 batch/confirm 을
+        대신한다(「실행이 시작됐다」는 배치 쪽 기록).
+
+        동의 절은 confirm 의 자동 확인 절과 같은 모양이다: 같은 문장에서 skip_preview_by = auto_confirm_by = by 이고 연산이 생략
+        집합이며, 그 계정이 지금 활성 관리자이고 env 특권 목록(호출자가 env_listed 로 넘긴다)이거나 root 부여가 있을 때만 통과한다.
+        batches 행 자체를 UPDATE 하므로 브레이크(:skip-preview-off·:auto-confirm-off)·취소와 행 잠금이 충돌해 PG 가 다시 평가한다 --
+        「브레이크 200 을 받았는데 옛 읽기로 넘어가는」 창이 없다. **자식 상태는 넣지 않는다**(1차 설계의 「미리보기 단계 자식 없음」
+        NOT EXISTS 는 요청의 모든 잡을 보고 Python 은 최신 잡 하나만 봐서, 옛 잡 행이 남은 요청 하나로 영원히 갈렸다): 자식 상태는
+        안전 조건이 아니다 -- 넘긴 직후 미리보기 자식이 보이면 Running 분기의 기존 그물이 Previewing 으로 되돌린다(실행된 것은 없다).
+        자식의 실행 근거는 자식마다의 원자 승인(DataJobsRepository.enter_execution_skipping_preview)이다.
+        반환 True = 넘겼다, False = 0 행(그 사이 동의·상태가 바뀜 -- 아무것도 쓰지 않았다). after = {status, skip_preview_by,
+        round_seq(같은 트랜잭션의 current_round_seq), **summary(items·queued·options)}."""
+        ops = sorted(SKIP_PREVIEW_OPERATIONS)
+        params = {"now": utc_now_iso(), "b": batch_id, "by": by, "env": 1 if env_listed is True else 0,
+                  **{f"o{i}": o for i, o in enumerate(ops)}}
+        op_in = ", ".join(f":o{i}" for i in range(len(ops)))
+        with self._db.transaction():
+            n = self._db.execute_count(
+                f"""UPDATE batches SET status = 'Running', updated_at = :now
+                      WHERE batch_id = :b AND status = 'Previewing'
+                        AND skip_preview_by = :by AND auto_confirm_by = :by AND operation IN ({op_in})
+                        AND EXISTS (SELECT 1 FROM accounts WHERE username = :by AND role = 'admin' AND disabled = 0
+                                      AND (:env = 1 OR root_granted = 1))""", params)
+            if n == 0:
+                return False
+            after = {"status": "Running", "skip_preview_by": by, "round_seq": self.current_round_seq(batch_id),
+                     **summary}
+            self._db.execute(
+                """INSERT INTO audit_log (mutation_class, operation, target_key, actor,
+                       before_state, after_state, at)
+                   VALUES ('batch', 'skip_preview_run', :key, :actor, :b, :a, :at)""",
+                {"key": batch_id, "actor": SKIP_PREVIEW_ACTOR, "b": dump_json({"status": "Previewing"}),
+                 "a": dump_json(after), "at": params["now"]})
+        return True
+
     def confirm(self, batch_id, *, actor, summary, expected_round, expected_auto_confirm_by=None,
                 auto_confirm_env_listed=False) -> bool:
         """확인 게이트 배치(sync·rm -- domain.confirm_gated) 확인(PreviewReady → Running) + 감사 행, 한 트랜잭션
@@ -1104,7 +1184,11 @@ class BatchesRepository:
         SQL 밖이라 호출자가 auto_confirm_env_listed 로 넘긴다, 재시작 전엔 바뀌지 않는다)이거나 **지금** 계정 화면 부여
         (root_granted = 1)가 서 있어야 한다 -- 부여가 DB 로 옮겨 온 뒤(2026-10-12)에도 이 절은 역할·활성만 봐서, 직전
         판정(auto_confirm_hold) 뒤 회수된 부여가 그 틱의 확인(rm 이면 되돌릴 수 없는 root 삭제)을 막지 못했다(2026-10-21 리뷰
-        재현). 사람의 확인 라우트는 None(조건 없음)."""
+        재현). 사람의 확인 라우트는 None(조건 없음).
+
+        도장(confirmed_fingerprint)은 미리보기 생략의 승인(data_jobs.skip_preview_grant, 2026-12-08)과 **다른 칸**이다 -- 도장은 「사람이
+        (또는 자동 확인이) 본 미리보기 지문」이고, 승인은 「미리 동의한 사람의 동의가 그 순간 유효했다」는 기록이다. 생략 배치에서
+        물러선 자식(미리보기를 거친 자식)은 이 확인과 도장으로 실행된다."""
         now = utc_now_iso()
         consent = ""
         params = {"now": now, "b": batch_id, "r": expected_round}
@@ -1239,7 +1323,7 @@ class BatchesRepository:
     # 반환 annotation 이 문자열인 이유: 클래스 본문 스코프에서 `list` 는 이 클래스의
     # list() 메서드라, 따옴표 없이 쓰면 def 시점에 'function' object is not
     # subscriptable 로 죽는다(실측).
-    def reset_items_to_queued(self, batch_id, seqs) -> "list[int]":
+    def reset_items_to_queued(self, batch_id, seqs, *, queued_audit_actor=None) -> "list[int]":
         """선택 재실행: 호출자가 준 seq 목록 중 **종단 항목만** Queued 로 되돌리고
         실제로 되돌린 seq 를 돌려준다(부분 성공 모델 — 나머지의 사유 분류는
         라우트 몫).
@@ -1254,7 +1338,8 @@ class BatchesRepository:
         "행이 진실" 결정 재사용). 전체 리셋(reset_all_items)의 0 리셋도 못 쓴다 —
         고르지 않은 종단 항목의 카운트는 살아 있어야 한다.
         되돌린 것이 하나도 없으면 _recount 도 건너뛴다: 카운터를 안 흔드는 것이
-        무접촉의 정의고, updated_at 만 튀는 것도 거짓 변경 기록이다."""
+        무접촉의 정의고, updated_at 만 튀는 것도 거짓 변경 기록이다.
+        queued_audit_actor(2026-12-08): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via rerun)."""
         done = []
         with self._db.transaction():
             for seq in seqs:
@@ -1269,9 +1354,14 @@ class BatchesRepository:
                     done.append(seq)
             if len(done) > 0:
                 self._recount(batch_id)
+                if queued_audit_actor is not None:
+                    self._audit_skip_preview_queued(self._batch_row_for_audit(batch_id), actor=queued_audit_actor,
+                                                    via="rerun", seqs=done, now=utc_now_iso())
         return done
 
-    def reset_failed_items(self, batch_id) -> int:
+    def reset_failed_items(self, batch_id, *, queued_audit_actor=None) -> int:
+        # queued_audit_actor(2026-12-08): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via rerun_failed --
+        # _audit_skip_preview_queued).
         with self._db.transaction():
             rows = self._db.query(
                 "SELECT seq FROM batch_items WHERE batch_id = :b AND (status = 'Failed' OR status = 'Rejected')",
@@ -1280,4 +1370,7 @@ class BatchesRepository:
                 self.reset_item_to_queued(batch_id, r["seq"])
             if rows:
                 self.bump_counts(batch_id, failed=-len(rows))
+                if queued_audit_actor is not None:
+                    self._audit_skip_preview_queued(self._batch_row_for_audit(batch_id), actor=queued_audit_actor,
+                                                    via="rerun_failed", seqs=[r["seq"] for r in rows], now=utc_now_iso())
         return len(rows)

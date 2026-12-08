@@ -676,6 +676,9 @@ def disable_batch_skip_preview(batch_id: str, request: Request,
 # 겹이다: ① 라우트의 Previewing 복귀(새 Queued 커밋 **뒤** CAS), ② orchestrator 의 PreviewReady 전이는 Queued 가
 # 없을 때만(mark_preview_ready), Running 확인 게이트 배치에 Queued 가 보이면 materialize 대신 Previewing 복귀, ③ 확인
 # 자체도 Queued 가 있으면 0 행(BatchesRepository.confirm).
+# 예외(2026-12-08 미리보기 생략): 생략이 유효한 Running 배치는 Running 을 유지하고, 항목 쓰기와 같은 트랜잭션에 감사
+# batch/skip_preview_items_queued(actor = 그 사람)를 남긴다 -- 새 자식은 stepper 의 원자 승인을 받아 실행되고, 승인이 어긋나면
+# 미리보기로 물러선다(_reopen_after_new_queued docstring). 추가 창은 「곧바로 실행(rm: 삭제)」을 말한다(포탈).
 
 _TERMINAL_BATCH = ("Completed", "Cancelled")
 # patch_batch_execution 이 바꿀 수 있는 키 = repositories.batches._SETTINGS_COLUMNS 의 거울(repo 가 밖의 키를 거부).
@@ -708,8 +711,15 @@ def _reject_frozen(b, *, cancelling: bool = True) -> None:
         raise HTTPException(status_code=409, detail="batch_cancelling")
 
 
-def _reopen_after_new_queued(repo, batch, *, reactivate: bool = True) -> str:
+def _reopen_after_new_queued(request, batch, *, reactivate: bool = True) -> str:
     """Queued 항목을 새로 만든 변경(추가·수정·재실행)이 **커밋된 뒤** 배치 상태를 맞추고, 지금 상태를 돌려준다.
+
+    미리보기 생략 배치(2026-12-08 -- skip_preview 모듈)는 예외 하나: 지금 배치 행으로 판정한 생략이 유효하면(skip_preview_hold
+    None) **Running 을 유지한다**(PreviewReady·종단만 Previewing 으로 -- orchestrator 가 넘긴다). 기존처럼 Previewing 으로 되돌리면
+    orchestrator 가 다시 넘길 때까지(≤ 한 틱) Preflight 를 마친 자식이 「배치 Running 아님」으로 미리보기로 물러서고, 그 자식이 도장
+    없는 ConfirmPending 이 되면 넘김이 막혀 그 회차의 남은 항목 전부가 미리보기 경로로 내려앉는다(항목 하나 추가가 진행 중 회차 전체의
+    생략을 무른다). 「누가 무엇을 넣었나」는 항목 쓰기와 같은 트랜잭션의 감사 batch/skip_preview_items_queued 가 남긴다(라우트가
+    queued_audit_actor 를 넘긴다 -- BatchesRepository._audit_skip_preview_queued). 생략이 보류·꺼짐이면 아래 기존 규칙 그대로다.
 
     scan: 확인 단계가 없다 -- 종단이면 Running(재활성화), 활성이면 무접촉(도는 루프가 Queued 를 집는다).
     sync·rm(확인 게이트 -- domain.confirm_gated): Previewing 으로(종단·PreviewReady·Running 모두) -- 새 항목은
@@ -727,6 +737,8 @@ def _reopen_after_new_queued(repo, batch, *, reactivate: bool = True) -> str:
       완료시켰으면 새 항목이 종단 배치에 갇힌다. Cancelled 는 되살리지 않는다(그 사이 취소는 운영자 의도).
     - sync·rm 은 Running·PreviewReady 를 늘 포함한다: 그 사이 확인(PreviewReady→Running)이나 orchestrator 의
       PreviewReady 전이가 끼어도 새 항목은 다시 확인받는다."""
+    repos = request.app.state.repos
+    repo = repos.batches
     observed = batch["status"]
     if observed in _TERMINAL_BATCH:
         if not reactivate:
@@ -737,7 +749,11 @@ def _reopen_after_new_queued(repo, batch, *, reactivate: bool = True) -> str:
     if not confirm_gated(batch["operation"]):
         repo.set_status_if(batch["batch_id"], "Running", from_states=revive)
     else:
-        repo.set_status_if(batch["batch_id"], "Previewing", from_states=("Running", "PreviewReady") + revive)
+        now_b = repo.get(batch["batch_id"])
+        if now_b is not None and skip_preview_hold(repos, request.app.state.settings, now_b) is None:
+            repo.set_status_if(batch["batch_id"], "Previewing", from_states=("PreviewReady",) + revive)
+        else:
+            repo.set_status_if(batch["batch_id"], "Previewing", from_states=("Running", "PreviewReady") + revive)
     fresh = repo.get(batch["batch_id"])
     return observed if fresh is None else fresh["status"]
 
@@ -801,7 +817,8 @@ def update_batch_item(batch_id: str, seq: int, body: dict, request: Request,
     try:
         # 검증은 저장소 트랜잭션 안, 배치 잠금 뒤의 목록으로(_item_validator docstring).
         updated = repo.update_item_payload(batch_id, seq, body, only_queued=only_queued,
-                                           validate=_item_validator(body, replace_seq=seq))
+                                           validate=_item_validator(body, replace_seq=seq),
+                                           queued_audit_actor=audit_actor(identity))
     except DomainValidationError as e:
         raise HTTPException(status_code=422, detail=e.reason_code)
     if updated == DELETING:
@@ -812,7 +829,7 @@ def update_batch_item(batch_id: str, seq: int, body: dict, request: Request,
         raise HTTPException(status_code=409, detail="batch_item_not_editable")
     # 활성·확인 대기 sync·rm 배치에서 바꾼 Queued 항목은 새 경로다 -- 미리보기를 다시 확인받는다(블록 주석).
     # 종단 배치의 수정은 재실행이 아니므로(재실행 라우트 몫) 상태를 건드리지 않는다(reactivate=False).
-    _reopen_after_new_queued(repo, b, reactivate=False)
+    _reopen_after_new_queued(request, b, reactivate=False)
     return repo.get_item(batch_id, seq)
 
 
@@ -888,7 +905,7 @@ def add_batch_item(batch_id: str, body: dict, request: Request,
     _reject_frozen(b)
     try:
         # 검증은 저장소 트랜잭션 안, 배치 잠금 뒤의 목록으로(_item_validator docstring).
-        seq = repo.add_item(batch_id, body, validate=_item_validator(body))
+        seq = repo.add_item(batch_id, body, validate=_item_validator(body), queued_audit_actor=audit_actor(identity))
     except DomainValidationError as e:
         raise HTTPException(status_code=422, detail=e.reason_code)
     if seq == DELETING:
@@ -899,7 +916,7 @@ def add_batch_item(batch_id: str, body: dict, request: Request,
     # 종단 배치에 추가 = 재활성화. 기존 종단 항목은 무접촉이라 orchestrator 는 신규 Queued 항목만 materialize
     # 한다(_drive 는 종단 항목을 건너뛴다 — 재실행이 아니라 증분 실행). scan 활성 배치는 상태 그대로(도는 루프가
     # 집는다). sync·rm 은 Running·PreviewReady 여도 Previewing 으로 -- 새 경로의 미리보기를 다시 확인받는다.
-    return {"seq": seq, "status": _reopen_after_new_queued(repo, b)}
+    return {"seq": seq, "status": _reopen_after_new_queued(request, b)}
 
 
 class RerunItemsBody(BaseModel):
@@ -961,7 +978,7 @@ def rerun_batch_items(batch_id: str, body: RerunItemsBody, request: Request,
             skipped.append({"seq": seq, "reason": _SKIP_NOT_RERUNNABLE})
         else:
             candidates.append(seq)
-    requeued = repo.reset_items_to_queued(batch_id, candidates)
+    requeued = repo.reset_items_to_queued(batch_id, candidates, queued_audit_actor=audit_actor(identity))
     # 위 스냅샷에선 종단이었는데 UPDATE 가 못 잡은 항목 = 그 사이 상태가 바뀐
     # 경합 패배(또는 동시 삭제) — 성공으로 셀 수 없으니 같은 사유로 보고한다.
     lost = set(candidates) - set(requeued)
@@ -970,7 +987,7 @@ def rerun_batch_items(batch_id: str, body: RerunItemsBody, request: Request,
                                     for s in lost], key=lambda d: d["seq"])
     status = b["status"]
     if len(requeued) > 0:
-        status = _reopen_after_new_queued(repo, b)
+        status = _reopen_after_new_queued(request, b)
     return {"requeued": len(requeued), "skipped": skipped, "status": status}
 
 
@@ -1049,13 +1066,13 @@ def rerun_failed(batch_id: str, request: Request, identity: Identity = Depends(r
         raise HTTPException(status_code=404, detail="batch_not_found")
     _reject_frozen(b)
     _reject_stale_options(b)
-    n = repo.reset_failed_items(batch_id)
+    n = repo.reset_failed_items(batch_id, queued_audit_actor=audit_actor(identity))
     if n == 0:
         raise HTTPException(status_code=409, detail="no_failed_items")
     # 상태 분기는 items:rerun 과 같다(_reopen_after_new_queued): scan 은 활성이 아니면 Running, sync·rm 은 언제나
     # Previewing. 2026-10-02 에 "종단이면 sync→Previewing" 을 고쳤고(예전엔 무조건 Running 이라 실패분이 확인 없이
     # 자동 컨펌됐다), 2026-10-07 에 Running 중 재실행도 같은 이유로 Previewing 으로 되돌린다.
-    return {"status": _reopen_after_new_queued(repo, b), "requeued": n}
+    return {"status": _reopen_after_new_queued(request, b), "requeued": n}
 
 
 @router.post("/api/admin/batches/{batch_id}:rescan")

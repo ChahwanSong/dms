@@ -2,8 +2,9 @@
 import json
 import uuid
 from ..db import Database, dump_json, iso_epoch, iso_plus, load_json, utc_now_iso
-from ..domain import (DataJobState, RequestState, TERMINAL_DATA_JOB_STATES,
+from ..domain import (DataJobState, RequestState, SKIP_PREVIEW_OPERATIONS, TERMINAL_DATA_JOB_STATES,
                       TERMINAL_REQUEST_STATES)
+from ..skip_preview import SKIP_PREVIEW_TOOLS, skip_preview_grant
 from .node_exclusions import candidate_nodes
 from .observability import ObservabilityRepository
 from .text_search import contains_pattern
@@ -603,6 +604,68 @@ class DataJobsRepository:
                          f"attempted_to={to_state.value}"),
                 request_id=current["request_id"])
         return moved_ok
+
+    def enter_execution_skipping_preview(self, job_id, *, request_id, batch_id, operation, by, env_listed) -> bool:
+        """미리보기 생략 배치 자식의 원자 승인(2026-12-08, stepper._skip_preview): Preflight → Executing + 생략 승인 기록
+        (skip_preview_grant), **한 트랜잭션·한 문장 CAS**. 반환 True = 승인했다(전이 1행), False = 아무것도 쓰지 않았다(호출자가
+        미리보기로 물러선다 -- 취소와 겹쳤으면 Cancelled).
+
+        판정 재료는 DB 뿐이다(payload 의 어떤 플래그도 읽지 않는다 -- create_job 은 무검증 INSERT 다). CAS 조건(모두):
+          - 잡이 Preflight 이고 이 요청의 잡이며 operation 이 배치 연산과 같고 도구가 연산의 짝이다(skip_preview.SKIP_PREVIEW_TOOLS
+            -- sync → dsync·nsync, rm → drm; 연산·도구가 어긋난 변조 행은 승인하지 않는다).
+          - 그 요청에 **다른 잡 행이 없다**(data_jobs.request_id 는 UNIQUE 가 아니다 -- 두 번째 잡 행(변조·옛 emit 잔재)이 붙은
+            요청은 승인하지 않고 미리보기로 보낸다; 그 뒤 실행은 기존 도장·최신 잡 하나 규칙).
+          - 요청이 그 배치의 Materialized 항목에 실제로 묶여 있다(batch_id 만 단 무검증 단건 INSERT 는 여기서 걸린다).
+          - 배치가 Running 이고 연산이 생략 집합(domain.SKIP_PREVIEW_OPERATIONS)이며 skip_preview_by = auto_confirm_by = by.
+          - by 계정이 지금 활성 관리자이고 env 특권 목록(호출자가 env_listed 로 넘긴다 -- SQL 밖 설정)이거나 root 부여가 있다.
+        잠금 순서는 **batches → data_jobs**(PG): 배치 행 FOR SHARE 를 먼저 쥔다 -- BatchesRepository.confirm(batches UPDATE →
+        data_jobs 도장)·배치 삭제(batch_items → batches → … → data_jobs)와 같은 방향이다. FOR SHARE 가 필요한 이유: 이 문장은
+        data_jobs 만 UPDATE 하므로 브레이크(:skip-preview-off·:auto-confirm-off)·취소(begin_cancel)의 batches UPDATE 와 행 잠금이
+        충돌하지 않는다 -- READ COMMITTED 에서 문장 시작 뒤에 커밋된 브레이크를 못 보고 브레이크 200 **뒤에** 승인이 커밋될 수
+        있다. 공유 잠금을 쥐면 브레이크·취소가 이 트랜잭션 끝까지 기다리고, 그쪽이 먼저 쥐었으면 FOR SHARE 가 그 커밋을 기다린 뒤
+        새 행을 본다 -- 「브레이크·취소 커밋 뒤의 승인 = 0 행」. 잡 행은 set_job_state 와 같은 FOR UPDATE(요청 삭제 경합).
+        batch_items 는 읽기만 한다. sqlite 는 단일 쓰기라 잠금 절을 생략한다(기존 관례).
+        승인 기록의 round_seq 는 같은 트랜잭션에서 읽은 그 배치의 MAX(batch_rounds.round_seq)(없으면 0 -- 생성 회차)다."""
+        tools = SKIP_PREVIEW_TOOLS.get(operation)
+        if not tools or operation not in SKIP_PREVIEW_OPERATIONS:
+            return False
+        ops = sorted(SKIP_PREVIEW_OPERATIONS)
+        params = {"j": job_id, "rid": request_id, "bid": batch_id, "op": operation, "by": by,
+                  "env": 1 if env_listed is True else 0}
+        params.update({f"t{i}": t for i, t in enumerate(tools)})
+        params.update({f"o{i}": o for i, o in enumerate(ops)})
+        tool_in = ", ".join(f":t{i}" for i in range(len(tools)))
+        op_in = ", ".join(f":o{i}" for i in range(len(ops)))
+        pg = self._db.dialect == "postgresql"
+        now = utc_now_iso()
+        with self._db.transaction():
+            if pg:
+                self._db.query_one("SELECT batch_id FROM batches WHERE batch_id = :b FOR SHARE", {"b": batch_id})
+                self._db.query_one("SELECT state FROM data_jobs WHERE job_id = :j FOR UPDATE", {"j": job_id})
+            rnd = self._db.query_one("SELECT COALESCE(MAX(round_seq), 0) AS n FROM batch_rounds WHERE batch_id = :b",
+                                     {"b": batch_id})
+            params["grant"] = dump_json(skip_preview_grant(batch_id=batch_id, by=by, at=now,
+                                                           round_seq=int(rnd["n"]), env_listed=env_listed))
+            params["now"] = now
+            moved = self._db.execute_count(
+                f"""UPDATE data_jobs SET state = 'Executing', skip_preview_grant = :grant, updated_at = :now
+                     WHERE job_id = :j AND state = 'Preflight' AND request_id = :rid AND operation = :op
+                       AND tool IN ({tool_in})
+                       AND NOT EXISTS (SELECT 1 FROM data_jobs o WHERE o.request_id = :rid AND o.job_id <> :j)
+                       AND EXISTS (SELECT 1 FROM batch_items i
+                                    WHERE i.batch_id = :bid AND i.request_id = :rid AND i.status = 'Materialized')
+                       AND EXISTS (SELECT 1 FROM batches b
+                                    WHERE b.batch_id = :bid AND b.status = 'Running' AND b.operation = :op
+                                      AND b.operation IN ({op_in})
+                                      AND b.skip_preview_by = :by AND b.auto_confirm_by = :by)
+                       AND EXISTS (SELECT 1 FROM accounts
+                                    WHERE username = :by AND role = 'admin' AND disabled = 0
+                                      AND (:env = 1 OR root_granted = 1))""", params)
+            if moved != 1:
+                return False
+            self._record_transition("data_job", job_id, DataJobState.PREFLIGHT, DataJobState.EXECUTING,
+                                    None, "stepper", now)
+        return True
 
     def job_transitions(self, job_id):
         return self._db.query(

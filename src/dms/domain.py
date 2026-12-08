@@ -60,7 +60,12 @@ def confirm_gated(operation) -> bool:
     """미리보기 → (사람의) 「배치 확인」을 거쳐야 실행되는 연산인가. scan 만 게이트가 없다 -- sync·rm, 그리고 DB 변조로
     들어온 미지 연산은 게이트 쪽으로 읽는다(fail-closed). 배치 생성 상태·Queued 재생성 뒤 복귀·:rescan·orchestrator 의
     Running 분기가 이 술어 하나를 쓴다 -- 두 벌이면 한쪽만 rm 을 모르는 순간 확인된 자식이 영영 멈추거나(Running 분기가
-    rm 을 scan 으로 읽던 2026-10-21 이전 모양) 사람이 본 적 없는 미리보기가 실행된다."""
+    rm 을 scan 으로 읽던 2026-10-21 이전 모양) 사람이 본 적 없는 미리보기가 실행된다.
+
+    뜻(「이 연산은 확인 게이트를 거친다」)은 미리보기 생략(2026-12-08) 뒤에도 그대로다 -- 바뀐 것은 게이트를 **통과하는 근거**가
+    둘이 된 것뿐이다: (a) 배치 확인 도장이 지금 미리보기 지문과 같다(confirmed_fingerprint), 또는 (b) 생략 배치의 원자 승인
+    (data_jobs.skip_preview_grant -- Preflight → Executing 순간 배치 행(Running·켠 사람 = 자동 확인자·계정 자격·연산 집합)·
+    Materialized 연결과 한 문장으로 묶인 기록, skip_preview 모듈)."""
     return operation != Operation.SCAN.value
 
 

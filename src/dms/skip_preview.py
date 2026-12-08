@@ -61,3 +61,13 @@ def skip_preview_hold(repos, settings, batch) -> "str | None":
         return _hold(reason_code="skip_preview_without_auto_confirm")
     from .batch_orchestrator import auto_confirm_hold      # 모듈 수준이면 순환 import(모듈 docstring)
     return auto_confirm_hold(repos, settings, batch)
+
+
+def skip_preview_grant(*, batch_id, by, at, round_seq, env_listed) -> dict:
+    """생략 승인 기록(data_jobs.skip_preview_grant) -- 저장소의 원자 승인(DataJobsRepository.enter_execution_skipping_preview)이
+    같은 트랜잭션에서 찍는다. 확인 도장(confirmed_fingerprint -- 「사람이 본 미리보기 지문」)과 다른 칸이다: 이 기록은 「누가 미리
+    동의했고 그 동의가 이 순간 유효했다」이다(by = 배치의 skip_preview_by = auto_confirm_by, round_seq = 그 순간 배치의
+    MAX(batch_rounds.round_seq) -- 생성 회차 0, env_listed = by 가 env 특권 목록이었나(아니면 SQL 이 root 부여를 봤다)).
+    state_transitions 의 Preflight → Executing 행과 짝을 이룬다. 회차 보존 정리는 자식을 행째 지우므로 이 칸도 같이 사라진다 --
+    그 회차의 「누가 시작했나」는 배치 쪽 감사(batch/skip_preview_run·batch/skip_preview_items_queued)에 남는다."""
+    return {"batch_id": batch_id, "by": by, "at": at, "round_seq": round_seq, "env_listed": env_listed is True}
