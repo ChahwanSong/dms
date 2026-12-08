@@ -645,11 +645,15 @@ CHANGELOG 「배치 미리보기 생략 — …」. 지금 동작은 `skip_previ
 `DataJobsRepository.enter_execution_skipping_preview`·`batch_orchestrator` 모듈 docstring 「미리보기 생략」·`docs/ARCHITECTURE.md` §7
 「배치 재검토·확인 게이트」의 「미리보기 생략」.
 
-- 🔍 **라이브 실증 전** — 구현·시험·리뷰 후속까지 커밋했고 아직 빌드·릴리스하지 않았다(다음 태그 d54+, push·빌드·릴리스는 사용자 승인 뒤).
-  실증 계획은 설계 최종판 §10(`~/.claude/jobs/18e6f484/tmp/skip-preview/design.md` — L1 sync 비파괴 생략: `preview_round` 0 유지·`batch/confirm`
-  0행·`batch/skip_preview_run` 1행·자식 전이에 PreviewRunning·ConfirmPending 0, L2 rm 생략과 두 422, L3 진행 중 브레이크, L4 켠 사람 ≠ 요청자의
-  자격 상실 보류, L5 단건 불변, L6 스케줄 지문 일시정지, L7 화면 1440·390, L8 진행 중 항목 추가 Running 유지 + `skip_preview_items_queued`).
-  테스트베드 워커가 노드당 갱 하나라 실증 배치는 `max_concurrency 1`·`node_count 1`·`procs_per_node 1` 로 하나씩.
+- ~~**라이브 실증**~~ — 해소(2026-12-08 d54, CHANGELOG 같은 절 — L0~L8 통과).
+- 📝 **d54 실증 nit 셋**: ① 이벤트 문구 「round N」이 `batch_skip_preview_held` 는 `current_round_seq`, `batch_auto_confirm_held`·`batch_auto_confirmed`
+  는 `preview_round` 라 같은 실행에서 번호가 다르다(`batch_orchestrator.py` — 운영자가 회차를 착각할 수 있음, 이름을 「회차 N」/「미리보기 N차」로 가르거나
+  하나로). ② 보류 상세에 같은 사유 문장이 주황 줄과 파란 상자에 두 번(설계 §7-3 그대로 — 하나로 합치기). ③ 작업 상세 단계 그림 1단계 머리
+  「사전 점검·미리보기 ✓ 완료」가 미리보기를 생략한 잡에도 그대로(안쪽 행엔 「미리보기 생략(배치 설정)」) — 머리를 「사전 점검(미리보기 생략)」으로.
+- 📝 **L6 실증 한계**: 스케줄 지문의 `skip_preview` 키만의 효과(자동 실행이 이미 켜진 생략 꺼진 rm 배치에 무장 → 생략만 켜기)는 라이브로 따로
+  보이지 않았다 — 단위 시험(`test_batch_scheduler.py` 골든 해시)이 덮는다. 다시 실증할 때 그 순서로.
+- 📝 **종단 배치 상세는 다시 읽지 않는다**(기존 동작 — `useBatches` 의 BATCH_TERMINAL 이면 refetchInterval false): 열린 화면이 다른 경로의 :rescan·스케줄
+  회차를 모른다(창 포커스 복귀 때는 다시 읽음). 종단이어도 느린 폴링(예 30s)을 둘지 검토 후보.
 - 🔧 **Executing 분기의 실행 근거 확인(심층 방어 — 설계 §3-6 「B5」, 이번 범위에서 뺐다)** — stepper 의 Executing 분기는 확인 도장도 생략 승인도
   보지 않는다(기존 성질 — DB 에 Executing 을 직접 쓴 행도 그대로 실행된다). 처방: exec_preflight 제출 직전에 `confirmed_fingerprint` 와
   `skip_preview_grant` 가 둘 다 없으면 `_fail_closed(execution_not_authorized)`. 정상 경로의 Executing 은 단건 컨펌·`_confirm_child`(둘 다 도장)·생략

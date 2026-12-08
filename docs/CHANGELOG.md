@@ -54,7 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
-| 12-08 | — (실증 전) | 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인 |
+| 12-08 | d54 | 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인 |
 | 12-07 | d53 | stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리(dms-ssc 운영 사고 이식) |
 | 11-27 | d52 | 마운트 현황 판정 구멍 둘 — 끊긴 마운트가 「없음」으로 숨던 것·어느 노드에도 안 붙은 스토리지가 「문제 0」이던 것(dms-ssc d207 리뷰 이식) |
 | 11-27 | d49~d51 | 단일·배치 등록 상단 스테퍼 — 단일 작업 4단계·배치 생성 5단계(초안 1)·단계 게이트 순수 함수·Enter 는 다음 단계·제출 더블클릭 그물 |
@@ -117,7 +117,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 ## 상세 기록 (최신순)
 
-### ✨ 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인 — **구현 완료·라이브 실증 전**(2026-12-08, 미출하)
+### ✨ 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인 — **완료·실증**(2026-12-08, d54)
 
 사용자(2026-12-08, dms-k8s 포탈): 「포탈 배치작업에서 sync 나 rm 처럼 preview 및 사전작업 진행하는 작업들에서, 지금은 포탈에서 배치 생성할 때
 "미리보기 후 자동 실행" 기능이 있는데, 미리보기도 skip 하는 기능 추가해 줘.」 — 설계 최종판(비판 두 묶음 19건을 코드로 확인해 반영, 기각 0)은 같은
@@ -192,8 +192,21 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
   (§2 흐름도, §4 모듈 표 stepper·batch_orchestrator·새 `skip_preview.py` 행, §5 잠금 순서 줄, §7 「배치 재검토·확인 게이트」 머리·새 하위 항목 「미리보기
   생략」·재검토 예외·실행·스케줄 회차), BACKLOG 「배치 미리보기 생략 후속 — 2026-12-08」(라이브 실증·B5 심층 방어·안전해진 변경·비파괴 sync 지문·
   exec_preflight 제거·자동 확인 감사 대칭·브레이크 actor 모양·dms-ssc) + TTL 항목 단서, frontend/README 규약 한 줄(거울 술어).
-- **라이브 실증 전**: 이 항목은 빌드·릴리스 전이다(라이브 d53 그대로). push·다음 dN 빌드·릴리스(agent → api → controller → job-image, controller 롤아웃 뒤
-  30초)·실증(설계 §10 L1~L8 — BACKLOG 첫 항목)은 사용자 승인 뒤. 실증 뒤 이 제목의 태그·「완료·실증」과 인덱스 행을 고친다.
+- **라이브 실증(d54 — 커밋 3fb89486~be68eede · 오버레이 bb7ff259 + S11, 새 열 둘은 migrate initContainer 로 반영 확인, 2026-12-08 —
+  설계 §10 L0~L8 9케이스 통과, 독립 검증이 감사·이벤트·API 로그로 따로 대조해 거짓 통과 0)**:
+  - **L1** 포탈 위저드로 sync 생략 배치(2항목) — 생성 1초 뒤 `skip_preview_run`(system:skip-preview)으로 Previewing→Running, `preview_round` 0·
+    `batch/confirm` 0행, 자식 전이 Pending→Preflight→Executing→Succeeded(PreviewRunning·ConfirmPending 0), `skip_preview_grant` 기록, 복사본 md5 일치.
+  - **L2** rm — API 동의 누락 422 두 종(`batch_skip_preview_ack_required`·`batch_rm_auto_confirm_ack_required`, 배치 안 생김), 포탈 동의 뒤 생성 →
+    대상만 미리보기 없이 삭제(목록 밖 디렉터리 남음), 동의 둘 감사.
+  - **L3** 브레이크 — 1번 Executing 중 「미리보기 생략 끄기」 → 1번은 승인대로 끝, 2·3번은 미리보기 → `batch/confirm`(system:auto-confirm) → 실행.
+  - **L4** 켠 사람(임시 관리자) 자격 회수 뒤 회차 — `batch_skip_preview_held`(auto_confirm_not_privileged), 넘김 0, 자식은 미리보기로 물러섬, 사람 확인 뒤 실행.
+  - **L5** 단건 sync 는 ConfirmPending 에서 멈춤(생략 없음). **L6** 파괴적 스케줄 무장 뒤 실행 설정 변경 → 회차 `batch_schedule_batch_changed` 일시정지
+    (단 이번 실증은 자동 실행과 생략을 함께 켜서 「생략 키만」의 효과는 단위 시험이 덮는다). **L7** 화면 1440·390 가로 넘침 0·동의 포커스.
+    **L8** 진행 중 항목 추가 → Running 유지·감사 `skip_preview_items_queued`·새 항목도 미리보기 없이 실행.
+  - 정리: 실증 배치 7개·단건 요청·스케줄·임시 계정·시험 디렉터리 삭제, 사용자 관리 값(sync 쌍·스토리지 기본 소유·계정) 실증 전과 같음.
+    첫 갱이 CPU 5m 부족으로 대기해 ingress-nginx 를 잠시 0 으로(사용자 허락) — 원복.
+  - 남은 작은 것(BACKLOG): 이벤트 문구의 회차 번호가 두 카운터(round_seq·preview_round)를 섞음, 보류 사유 문장이 상세에 두 번, 작업 상세 1단계
+    머리가 생략 잡에도 「사전 점검·미리보기 ✓」.
 - **운영 주의**: 새 열 둘은 `_ensure_columns` 로 붙고 NULL = 꺼짐이라 기배포 배치는 종전과 같다. 롤링 배포 중 옛 파드는 생략을 모른다 — 옛 stepper·
   orchestrator 는 미리보기 경로로, 옛 API 의 「자동 실행 끄기」는 `skip_preview_by` 를 남기지만 그 낡은 칸은 보류(`skip_preview_without_auto_confirm`)라
   생략되지 않는다(상세의 「미리보기 생략 끄기」로 지운다). 이미지를 되돌리면 생략 배치는 「미리보기 후 자동 실행」으로 돈다(옛 코드는 `auto_confirm_by`
