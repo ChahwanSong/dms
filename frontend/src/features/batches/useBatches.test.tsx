@@ -5,7 +5,7 @@ import { http, HttpResponse } from "msw";
 import { beforeAll, afterAll, afterEach, test, expect, vi } from "vitest";
 import { useBatch, useBatchItems, useBatches, useUpdateBatch, useUpdateBatchItem,
          useReplaceBatchItems, useRerunBatchItems, needsBatchConfirm, isSkipPreview, skipPreviewable,
-         skipHoldHoldsAutoConfirm, useDisableSkipPreview } from "./useBatches";
+         skipHoldHoldsAutoConfirm, skipPreviewLive, useDisableSkipPreview } from "./useBatches";
 const server = setupServer();
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
 test("useUpdateBatch PATCHes and invalidates batch queries", async () => {
@@ -154,6 +154,16 @@ test("skipPreviewable·isSkipPreview: 미리보기 생략은 sync·rm 명시 집
   expect(isSkipPreview({ operation: "sync" })).toBe(false);                       // 부재 = 꺼짐(옛 서버)
   expect(isSkipPreview({ operation: "scan", skip_preview: true })).toBe(false);   // 변조 행이어도 scan 엔 생략 문구를 짓지 않는다
   expect(isSkipPreview(undefined)).toBe(false);
+});
+
+test("skipPreviewLive: 서버 _skip_preview_change 의 「켜짐」 거울 -- 생략 칸이 있고 자동 실행이 같은 사람으로 켜졌을 때만", () => {
+  const live = { operation: "rm", skip_preview: true, skip_preview_by: "ops", auto_confirm: true, auto_confirm_by: "ops" };
+  expect(skipPreviewLive(live)).toBe(true);
+  expect(skipPreviewLive({ ...live, auto_confirm: false, auto_confirm_by: null })).toBe(false);   // 낡은 칸(자동 실행 꺼짐)
+  expect(skipPreviewLive({ ...live, auto_confirm_by: "mason" })).toBe(false);                    // 낡은 칸(다른 사람)
+  expect(skipPreviewLive({ ...live, skip_preview: false, skip_preview_by: null })).toBe(false);  // 꺼짐
+  expect(skipPreviewLive({ ...live, skip_preview_by: undefined, auto_confirm_by: undefined })).toBe(false);  // 부재(옛 서버)
+  expect(skipPreviewLive({ ...live, operation: "scan" })).toBe(false);                           // 변조 행
 });
 
 test("skipHoldHoldsAutoConfirm: 생략 고유 사유(skip_preview_*)가 아닌 생략 보류는 auto_confirm_hold 의 값 -- 자동 확인도 보류다", () => {

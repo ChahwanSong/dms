@@ -280,6 +280,36 @@ test("실행 설정 rm: 내가 켠 자동 실행 위에 생략을 켜면 「되�
   expect("acknowledge_irreversible" in sent()).toBe(false);
 });
 
+test("실행 설정 rm: skip_preview_by 만 남은 낡은 행은 꺼짐으로 읽는다 -- 부모만 켜면 자동 삭제 동의, 자식까지 켜면 두 동의를 싣는다", async () => {
+  // 서버 _skip_preview_change 의 「켜짐」= skip_preview_by 가 auto_confirm_by 와 같음. 낡은 칸을 켜짐으로 읽으면 부모만 켜는 저장이
+  // 동의 상자 없이 나가 422 batch_rm_auto_confirm_ack_required 를 받았다(2026-12-08 리뷰).
+  const { q, sent } = await openExec({ operation: "rm", options: { recursive: true }, auto_confirm: false, auto_confirm_by: null,
+                                       skip_preview: true, skip_preview_by: "ops", items: [{ ...RM_ITEM, status: "Succeeded" }] });
+  await userEvent.click(q.getByLabelText("미리보기 후 자동 실행"));
+  const skip = q.getByLabelText("미리보기도 건너뛰기");
+  expect(skip).not.toBeChecked();
+  expect(q.getByRole("button", { name: "저장" })).toBeDisabled();         // 자동 삭제 동의 상자(rm 켜기)가 막는다
+  await userEvent.click(skip);
+  expect(q.getByRole("note", { name: "미리보기 없는 삭제 경고" })).toBeInTheDocument();
+  await userEvent.click(q.getByLabelText(/되돌릴 수 없다는 것을 이해했습니다/));
+  await userEvent.click(q.getByRole("button", { name: "저장" }));
+  await waitFor(() => expect(sent()).not.toBeNull());
+  expect(sent()).toMatchObject({ auto_confirm: true, skip_preview: true, acknowledge_irreversible: true,
+                                 acknowledge_skip_preview: true });
+});
+
+test("실행 설정 sync: 자동 실행을 다른 사람이 가진 낡은 생략 칸은 자식 체크가 꺼진 채 열리고, 다른 설정만 바꾸면 skip_preview 를 싣지 않는다", async () => {
+  const { q, sent } = await openExec({ auto_confirm_by: "ops", skip_preview: true, skip_preview_by: "mason" });
+  expect(q.getByLabelText("미리보기 후 자동 실행")).toBeChecked();
+  expect(q.getByLabelText("미리보기도 건너뛰기")).not.toBeChecked();
+  await userEvent.click(q.getByLabelText("delete"));
+  expect(q.queryByRole("note", { name: "미리보기 없는 삭제 경고" })).toBeNull();   // 생략이 꺼짐이라 동의 없음
+  await userEvent.click(q.getByRole("button", { name: "저장" }));
+  await waitFor(() => expect(sent()).not.toBeNull());
+  for (const k of ["skip_preview", "acknowledge_skip_preview", "auto_confirm"]) expect(k in sent()).toBe(false);
+  expect(sent().options).toMatchObject({ delete: true });
+});
+
 test("실행 설정 sync: 생략이 켜진 채 delete 를 켜면 동의 상자 -- 스케줄이 있으면 생략을 켤 때·끌 때 스케줄 영향을 말한다", async () => {
   const { q, sent } = await openExec({ schedule: DAILY });
   expect(q.queryByRole("note", { name: "스케줄 영향" })).toBeNull();

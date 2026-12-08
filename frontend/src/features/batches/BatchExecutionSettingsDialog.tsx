@@ -8,7 +8,7 @@ import {
 } from "../jobs/optionRules";
 import { ApiError } from "../../lib/api";
 import type { Batch } from "../../lib/types";
-import { autoConfirmable, skipPreviewable, useUpdateBatchExecution, type BatchExecutionBody } from "./useBatches";
+import { autoConfirmable, skipPreviewable, skipPreviewLive, useUpdateBatchExecution, type BatchExecutionBody } from "./useBatches";
 import { isDestructiveBatch, scheduleEnabled } from "./batchSchedule";
 import { useMe } from "../auth/useAuth";
 
@@ -50,7 +50,8 @@ interface Form {
   // rm 을 꺼짐 → 켜짐으로 바꿀 때의 「되돌릴 수 없음」 동의(필수) — 열 때마다·자동 실행 체크를 바꿀 때마다 풀린다. 미리보기 생략의
   // 「미리보기 없이 되돌릴 수 없음」 동의도 같은 칸 하나다(상자는 늘 하나 -- 생성 화면과 같은 규칙, 설계 §7-4).
   ack: boolean;
-  // 미리보기 생략(2026-12-08) — 「미리보기 후 자동 실행」의 자식 체크. 지금 배치 값에서 시작한다(부재 = 꺼짐). 부모를 끄면 함께 꺼진다.
+  // 미리보기 생략(2026-12-08) — 「미리보기 후 자동 실행」의 자식 체크. 지금 **유효한** 생략에서 시작한다(부재·skip_preview_by 만 남은 낡은
+  // 행 = 꺼짐 — useBatches.skipPreviewLive, 서버 _skip_preview_change 의 「켜짐」과 같은 판정). 부모를 끄면 함께 꺼진다.
   skip: boolean;
 }
 
@@ -68,7 +69,7 @@ function initialForm(b: Batch): Form {
     strs: Object.fromEntries(STRS[op].map((k) => [k, str(o[k])])),
     auto: b.auto_confirm === true,
     ack: false,
-    skip: b.skip_preview === true,
+    skip: skipPreviewLive(b),
   };
 }
 
@@ -82,13 +83,13 @@ const turningOn = (b: Batch, f: Form) => f.auto && b.auto_confirm !== true;
 // 미리보기 생략(2026-12-08)의 동의 판정 -- 서버 _check_skip_preview_enable·실행 설정 규칙(설계 §2-3)의 화면 쪽. me = 저장하는 관리자
 // (모르면 null -- 넘겨받기로 본다: 동의를 더 받는 쪽이 안전하다).
 //   skipOn        : 결과로 생략이 켜져 있다(자동 실행도 켜져 있을 때만 -- 부모를 끄면 자식도 꺼진다)
-//   skipTurningOn : 꺼짐 → 켜짐
+//   skipTurningOn : 꺼짐 → 켜짐(「켜짐」 = 지금 유효한 생략 — skip_preview_by 만 남은 낡은 행은 꺼짐이라, 다시 켜면 동의를 받는다)
 //   needSkipAck   : 결과가 파괴적(rm·delete sync)이고, 생략을 켜거나 생략이 켜진 채 delete 를 켠다 → acknowledge_skip_preview
 //   ownerChanges  : 생략을 켜면 서버가 auto_confirm_by 도 이 관리자로 다시 쓴다 -- 새로 켜거나 남이 켠 자동 실행을 넘겨받으면 rm 은
 //                   acknowledge_irreversible 도 필요하다(체크 하나로 둘 다 싣는다)
 function skipState(b: Batch, f: Form, op: Op, me: string | null) {
   const skipOn = skipPreviewable(op) && f.auto && f.skip;
-  const skipTurningOn = skipOn && b.skip_preview !== true;
+  const skipTurningOn = skipOn && !skipPreviewLive(b);
   const destructive = isDestructiveBatch(op, op === "sync" ? { delete: f.bools.delete === true } : {});
   const deleteTurningOn = op === "sync" && f.bools.delete === true && b.options?.delete !== true;
   const needSkipAck = skipOn && destructive && (skipTurningOn || deleteTurningOn);
@@ -114,8 +115,9 @@ function buildBody(b: Batch, f: Form, me: string | null): BatchExecutionBody {
     // rm 을 켤 때만 동의를 싣는다(체크 전에는 아래 ackMissing 이 저장을 막는다 — 서버 422 batch_rm_auto_confirm_ack_required).
     // 생략을 켜며 자동 실행 소유가 이 관리자로 바뀌어도(넘겨받기) 같은 체크 하나에서 싣는다(설계 §7-4).
     ...(op === "rm" && f.ack && (turningOn(b, f) || sk.ownerChanges) && { acknowledge_irreversible: true as const }),
-    // 미리보기 생략은 바꿨을 때만(자동 실행 관례 -- 손대지 않은 저장이 켠 사람을 바꾸지 않게). 부모를 끄면 결과도 꺼짐이다.
-    ...(skipPreviewable(op) && sk.skipOn !== (b.skip_preview === true) && { skip_preview: sk.skipOn }),
+    // 미리보기 생략은 바꿨을 때만(자동 실행 관례 -- 손대지 않은 저장이 켠 사람을 바꾸지 않게). 부모를 끄면 결과도 꺼짐이다. 낡은 칸은
+    // 꺼짐으로 비교한다 -- 체크하지 않은 채 저장하면 키 없이 나가고 서버가 그 칸을 지운다(감사 before·after).
+    ...(skipPreviewable(op) && sk.skipOn !== skipPreviewLive(b) && { skip_preview: sk.skipOn }),
     ...(sk.needSkipAck && f.ack && { acknowledge_skip_preview: true as const }),
   };
 }
@@ -298,7 +300,8 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
             )}
             {/* 스케줄이 있는 배치(설계 §6-2·§6-3·§7-4): 생략을 켜면 회차도 미리보기 없이 돈다. 파괴적 배치는 생략·자동 실행을 켜거나 끄면
                 동의한 배치 지문이 바뀌어 다음 회차에 스케줄이 일시정지된다(끄는 쪽도 -- 「안전해진 변경」 예외는 아직 없다). 꺼진 스케줄은
-                돌지 않고 다시 켤 때 지금 배치로 새로 동의·지문을 받으므로(enable → _arm) 일시정지 문장은 켜진 스케줄에만(리뷰). */}
+                돌지 않고 다시 켤 때 지금 배치로 새로 동의·지문을 받으므로(enable → _arm) 일시정지 문장은 켜진 스케줄에만(리뷰). 끄는 쪽의
+                b.skip_preview 는 유효 여부가 아니라 칸 그대로 본다 -- 지문(batch_fingerprint)이 칸을 보고, 낡은 칸도 저장하면 서버가 지운다. */}
             {b.schedule != null && sk.skipTurningOn && (
               <p className="text-xs text-attn" role="note" aria-label="스케줄 영향">
                 {!scheduleOn

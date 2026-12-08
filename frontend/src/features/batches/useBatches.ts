@@ -33,6 +33,14 @@ export const skipPreviewable = (op: string | undefined): boolean => op !== undef
 // 있게(설계 §7-3).
 export const isSkipPreview = (b: { operation?: string; skip_preview?: boolean } | undefined): boolean =>
   b !== undefined && skipPreviewable(b.operation) && b.skip_preview === true;
+// 생략 칸이 **지금 유효한** 켜짐인가 -- 서버 routes_batches._skip_preview_change 의 「켜짐」(skip_preview_by 가 NULL 이 아니고
+// auto_confirm_by 와 같다)의 거울(2026-12-08 리뷰). 실행 설정 창의 「꺼짐 → 켜짐」 판정이 이것을 본다: skip_preview_by 만 남은 낡은
+// 행(자동 실행 꺼짐·다른 사람 -- 롤링 배포 중 옛 파드의 자동 실행 끄기, 변조)을 켜짐으로 읽으면, 부모만 다시 켜는 저장이 동의 상자
+// 없이 나가 rm 은 422 batch_rm_auto_confirm_ack_required 를 받는다(서버는 그 칸을 꺼짐으로 다루고, 다시 켜려면 동의를 받는다).
+export const skipPreviewLive = (b: { operation?: string; skip_preview?: boolean; skip_preview_by?: string | null;
+                                     auto_confirm?: boolean; auto_confirm_by?: string | null }): boolean =>
+  isSkipPreview(b) && b.auto_confirm === true && typeof b.skip_preview_by === "string"
+  && b.auto_confirm_by === b.skip_preview_by;
 // 생략 보류 사유가 자동 확인 보류이기도 한가(2026-12-08 리뷰): 서버 skip_preview_hold 는 생략 고유 사유(skip_preview_* -- 꺼짐·연산·
 // 불변식 위반)가 아니면 auto_confirm_hold 의 값 그대로다(skip_preview.skip_preview_hold 4단계 -- 상위 집합). auto_confirm_hold 는
 // Previewing·PreviewReady 에서만 계산되므로, Running 생략 배치에서 켠 사람이 강등·비활성화되는 등 자동 확인까지 보류된 것은 이 값으로만
