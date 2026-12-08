@@ -470,7 +470,8 @@ class BatchSchedulesRepository:
              롤백(판정 뒤 CSV 교체·옵션 변경·항목 삭제가 커밋됐다 -- 다음 틱이 새 값으로 판정한다)
           3) 직전 회차 결과 스냅숏(리셋이 카운터를 0 으로 만든다)
           4) _rescan_locked(종단 CAS + 집합형 항목 리셋 -- :rescan 과 같은 몸통). 다음 상태 = confirm_gated(잠근 연산) ?
-             Previewing : Running. 스케줄러는 확인 경로(confirm·auto_confirm_by·Running 직행)를 건드리지 않는다
+             Previewing : Running. 스케줄러는 확인 경로(confirm·auto_confirm_by·skip_preview_by·Running 직행)를 건드리지
+             않는다(미리보기 생략 배치도 Previewing 으로만 -- 넘김은 오케스트레이터 몫, 2026-12-08)
           5) 스케줄 CAS: 예정 시각·updated_at 이 읽은 값이고, 켠 사람(armed_by)과 배치 요청자가 **지금** 활성 관리자이며 자격
              (env 목록 -- 설정이라 SQL 밖, 호출자가 넘긴다 -- 이거나 계정 화면 부여 root_granted = 1)이 있고, 유지보수·drain 이
              아닐 때만(batches.confirm 의 동의 EXISTS 절과 같은 모양 -- 판정 뒤 회수된 부여가 이 회차를 막는다)

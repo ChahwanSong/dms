@@ -15,8 +15,11 @@ KST 는 고정 UTC+9 다(tzdata 의존 없음 -- 에어갭 이미지에 zoneinfo
 metrics_series.DISPLAY_UTC_OFFSET_HOURS·mailer.KST 와 같은 관례). 저장은 UTC `%Y-%m-%dT%H:%M:%SZ`(db.utc_now_iso 형식 --
 문자열 비교가 곧 시간 비교라 due 질의가 인덱스로 탄다).
 
-스케줄러가 **하지 않는 것**(CLAUDE.md 「도장·회차 CAS 를 건너뛰는 지름길 금지」): confirm 호출·auto_confirm_by 쓰기·Running
-직행(sync·rm 은 Previewing 으로만 -- domain.confirm_gated). 실행 신원은 배치 행의 것이다(자식은 배치 requester_id·auth_method
+스케줄러가 **하지 않는 것**(CLAUDE.md 「도장·회차 CAS 를 건너뛰는 지름길 금지」): confirm 호출·auto_confirm_by·skip_preview_by
+쓰기·Running 직행(sync·rm 은 Previewing 으로만 -- domain.confirm_gated). 미리보기 생략 배치(2026-12-08)도 같다: 회차는 Previewing
+으로만 가고, Previewing → Running 은 스케줄러가 아니라 배치 자신의 사전 동의(특권 세션 관리자가 켬, 파괴적이면 동의)로
+오케스트레이터가 회차마다(사람의 :rescan 과 똑같이) 그 동의자의 자격을 다시 보고 원자 CAS 로 넘긴다 -- 지름길이 아니다. 생략에 대해
+스케줄러 쪽에서 바뀐 것은 지문 키 하나다(batch_fingerprint). 실행 신원은 배치 행의 것이다(자식은 배치 requester_id·auth_method
 를 물려받는다 -- batch_orchestrator._materialize; 스케줄을 켠 사람으로 바꾸지 않는다). 그래서 회차마다 켠 사람(armed_by)과
 배치 요청자 **둘 다** 지금도 자격 있는지 본다. **k8s 차이**: 이 라인엔 낮출 비 root 신원(LDAP)이 없어, 자격을 잃은 요청자의
 배치 자식은 planner(IF_ELIGIBLE)가 privileged_not_authorized 로 **거부**한다 -- 미리 멈추지 않으면 사람이 보지 않는 회차마다
@@ -248,12 +251,22 @@ def batch_fingerprint(batch, items, *, storages) -> str:
     storages = {스토리지 이름: [mount_path, managed_root] | None(행 없음)} -- 항목이 가리키는 스토리지 전부(storage_binding).
     payload 에는 스토리지 **이름**과 상대 경로만 있고 절대 경로는 stepper 가 실행 때의 스토리지 행으로 만든다: 동의 뒤 스토리지의
     경로를 바꾸면 같은 이름·같은 상대 경로가 동의한 사람이 본 적 없는 절대 경로를 가리키게 된다(dms-ssc 2026-11-16 리뷰). 그래서
-    이름이 아니라 그 순간의 경로를 동의에 묶는다."""
+    이름이 아니라 그 순간의 경로를 동의에 묶는다.
+
+    미리보기 생략(2026-12-08 -- skip_preview 모듈): 켜져 있을 **때만** 키 skip_preview 를 더한다. 무조건 더하면 모든 기존 파괴적
+    스케줄의 동의 지문(ack_fingerprint)이 달라져 배포 직후 첫 회차에 한꺼번에 batch_schedule_batch_changed 로 멈춘다 -- 켜졌을
+    때만이면 생략이 꺼진 배치의 해시는 이 기능 전과 바이트 단위로 같다(tests/test_batch_scheduler.py 골든). 그 결과 무장한 뒤에
+    생략을 켜도, 생략·자동 실행을 끄는 브레이크(:skip-preview-off·:auto-confirm-off)도 파괴적 스케줄은 다음 회차에 멈춘다(재무장 --
+    기존 「자동 실행 끄기」와 같은 이유; 「안전해진 변경은 멈추지 않기」는 비교를 「동의 ⊇ 지금」으로 바꿔야 해서 BACKLOG). 생략이
+    켜진 배치를 처음 무장할 때의 동의는 그 지문(생략 포함)에 묶인다. 스케줄러가 이 키 말고 생략에 대해 하는 일은 없다 -- 회차는
+    여전히 Previewing 으로만 보내고, 넘김은 오케스트레이터가 배치 자신의 사전 동의로 한다(모듈 docstring 「하지 않는 것」)."""
     doc = {"operation": batch.get("operation"), "options": batch.get("options"),
            "items": sorted(_canonical(it.get("payload")) for it in items),
            "owner_username": batch.get("owner_username"),
            "auto_confirm": batch.get("auto_confirm_by") is not None,
            "storages": storages}
+    if batch.get("skip_preview_by") is not None:
+        doc["skip_preview"] = True
     return "sha256:" + hashlib.sha256(_canonical(doc).encode()).hexdigest()
 
 

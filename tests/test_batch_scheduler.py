@@ -233,6 +233,26 @@ def test_fingerprint_changes_with_what_the_consent_covered():
     assert batch_fingerprint(batch, _items("a"), storages={"s1": None}) != base                     # 스토리지 삭제
 
 
+def test_fingerprint_is_unchanged_without_skip_preview_and_changes_when_it_is_on():
+    # 미리보기 생략(2026-12-08)은 켜졌을 때만 키를 더한다 -- 생략이 꺼진 배치의 해시는 이 기능 전과 바이트 단위로 같아야 한다
+    # (무조건 키를 더하면 모든 기존 파괴적 스케줄이 배포 직후 첫 회차에 batch_schedule_batch_changed 로 멈춘다). 아래 두 값은
+    # 이 기능 전 코드로 계산해 박은 골든이다.
+    batch = {"operation": "rm", "options": {"recursive": True}, "owner_username": None, "auto_confirm_by": "ops"}
+    st = {"s1": ["/m", "/m/r"]}
+    golden_auto = "sha256:9b8b405795fe7fec8134177a205af6df3d6c6e9f985345d2fa6790d33b3c2180"
+    golden_manual = "sha256:192f980a43250d697369a04a35997ab9ef93b97b26fc64fc0ca12a2267aaa0e1"
+    assert batch_fingerprint(batch, _items("a"), storages=st) == golden_auto
+    assert batch_fingerprint({**batch, "skip_preview_by": None}, _items("a"), storages=st) == golden_auto
+    assert batch_fingerprint({**batch, "auto_confirm_by": None, "skip_preview_by": None}, _items("a"),
+                             storages=st) == golden_manual
+    on = batch_fingerprint({**batch, "skip_preview_by": "ops"}, _items("a"), storages=st)
+    assert on not in (golden_auto, golden_manual)
+    # 켠 사람이 바뀌어도(넘겨받기) 지문은 같다 -- 동의 대상은 「생략이 켜졌다」이고 이름은 감사 행·회차 자격 판정 몫이다
+    # (auto_confirm 키와 같은 규칙).
+    assert batch_fingerprint({**batch, "auto_confirm_by": "ops2", "skip_preview_by": "ops2"}, _items("a"),
+                             storages=st) == on
+
+
 def test_item_storage_names_skips_non_strings():
     items = [{"payload": {"source_storage": "a", "destination_storage": "b"}},
              {"payload": {"storage": "c"}}, {"payload": {"storage": 5}}, {"payload": "broken"}, {}]
