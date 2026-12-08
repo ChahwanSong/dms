@@ -278,7 +278,8 @@ function currentStep(state: string, refs: Record<string, string>): StepId | null
 }
 
 function aggregate(all: StepStatus[]): StepStatus {
-  // 생략한 단계는 구획 판정에서 뺀다(사전 점검만 돈 「사전 점검·미리보기」 구획은 사전 점검의 상태다). 전부 생략이면 생략.
+  // 생략한 단계는 구획 판정에서 뺀다(사전 점검만 돈 구획 -- 생략 승인 잡의 「사전 점검(미리보기 생략)」 -- 은 사전 점검의 상태다).
+  // 전부 생략이면 생략.
   const statuses = all.filter((x) => x !== "omitted");
   if (statuses.length === 0) return all.length > 0 ? "omitted" : "waiting";
   if (statuses.includes("unknown")) return "unknown";

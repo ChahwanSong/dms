@@ -213,7 +213,8 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
   생략 보류와 자동 확인 보류가 같은 사유면 한 문장(Previewing 주황 「… 미리보기 생략과 자동 실행이 켜져 있지만 둘 다 보류될 상태라 …」, PreviewReady
   상자 「이번 회차는 미리보기 생략과 자동 실행이 보류됐습니다 — 사유」), 다르면 둘 다, ③ 생략 승인 잡의 작업 상세 구획 ① 머리 「사전 점검(미리보기
   생략)」·코드 `preflight`·설명 `stage.pre_preview_omitted`(키 대조 시험 갱신)·낭독도 같은 이름. 회귀 시험은 수정 전 코드에서 red(① 1·② 1·③ 4건),
-  관련 pytest 253 passed · vitest 전수 2477 passed(138 파일) · `tsc` 둘 0 · e2e 04·07·20 5 passed.
+  관련 pytest 253 passed · vitest 전수 2477 passed(138 파일) · `tsc` 둘 0 · e2e 04·07·20 5 passed. 마무리 전체 게이트: 전수 pytest 6788 passed ·
+  21 skipped · vitest 2477 passed(138 파일) · `tsc` 둘 0 · `build:image` 뒤 `dist/index.html` 외부 URL 0 · e2e 전수 45 passed(20 spec).
 - **운영 주의**: 새 열 둘은 `_ensure_columns` 로 붙고 NULL = 꺼짐이라 기배포 배치는 종전과 같다. 롤링 배포 중 옛 파드는 생략을 모른다 — 옛 stepper·
   orchestrator 는 미리보기 경로로, 옛 API 의 「자동 실행 끄기」는 `skip_preview_by` 를 남기지만 그 낡은 칸은 보류(`skip_preview_without_auto_confirm`)라
   생략되지 않는다(상세의 「미리보기 생략 끄기」로 지운다). 이미지를 되돌리면 생략 배치는 「미리보기 후 자동 실행」으로 돈다(옛 코드는 `auto_confirm_by`
