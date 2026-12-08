@@ -37,6 +37,11 @@ npx tsc -b          # 타입체크만
 - **상태 설명은 서버 상태와 같은 키** — 서버에 요청·잡·배치 상태를 더하거나 빼면 `src/lib/stateHelp.json` 도 맞춘다(백엔드
   `tests/test_state_help_contract.py` 가 RequestState·DataJobState·배치 상태 집합과 키를 대조 — 2026-11-19 배치 `Deleting` 이 그 예).
 - **null(모름) ≠ 0 ≠ 실패** — 서버가 null 로 준 칸을 0 이나 실패로 그리지 않는다.
+- **배치 실행 확인 방식의 화면 판정은 `features/batches/useBatches` 의 거울 술어로만**(2026-12-08 미리보기 생략) — `autoConfirmable`·
+  `skipPreviewable`(서버 `domain` 연산 집합), `skipPreviewLive`(서버 `routes_batches._skip_preview_change` 의 「켜짐」 = 생략 칸이 자동 실행과 같은
+  사람), `skipHoldHoldsAutoConfirm`(서버 `skip_preview_hold` 가 `auto_confirm_hold` 값을 돌려준 경우). 동의 상자·바디의 「꺼짐 → 켜짐」을
+  `skip_preview` 칸 하나로 가르지 마라 — 생략 칸만 남은 낡은 행에서 동의 상자가 빠진다(지문 영향 문장만 칸 그대로 — 지문이 칸을 본다). 진짜
+  판정은 서버(`skip_preview_hold`)이고 화면은 안내다.
 - **본문 폭·가운데는 셸이 정한다** — `app/AppShell.tsx` 의 `main`(최대 90rem = 1440, 사이드바 오른쪽 영역 가운데 — 2026-11-26)이 본문 열이다.
   화면(루트 section·카드)은 `mx-auto` 로 혼자 가운데로 가지 않고 폭 상한(`max-w-*`)만 둔다 — 기준선은 본문 열의 왼쪽 하나다(2026-08-16
   「한 기준선」 결정; vitest BuildForm·BuildHistory, e2e 03 「본문 열」(L5 `assertMainColumn`)이 본다). `main`·조상에 `overflow-*` 를 넣으면

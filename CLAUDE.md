@@ -61,17 +61,29 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
   계정 보호는 `privileged.protected_names`(비활성 부여 계정 포함)를 거친다) 이름 계정은 특권 세션 관리자만
   관리(`guard_privileged_account`). admin 역할만으로
   root 자격을 주지 마라 — 자격 부여는 특권 세션 관리자만(`routes_accounts.set_root_grant`). 배치 sync·rm 자식은 배치
-  확인 도장이 있는 미리보기만 실행된다(`docs/ARCHITECTURE.md` 「배치 재검토·확인 게이트」 — 확인 게이트 연산은
-  `domain.confirm_gated` 하나로 가른다). 자동 확인을 켠 배치
+  확인 도장이 있는 미리보기, 또는 **미리보기 생략 배치**(2026-12-08, `batches.skip_preview_by` — 자동 확인의 상위 단계라
+  `auto_confirm_by` 와 같은 사람)의 **원자 승인**(`data_jobs.skip_preview_grant`)을 받은 자식만 실행된다(`docs/ARCHITECTURE.md`
+  「배치 재검토·확인 게이트」 — 확인 게이트 연산은 `domain.confirm_gated` 하나로 가른다). 생략 판정은 stepper 가 Preflight 성공
+  지점에서 요청의 `batch_id` → 배치 행으로만 한다. 근거는 `skip_preview.skip_preview_hold` 한 술어 + batches `FOR SHARE` 아래 한 문장
+  CAS(`DataJobsRepository.enter_execution_skipping_preview` — 배치 Running·켠 사람 자격·Materialized 연결·요청당 잡 하나·연산과
+  도구 짝)다. payload 플래그로 판정하지 말고, 단건 sync·rm 에 열지 마라. 판정이 거짓이면 미리보기로 물러선다(거부 아님 — 취소면
+  Cancelled). 사전 점검(Preflight)·실행 전 재점검(exec_preflight)·경로 겹침 관문은 생략 배치도 그대로 거친다. 켜기는 자동 확인과
+  같은 특권 세션 게이트·종단 한정이고, 파괴적 배치(rm·delete sync)는 `acknowledge_skip_preview: true`(감사 행)가 필요하다(rm 은
+  `auto_confirm_by` 가 이 사람으로 바뀌면 `acknowledge_irreversible` 도). 끄기는 `:skip-preview-off`(→ 미리보기 후 자동 실행)·
+  `:auto-confirm-off`(→ 직접 확인, 생략까지)이고 어느 상태에서나 `require_admin`. 연산 집합은 `domain.skip_previewable` 하나다.
+  자동 확인을 켠 배치
   (`batches.auto_confirm_by`, 2026-10-11 — 기본 꺼짐, 켜기는 특권 세션 관리자만)도 orchestrator 가 **같은**
-  `BatchesRepository.confirm` 을 부를 뿐이다 — 도장·회차 CAS 를 건너뛰는 지름길을 만들지 말고, 단건 sync·rm 에 자동
+  `BatchesRepository.confirm` 을 부를 뿐이다 — 도장·회차 CAS 를 건너뛰는 지름길을 만들지 말고(예외는 미리보기 생략 배치의 원자
+  승인 하나뿐이다 — 근거는 `skip_preview_hold` + 자식 단위 FOR SHARE CAS 이고, 배치 수준의 Previewing → Running 은 orchestrator 의
+  동의 절 CAS + 감사 `batch/skip_preview_run` 이다. 이 밖의 지름길을 만들지 마라), 단건 sync·rm 에 자동
   컨펌을 넣지 마라(사용자 결정: 단건은 사람이 승인). rm **배치**는 자동 확인을 켤 수 있다(2026-10-21 사용자 결정 — 같은
   날의 「rm 은 늘 사람 확인」을 뒤집었다): sync 와 같은 게이트에 켤 때 「되돌릴 수 없음」 동의(`acknowledge_irreversible:
   true`, 없으면 422 `batch_rm_auto_confirm_ack_required`, 감사 행에 남는다)가 더 붙는다. 연산 집합은 `domain.auto_confirmable`
   하나(켜는 라우트·PreviewReady 분기·`auto_confirm_hold` 공용 — scan·미지 연산은 자동 확인 없음)다 — 세 곳에 따로 쓰지 마라.
   **배치 스케줄러**(2026-11-16, `batch_scheduler`·`repositories/batch_schedules`·`routes_batch_schedules`)의 회차는 사람의
-  `:rescan` 과 같은 `BatchesRepository._rescan_locked` **만** 부른다(sync·rm 은 Previewing 으로만 — 확인은 회차마다 기존
-  orchestrator·`BatchesRepository.confirm` 경로) — 스케줄러에 confirm·`auto_confirm_by` 쓰기·Running 직행 지름길을 넣지 마라.
+  `:rescan` 과 같은 `BatchesRepository._rescan_locked` **만** 부른다(sync·rm 은 Previewing 으로만 — 그 뒤는 회차마다 기존
+  orchestrator 경로: `BatchesRepository.confirm`, 또는 미리보기 생략 배치면 orchestrator 의 넘김 CAS. 지문은 생략이 켜졌을 때만
+  `skip_preview` 키를 담는다) — 스케줄러에 confirm·`auto_confirm_by`·`skip_preview_by` 쓰기·Running 직행 지름길을 넣지 마라.
   무장(생성·수정·켜기)은 배치 생성과 같은 특권 게이트(`_require_batch_privilege` — 공유 토큰은 403)를 거친다. 회차마다 켠 사람과
   배치 요청자의 자격을 `privileged.privileged_admin_problem` 으로 다시 본다. 스케줄 삭제는 `require_session_admin` 이다. 파괴적
   스케줄(rm, delete 를 켠 sync — `batch_scheduler.is_destructive`)은 무장할 때마다 「되돌릴 수 없음」 동의(`acknowledge_irreversible:
@@ -193,9 +205,9 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 
 ## 테스트·검증
 
-- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~10분, 6690+ passed · 20 skipped — 2026-12-07 stepper claim 기아(선두 차단) 수정 기준)
-- 프론트: `cd frontend && npx vitest run` (2432+ passed, 137 파일 — 2026-11-27 마운트 현황 판정 구멍 둘·이식 리뷰 후속 기준) · `npx tsc -b`
-- e2e(실 브라우저): `cd frontend && npm run test:e2e` (43 passed, 19 spec — 빌드 포함, 2026-11-26 sync 진행률·단계별 등록 기준) — **CI 없음, 수기 게이트**(이미지 빌드 전 게이트는
+- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~10분, 6787+ passed · 21 skipped — 2026-12-08 배치 미리보기 생략 기준)
+- 프론트: `cd frontend && npx vitest run` (2474+ passed, 138 파일 — 2026-12-08 배치 미리보기 생략 기준) · `npx tsc -b`
+- e2e(실 브라우저): `cd frontend && npm run test:e2e` (45 passed, 20 spec — 빌드 포함, 2026-12-08 배치 미리보기 생략 기준) — **CI 없음, 수기 게이트**(이미지 빌드 전 게이트는
   `deploy/README.md` §8 「이미지 빌드 전 게이트」)
 - 배포 문서·스크립트 계약: 절 번호·출력 문구를 바꾸면 `tests/test_ingress_contract.py`·`test_install_stages.py`·`test_addons_render.py` 등이
   본다 — 번호를 옮기면 가리키는 곳(설치기 출력·주석·다른 문서)을 같은 커밋에서 고치고 `deploy/README.md` 부록 Z 에 대응을 남긴다.

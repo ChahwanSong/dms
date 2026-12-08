@@ -54,6 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
+| 12-08 | — (실증 전) | 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인 |
 | 12-07 | d53 | stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리(dms-ssc 운영 사고 이식) |
 | 11-27 | d52 | 마운트 현황 판정 구멍 둘 — 끊긴 마운트가 「없음」으로 숨던 것·어느 노드에도 안 붙은 스토리지가 「문제 0」이던 것(dms-ssc d207 리뷰 이식) |
 | 11-27 | d49~d51 | 단일·배치 등록 상단 스테퍼 — 단일 작업 4단계·배치 생성 5단계(초안 1)·단계 게이트 순수 함수·Enter 는 다음 단계·제출 더블클릭 그물 |
@@ -115,6 +116,88 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 ---
 
 ## 상세 기록 (최신순)
+
+### ✨ 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인 — **구현 완료·라이브 실증 전**(2026-12-08, 미출하)
+
+사용자(2026-12-08, dms-k8s 포탈): 「포탈 배치작업에서 sync 나 rm 처럼 preview 및 사전작업 진행하는 작업들에서, 지금은 포탈에서 배치 생성할 때
+"미리보기 후 자동 실행" 기능이 있는데, 미리보기도 skip 하는 기능 추가해 줘.」 — 설계 최종판(비판 두 묶음 19건을 코드로 확인해 반영, 기각 0)은 같은
+세션 산출물 `~/.claude/jobs/18e6f484/tmp/skip-preview/design.md`. 사용자에게 되물은 것은 없다(기본값은 설계 §12 결정 기록 — 모두 자동 확인의 기존
+결정과 같은 방향).
+
+- **의미**: 옵트인한 배치의 sync·rm 자식만 바뀐다 — 사전 점검(Preflight — 사용자가 말한 「사전작업」)은 그대로 하고, 그 뒤 PreviewRunning·
+  ConfirmPending 을 건너뛰어 Executing 으로 간다. Executing 의 GATE_START → exec_preflight(재점검) → GATE_EXECUTION → 실행은 그대로다(경로 겹침
+  순서·`overlap_level` 표를 고치지 않으려면 Executing 진입이 맞다; preflight 파드는 CPU 를 예약하지 않는다). 단건 sync·rm 은 바뀌지 않는다(사용자
+  결정 「단건은 사람이 승인」). scan 은 원래 미리보기가 없어 422. 실행 확인 방식은 직접 확인 / 미리보기 후 자동 실행 / 미리보기 없이 실행 셋이고,
+  생략은 자동 확인의 상위 단계다 — 새 열 `batches.skip_preview_by`(켠 사람, NULL = 꺼짐), 불변식 「NULL 아니면 `auto_confirm_by` 도 같은 사람」.
+  연산 집합 `domain.skip_previewable`(⊆ `auto_confirmable`).
+- **권한·동의**: 켜기는 자동 확인과 같다 — 생성 또는 종단 배치의 실행 설정 변경, 특권 3중 게이트(`_require_batch_privilege` — 공유 토큰 403). 결과
+  자동 실행이 꺼져 있으면 422 `batch_skip_preview_requires_auto_confirm`, sync·rm 밖은 422 `skip_preview_sync_rm_only`(생성의 scan 은 자동 실행 규칙
+  `auto_confirm_sync_only` 가 먼저). 파괴적 배치(rm·delete 를 켠 sync — `batch_scheduler.is_destructive`)는 새 동의 `acknowledge_skip_preview: true`(422
+  `batch_skip_preview_ack_required`), rm 은 `auto_confirm_by` 가 이 요청으로 이 사람이 되면(새로 켜기·남이 켠 자동 실행 넘겨받기) 기존
+  `acknowledge_irreversible` 도. 생략이 켜진 채 delete false→true 도 동의가 필요하다. 비파괴 sync 는 동의 없이 경고 문구만(자동 확인과 같은 범위).
+  동의는 감사 행에만(`batch/skip_preview_on`, `batch/execution_settings` 의 after). 끄기(브레이크)는 `:skip-preview-off`(신규 — 「미리보기 후 자동
+  실행」으로, 낡은 칸도 지운다)·`:auto-confirm-off`(이제 생략까지 — 「직접 확인」으로; 감사의 `skip_preview_by` 키는 생략이 켜져 있었을 때만이라 옛
+  골든 그대로), 어느 상태에서나 `require_admin`.
+- **변조 방어(실행 근거)**: 생략 여부를 payload 플래그로 판정하지 않는다. stepper 가 Preflight 성공 지점(`stepper._skip_preview`)에서 요청의 `batch_id`
+  → 배치 행을 한 술어 `skip_preview.skip_preview_hold`(꺼짐·연산·두 칸 같은 사람 위에 `auto_confirm_hold` 상위 집합)로 보고, `k8s_access.recheck_request`
+  뒤 저장소 원자 승인 `DataJobsRepository.enter_execution_skipping_preview` — 한 트랜잭션에서 batches 행 `FOR SHARE` → 잡 행 FOR UPDATE → 한 문장 CAS
+  (잡 Preflight·요청의 유일한 잡 행·연산 = 배치 연산·도구 짝(sync → dsync·nsync, rm → drm)·Materialized 항목 연결·배치 Running·`skip_preview_by =
+  auto_confirm_by`·켠 사람이 활성 admin 이고 env 목록 또는 root 부여) → Executing + 새 칸 `data_jobs.skip_preview_grant`
+  `{batch_id, by, at, round_seq, env_listed}`(확인 도장과 다른 칸). FOR SHARE 가 브레이크·취소 200 뒤의 승인을 막는다(승인은 data_jobs 만 UPDATE 해
+  batches 행 충돌이 없다). 어긋나면 **미리보기로 물러선다**(거부 아님 — `batch_child_skip_preview_fallback`), 취소와 겹친 0 행은 Cancelled, recheck 실패는
+  Rejected(`batch_child_recheck_rejected`). 단건·무검증 INSERT 로 `batch_id` 만 단 요청·두 번째 잡 행·연산/도구 변조는 모두 미리보기로 간다.
+- **배치 상태·감사**: 생성·`:rescan`·스케줄 회차는 그대로 Previewing. orchestrator 가 생략이 유효하고 Queued 가 있고 미리보기 단계 자식이 없으면 아무것도
+  만들지 않고 Running 으로 넘긴다(`BatchesRepository.enter_running_skipping_preview` — 동의 절 CAS + 감사 `batch/skip_preview_run`(actor
+  `system:skip-preview`) — `batch/confirm` 을 대신한다; 자식 상태는 SQL 에 넣지 않는다 — 옛 잡 행 하나로 Python·SQL 이 영원히 갈리던 1차 설계의 정체,
+  0 행 연속 3틱이면 미리보기 경로로 물러섬). Running 분기는 생략이 유효할 때만 Queued 를 바로 만들고(무효면 기존 동작 그대로), 진행 중 생략 배치에
+  Queued 가 새로 생기면(항목 추가·수정·선택·실패분 재실행) Running 을 유지하고 같은 트랜잭션에 `batch/skip_preview_items_queued`(actor = 그 사람)를
+  남긴다. 이벤트 `batch_skip_preview_started`·`batch_skip_preview_held`(회차마다 한 번 — `_HELD_ROUND` 와 별도 dict)·`batch_skip_preview_transition_lost`.
+- **스케줄**: 스케줄러 코드는 그대로(`_rescan_locked` 를 Previewing 으로만, confirm·`skip_preview_by` 쓰기·Running 직행 없음) — 바뀐 것은 지문
+  `batch_fingerprint` 하나로, 생략이 켜졌을 **때만** `skip_preview` 키를 더한다(이 기능 전 해시 그대로 — 골든 시험; 무조건 넣으면 배포 직후 모든 파괴적
+  스케줄이 일시정지). 무장 뒤 생략을 켜거나 끄면(브레이크 포함) 파괴적 스케줄은 `batch_schedule_batch_changed` 로 멈춘다(기존 자동 실행과 같다 —
+  「안전해진 변경은 멈추지 않기」는 BACKLOG).
+- **포탈**: 위저드 ④ 「미리보기 후 자동 실행」 바로 아래 자식 토글 「미리보기도 건너뛰기」(부모가 켜졌고 sync·rm 일 때만, 부모를 끄면 함께 꺼짐 —
+  세그먼트 3칸은 375 폭에서 넘쳐 고르지 않았다; 기존 체크박스 셀렉터 불변), 파괴적이면 빨간 「미리보기 없는 삭제 경고」 + 필수 체크 하나(rm 은 그
+  체크 하나로 두 동의), 게이트 잎 `skipAckMissing`(`rmAutoAckMissing` 과 배타 — 전수 시험), ⑤ 「실행 확인」 행·빨간 「미리보기 생략 경고」 카드. 배치
+  상세: 배지 「미리보기 생략(켠 사람)」, 실행 설정 세 번째 값, 배너 세 경우(Previewing 「실행 준비 중」·보류면 「이번 회차는 … 미리보기를 거칩니다」·
+  Running 생략 문장 — 생략 모드에서 거짓이 되는 옛 문장은 그리지 않는다), 브레이크 둘(rm 의 「미리보기 생략 끄기」는 미리보기 뒤 자동 삭제임을 빨간
+  글씨로, 켜진 파괴적 스케줄이면 일시정지 문장), 항목 추가·CSV 교체·재실행 문구, 실행 설정 창 자식 체크·넘겨받기 동의·스케줄 문장, 스케줄 창·목록
+  칩, 작업 상세 단계 그림 「생략(배치 설정)」(`omitted`), stateHelp 세 문장.
+- **리뷰 후속**(같은 날): 백엔드 — 실행 설정이 `skip_preview_by` 만 남은 낡은 행(롤링 배포 중 옛 파드의 자동 실행 끄기·변조)을 「이미 켜짐」으로 읽어 같은
+  사람이 자동 실행만 다시 켜면 생략이 동의·감사 없이 되살아나던 것(이제 「켜짐」 = 두 칸 같은 사람, 낡은 칸은 지우거나 동의를 받는다), 겹친 브레이크·
+  PATCH 가 「자동 실행 NULL·생략만 남음」·동의 없는 파괴적 생략을 남기던 것(`update_execution_settings(expect=)` → 409 `batch_settings_changed`, 새
+  사유 코드), 묘비(Deleting) 뒤 브레이크(→ 409 `batch_deleting`). 포탈 — 막힌 넘김(이미 미리보기를 거치는 항목이 있으면 그 회차 남은 항목도 미리보기)
+  배너 문구, 꺼진 스케줄에 일시정지 문장을 보이던 것, Running 생략 배치의 자동 확인 보류(`skipHoldHoldsAutoConfirm`). 통합 — 실행 설정 창도 서버와
+  같은 「켜짐」 판정(`useBatches.skipPreviewLive`): 낡은 rm 행에서 부모만 켜면 동의 상자 없이 422 `batch_rm_auto_confirm_ack_required` 를 받던 것.
+- **사유 코드**(서버 리터럴 + `reasonCodes.json` + `api.ts` REASON_MESSAGES 같은 커밋): `batch_skip_preview_requires_auto_confirm`·`skip_preview_sync_rm_only`·
+  `batch_skip_preview_ack_required`·`skip_preview_without_auto_confirm`·`skip_preview_off`(내부 갈래 — 키워드 리터럴이라 등록)·`batch_settings_changed`.
+  `batch_schedule_batch_changed` 문구 열거에 「실행 확인 방식(자동 실행·미리보기 생략)」. `execution_not_authorized`(심층 방어 B5)는 하지 않았으므로
+  등록하지 않았다(BACKLOG).
+- **시험**: 새 백엔드 3파일 89건(`test_api_batch_skip_preview.py` 라우트·동의·브레이크·상세 GET·스케줄 요약·낡은 칸·겹친 쓰기·묘비,
+  `test_stepper_skip_preview.py` 승인·물러섬 ①~⑨·취소 경합·recheck 거부·브레이크 경합·scan 불변·PG FOR SHARE 경합(sqlite skip),
+  `test_batch_skip_preview.py` 넘김·Running 분기·보류 7종·두 회차 경고·CAS 경합·3틱 물러섬·옛 잡 행 정체 재현·대기열 감사 라우트 4종·다중 틱 수렴) +
+  기존 파일 확장(migrations 쌍 57→59·구형 DB 두 열·domain ⊆·privileged 게이트·queue_pipeline 엣지·스케줄러 골든 해시·회차 change 목록·배치 삭제 묘비
+  라우트). 변이: B2 핵심 조건 11개·FOR SHARE(PG)·지문 키 빼기/무조건 넣기·라우트 소유권 회수·파괴적 전환 동의·리뷰 후속 10건이 모두 red. 새 3파일 +
+  `test_batch_auto_confirm.py` 를 일회용 PG 에서도 통과(125 passed). 자동 확인 골든(`test_batch_auto_confirm.py`)·확인 게이트·orchestrator sync 시험은
+  수정 없이 통과. 프런트: `BatchDetail.skipPreview.test.tsx`(신규)·BatchCreate·batchGates·useBatches·스케줄 창·목록·stageModel·JobStages, e2e 신규
+  `20-batch-skip-preview.spec.ts`(sync 생략이 PreviewReady 를 한 번도 거치지 않고 Completed + 작업 상세 「생략」, rm 생략은 동의 전 막힘 → 실제 삭제) +
+  `layoutBatch` ④ 생략 상태 375·1280 레이아웃·막힌 「다음」 포커스.
+- **검증(통합 게이트, 2026-12-08)**: 백엔드 전수 **6787 passed · 21 skipped**(606s, 한 번 — 끝난 뒤 /dev/shm 정리), vitest **2474 passed · 138 파일**,
+  `tsc -b`·`tsc -p tsconfig.e2e.json --noEmit` 0, `npm run build:image` 뒤 `dist/index.html` 외부 URL **0**(배포 게이트), e2e 전수 **45 passed · 20 spec**
+  (3.9분, 빌드 포함 — 백엔드 B2·리뷰 후속이 모두 커밋된 통합 트리에서 다시 돌렸다). 통합 수정(실행 설정 창 「켜짐」 판정)의 새 vitest 2건은 수정 전 창
+  코드로 돌리면 2 failed.
+- **커밋**: B1 3fb89486(모델·라우트) · P1 afda35e6(포탈) · B2 91472de0(실행 경로) · B3 4c01c308(스케줄 지문) · 리뷰 후속 40c2b83d(포탈)·55f72f3e(백엔드) ·
+  통합 94a989fc(실행 설정 창 「켜짐」 판정) · 문서 D1(이 항목과 같은 커밋).
+- **문서**: CLAUDE.md(확인 게이트 문장 — 「도장 있는 미리보기, 또는 생략 배치의 원자 승인」·지름길 금지의 유일한 예외·스케줄러 문장), ARCHITECTURE
+  (§2 흐름도, §4 모듈 표 stepper·batch_orchestrator·새 `skip_preview.py` 행, §5 잠금 순서 줄, §7 「배치 재검토·확인 게이트」 머리·새 하위 항목 「미리보기
+  생략」·재검토 예외·실행·스케줄 회차), BACKLOG 「배치 미리보기 생략 후속 — 2026-12-08」(라이브 실증·B5 심층 방어·안전해진 변경·비파괴 sync 지문·
+  exec_preflight 제거·자동 확인 감사 대칭·브레이크 actor 모양·dms-ssc) + TTL 항목 단서, frontend/README 규약 한 줄(거울 술어).
+- **라이브 실증 전**: 이 항목은 빌드·릴리스 전이다(라이브 d53 그대로). push·다음 dN 빌드·릴리스(agent → api → controller → job-image, controller 롤아웃 뒤
+  30초)·실증(설계 §10 L1~L8 — BACKLOG 첫 항목)은 사용자 승인 뒤. 실증 뒤 이 제목의 태그·「완료·실증」과 인덱스 행을 고친다.
+- **운영 주의**: 새 열 둘은 `_ensure_columns` 로 붙고 NULL = 꺼짐이라 기배포 배치는 종전과 같다. 롤링 배포 중 옛 파드는 생략을 모른다 — 옛 stepper·
+  orchestrator 는 미리보기 경로로, 옛 API 의 「자동 실행 끄기」는 `skip_preview_by` 를 남기지만 그 낡은 칸은 보류(`skip_preview_without_auto_confirm`)라
+  생략되지 않는다(상세의 「미리보기 생략 끄기」로 지운다). 이미지를 되돌리면 생략 배치는 「미리보기 후 자동 실행」으로 돈다(옛 코드는 `auto_confirm_by`
+  만 본다).
 
 ### 🔧 stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리(dms-ssc 운영 사고 이식) — **완료·실증**(2026-12-07, d53)
 

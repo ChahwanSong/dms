@@ -639,6 +639,41 @@ CHANGELOG 「stepper claim 기아(선두 차단) 수정 — …」. 지금 동�
   예산·2패스(dms-k8s 엔 없음)의 틱 시간 계산과 「LDAP 첫 사용 제출」 시험이 더 든다 — ssc 기준 설계 최종판과 부분 패치는 이 세션 산출물
   (`~/.claude/jobs/18e6f484/tmp/ssc-starve/handoff/`).
 
+### 배치 미리보기 생략 후속 — 2026-12-08
+
+CHANGELOG 「배치 미리보기 생략 — …」. 지금 동작은 `skip_preview` 모듈 docstring·`stepper._skip_preview`·
+`DataJobsRepository.enter_execution_skipping_preview`·`batch_orchestrator` 모듈 docstring 「미리보기 생략」·`docs/ARCHITECTURE.md` §7
+「배치 재검토·확인 게이트」의 「미리보기 생략」.
+
+- 🔍 **라이브 실증 전** — 구현·시험·리뷰 후속까지 커밋했고 아직 빌드·릴리스하지 않았다(다음 태그 d54+, push·빌드·릴리스는 사용자 승인 뒤).
+  실증 계획은 설계 최종판 §10(`~/.claude/jobs/18e6f484/tmp/skip-preview/design.md` — L1 sync 비파괴 생략: `preview_round` 0 유지·`batch/confirm`
+  0행·`batch/skip_preview_run` 1행·자식 전이에 PreviewRunning·ConfirmPending 0, L2 rm 생략과 두 422, L3 진행 중 브레이크, L4 켠 사람 ≠ 요청자의
+  자격 상실 보류, L5 단건 불변, L6 스케줄 지문 일시정지, L7 화면 1440·390, L8 진행 중 항목 추가 Running 유지 + `skip_preview_items_queued`).
+  테스트베드 워커가 노드당 갱 하나라 실증 배치는 `max_concurrency 1`·`node_count 1`·`procs_per_node 1` 로 하나씩.
+- 🔧 **Executing 분기의 실행 근거 확인(심층 방어 — 설계 §3-6 「B5」, 이번 범위에서 뺐다)** — stepper 의 Executing 분기는 확인 도장도 생략 승인도
+  보지 않는다(기존 성질 — DB 에 Executing 을 직접 쓴 행도 그대로 실행된다). 처방: exec_preflight 제출 직전에 `confirmed_fingerprint` 와
+  `skip_preview_grant` 가 둘 다 없으면 `_fail_closed(execution_not_authorized)`. 정상 경로의 Executing 은 단건 컨펌·`_confirm_child`(둘 다 도장)·생략
+  승인 셋뿐이라 배포 순간 진행 중 잡은 끊기지 않는다. 비용은 Executing 행을 도장 없이 만드는 시험 약 34파일의 픽스처 정비다. 사유 코드
+  `execution_not_authorized` 는 **그 커밋에서** 서버 리터럴과 `reasonCodes.json`·`api.ts` REASON_MESSAGES 를 같이 등록한다(지금은 어디에도 없다 —
+  양방향 계약).
+- 🔧 **「안전해진 변경」으로는 파괴적 스케줄을 멈추지 않기** — 지금은 생략·자동 실행을 끄는 브레이크(`:skip-preview-off`·`:auto-confirm-off`)도
+  배치 지문(`batch_scheduler.batch_fingerprint`)을 바꿔 rm·delete-sync 스케줄이 다음 회차에 `batch_schedule_batch_changed` 로 일시정지한다(기존 「자동
+  실행 끄기」와 같은 이유 — 화면이 미리 말한다). 처방: 지문 등식 비교를 「동의 ⊇ 지금」(동의 때보다 실행 확인이 사람 쪽으로만 바뀌었으면 통과)
+  비교로 바꾼다 — 지문 모양·무장 기록 변경이라 별도 작업.
+- 🔧 **비파괴 sync 스케줄의 지문(자동 확인·생략 공통)** — `is_destructive` 가 아닌 sync 스케줄은 지문을 남기지 않아, 무장 뒤 설정·CSV·생략을 바꿔도
+  멈추지 않는다(`batch_scheduler.batch_hold` 의 10단계는 파괴적 배치만 지문을 비교한다 — 자동 확인에도 이미 있는 성질; 생략이 더하는 것은 dry-run 의
+  도구 검사를 잃는 것). 지금은 실행
+  설정 창이 「스케줄 회차도 미리보기 없이 실행됩니다」로 말한다. `is_destructive` 에 생략을 넣지 않은 이유는 설계 §6-2(켤 때 동의가 필요 없던 비파괴
+  sync 에 무장 동의를 요구하게 되는 규칙 충돌).
+- 💡 **생략 자식의 exec_preflight 제거** — 생략 자식은 Preflight 와 exec_preflight 로 같은 사전 점검을 두 번 돈다(짧은 파드 하나, CPU 예약 없음). 빼려면
+  경로 겹침 관문(GATE_START 가 exec_preflight 제출 앞)과 `stepper.overlap_level` 표를 다시 설계해야 한다.
+- 💡 **자동 확인 배치의 항목 추가·재실행 감사** — 진행 중 배치에 Queued 가 새로 생긴 사실은 생략 배치에만 `batch/skip_preview_items_queued`(actor =
+  그 사람, 같은 트랜잭션)로 남는다. 자동 확인 배치는 다음 `batch/confirm`(actor `system:auto-confirm`)이 덮지만 「누가 넣었나」는 없다 — 대칭이 필요하면
+  같은 `queued_audit_actor` 를 자동 확인 배치로 넓힌다.
+- 🧹 **브레이크 감사 actor 모양** — `:skip-preview-off` 는 `audit_actor(identity)`(공유 토큰이면 출처 표시), 기존 `:auto-confirm-off` 는 `identity.actor`
+  그대로다. 감사 조회에서 같은 토큰 호출이 두 모양으로 보인다 — 맞추려면 `:auto-confirm-off` 쪽을 `audit_actor` 로(감사 골든 시험 갱신).
+- 💡 **dms-ssc 이식** — 요청이 오면. ssc 는 신원 모드가 달라(LDAP·비 root 낮추기) 생략 승인 SQL·자격 술어의 「배치 자식 = 특권」 전제를 다시 봐야 한다.
+
 ### ③ 공용 디렉터리(SHARED_DIR) 후속 — 2026-11-03
 
 CHANGELOG 「③ 공용 디렉터리」, 설계 v6(`docs/history/specs/2026-11-03-dms-k8s-prod-design.md`) 9절 「③ 공유 FS 세부」·10절 T3,
@@ -1047,7 +1082,8 @@ testbed 저장소. 2026-11-06 신규 테스트베드 항목(9·10·12·13 워커
   있다. Running 배치에서 슬롯을 기다리는 확인된 자식도 같다. planner 는 자식을 DMS 예약이 적은 노드로 흩지만(`placement._pick_nodes`), 적격 노드들이
   동시에 담는 자식 수(≈ 노드 수 × 노드 상한 ÷ (자식의 노드 수 × 노드당 프로세스))를 넘는 max_concurrency 는 그만큼 줄을 세운다 — 큰 배치는
   max_concurrency 를 그 수 이하로 두거나 나눠 내라(예: 테스트베드 노드 3·상한 1·자식당 1노드×1프로세스면 3). 근본 해법(배치 안 TTL 시작을 「배치
-  PreviewReady」로 미루기 등)은 결정 대기.
+  PreviewReady」로 미루기 등)은 결정 대기. **미리보기 생략 배치(2026-12-08)는 해당 없음** — 확인 대기가 없다(생략이 보류돼 미리보기로 물러선
+  회차만 이 위험이 그대로다).
 
 ---
 
