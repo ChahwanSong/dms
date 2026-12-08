@@ -207,7 +207,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
     첫 갱이 CPU 5m 부족으로 대기해 ingress-nginx 를 잠시 0 으로(사용자 허락) — 원복.
   - 남은 작은 것(BACKLOG → 아래 「실증 후속」에서 해소): 이벤트 문구의 회차 번호가 두 카운터(round_seq·preview_round)를 섞음, 보류 사유 문장이 상세에
     두 번, 작업 상세 1단계 머리가 생략 잡에도 「사전 점검·미리보기 ✓」.
-- **실증 후속**(같은 날, 다음 빌드 — 커밋 dddb2903 백엔드·838315de 포탈): d54 실증 nit 셋 해소 — ① 자동 확인 이벤트(`batch_auto_confirm_held`·
+- **실증 후속**(같은 날, **d55** — 커밋 dddb2903 백엔드·838315de 포탈 · 오버레이 e78ea726 + S11): d54 실증 nit 셋 해소 — ① 자동 확인 이벤트(`batch_auto_confirm_held`·
   `batch_auto_confirmed`) 문구가 미리보기 차수를 「round N」으로 써 생략 보류(회차)와 번호가 섞이던 것 → 「round N」은 늘 회차(`batch_rounds.round_seq`),
   미리보기 차수는 「(preview pass N)」(`batch_orchestrator._round_label`; 이벤트 payload 는 원래 없고 배치 이벤트는 포탈에 보이지 않는다), ② 배치 상세에서
   생략 보류와 자동 확인 보류가 같은 사유면 한 문장(Previewing 주황 「… 미리보기 생략과 자동 실행이 켜져 있지만 둘 다 보류될 상태라 …」, PreviewReady
@@ -215,6 +215,10 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
   생략)」·코드 `preflight`·설명 `stage.pre_preview_omitted`(키 대조 시험 갱신)·낭독도 같은 이름. 회귀 시험은 수정 전 코드에서 red(① 1·② 1·③ 4건),
   관련 pytest 253 passed · vitest 전수 2477 passed(138 파일) · `tsc` 둘 0 · e2e 04·07·20 5 passed. 마무리 전체 게이트: 전수 pytest 6788 passed ·
   21 skipped · vitest 2477 passed(138 파일) · `tsc` 둘 0 · `build:image` 뒤 `dist/index.html` 외부 URL 0 · e2e 전수 45 passed(20 spec).
+  d55 라이브 확인(독립 검증 거짓 통과 0): ③ 생략 배치 자식 잡 상세 1단계 머리 「사전 점검(미리보기 생략)」·대조군(자동 확인 배치 자식)은 「사전
+  점검·미리보기」 그대로, ① `batch_auto_confirmed` 「round 0 (preview pass 1)」·같은 배치 다음 회차의 `batch_skip_preview_held`·`batch_auto_confirm_held`
+  가 같은 「round 2」(preview pass 3)로 찍힘(N = batch_rounds.round_seq), ② 켠 사람 자격 회수로 만든 보류에서 Previewing·PreviewReady 모두 사유 문장
+  1회(옛 두 줄 없음). 「사유가 다르면 두 문장」 갈래는 vitest 만 덮는다.
 - **운영 주의**: 새 열 둘은 `_ensure_columns` 로 붙고 NULL = 꺼짐이라 기배포 배치는 종전과 같다. 롤링 배포 중 옛 파드는 생략을 모른다 — 옛 stepper·
   orchestrator 는 미리보기 경로로, 옛 API 의 「자동 실행 끄기」는 `skip_preview_by` 를 남기지만 그 낡은 칸은 보류(`skip_preview_without_auto_confirm`)라
   생략되지 않는다(상세의 「미리보기 생략 끄기」로 지운다). 이미지를 되돌리면 생략 배치는 「미리보기 후 자동 실행」으로 돈다(옛 코드는 `auto_confirm_by`
