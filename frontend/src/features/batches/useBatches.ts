@@ -33,6 +33,12 @@ export const skipPreviewable = (op: string | undefined): boolean => op !== undef
 // 있게(설계 §7-3).
 export const isSkipPreview = (b: { operation?: string; skip_preview?: boolean } | undefined): boolean =>
   b !== undefined && skipPreviewable(b.operation) && b.skip_preview === true;
+// 생략 보류 사유가 자동 확인 보류이기도 한가(2026-12-08 리뷰): 서버 skip_preview_hold 는 생략 고유 사유(skip_preview_* -- 꺼짐·연산·
+// 불변식 위반)가 아니면 auto_confirm_hold 의 값 그대로다(skip_preview.skip_preview_hold 4단계 -- 상위 집합). auto_confirm_hold 는
+// Previewing·PreviewReady 에서만 계산되므로, Running 생략 배치에서 켠 사람이 강등·비활성화되는 등 자동 확인까지 보류된 것은 이 값으로만
+// 안다. null·부재(보류 없음·옛 서버)는 거짓.
+export const skipHoldHoldsAutoConfirm = (hold: string | null | undefined): boolean =>
+  typeof hold === "string" && !hold.startsWith("skip_preview_");
 // (파괴적 배치 판정 -- 생략을 켤 때 acknowledge_skip_preview 가 필요한 범위 -- 은 batchSchedule.isDestructiveBatch 하나를 쓴다:
 // 서버 batch_scheduler.is_destructive 의 거울이고 스케줄 동의와 같은 범위다.)
 // 목록 창(서버 list_batches 기본과 같은 최신 100건). 창 + 1 건을 받아 「더 오래된 배치가 있다」를 안다(2026-11-11 — 예전엔

@@ -5,7 +5,7 @@ import { http, HttpResponse } from "msw";
 import { beforeAll, afterAll, afterEach, test, expect, vi } from "vitest";
 import { useBatch, useBatchItems, useBatches, useUpdateBatch, useUpdateBatchItem,
          useReplaceBatchItems, useRerunBatchItems, needsBatchConfirm, isSkipPreview, skipPreviewable,
-         useDisableSkipPreview } from "./useBatches";
+         skipHoldHoldsAutoConfirm, useDisableSkipPreview } from "./useBatches";
 const server = setupServer();
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
 test("useUpdateBatch PATCHes and invalidates batch queries", async () => {
@@ -154,6 +154,15 @@ test("skipPreviewable·isSkipPreview: 미리보기 생략은 sync·rm 명시 집
   expect(isSkipPreview({ operation: "sync" })).toBe(false);                       // 부재 = 꺼짐(옛 서버)
   expect(isSkipPreview({ operation: "scan", skip_preview: true })).toBe(false);   // 변조 행이어도 scan 엔 생략 문구를 짓지 않는다
   expect(isSkipPreview(undefined)).toBe(false);
+});
+
+test("skipHoldHoldsAutoConfirm: 생략 고유 사유(skip_preview_*)가 아닌 생략 보류는 auto_confirm_hold 의 값 -- 자동 확인도 보류다", () => {
+  for (const code of ["auto_confirm_not_admin", "auto_confirm_not_privileged", "auto_confirm_privileged_disabled",
+                      "auto_confirm_sync_only", "chown_name_not_supported"]) expect(skipHoldHoldsAutoConfirm(code)).toBe(true);
+  for (const code of ["skip_preview_without_auto_confirm", "skip_preview_sync_rm_only", "skip_preview_off"])
+    expect(skipHoldHoldsAutoConfirm(code)).toBe(false);
+  expect(skipHoldHoldsAutoConfirm(null)).toBe(false);                             // 보류 없음
+  expect(skipHoldHoldsAutoConfirm(undefined)).toBe(false);                        // 부재(옛 서버)
 });
 
 test("useDisableSkipPreview POSTs :skip-preview-off and invalidates batch queries", async () => {

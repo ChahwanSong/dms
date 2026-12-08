@@ -6,7 +6,7 @@ import { useBatch, useBatchAll, useBatchItems, useBatchPayloads, useConfirmBatch
          useUpdateBatchItem, useDeleteBatchItem, useDeleteBatchItems,
          useAddBatchItem, useReplaceBatchItems, useRerunBatchItems,
          useDisableAutoConfirm, useDisableSkipPreview, needsBatchConfirm, autoConfirmable, isSkipPreview, useParseBatchCsv,
-         batchGone } from "./useBatches";
+         skipHoldHoldsAutoConfirm, batchGone } from "./useBatches";
 import { ITEM_NOT_RUN, ITEM_SEARCH_LABEL, ITEM_SEARCH_RULE, ITEM_STATUS_CHIPS, chipStatus,
          directToolsOf, itemPageCount, parseItemsPage, type BatchDirectTools, type BatchHeader,
          type BatchPayloadItem } from "./batchView";
@@ -396,7 +396,7 @@ function ReplaceItemsCsvDialog({ batchId, operation, firstPayload, chown, auto =
   auto?: boolean;
   // 미리보기 생략(2026-12-08)이 켜져 있고 보류가 아님 -- 다음 재실행은 미리보기도 없다(설계 §7-3).
   skip?: boolean;
-  // 파괴적 배치(rm·delete sync)에 스케줄이 있다 -- 교체는 동의한 배치 지문을 바꿔 다음 회차에 스케줄이 일시정지된다(기존 지문 규칙).
+  // 파괴적 배치(rm·delete sync)에 켜진 스케줄이 있다 -- 교체는 동의한 배치 지문을 바꿔 다음 회차에 스케줄이 일시정지된다(기존 지문 규칙).
   schedulePauses?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -1279,7 +1279,7 @@ function CancelBatchControl({ schedule, cancel }: {
 
 // 미리보기 생략 배치의 진행 중 브레이크(2026-12-08, 설계 §7-3): 「미리보기 생략 끄기」(→ 미리보기 후 자동 실행)와 「자동 실행 끄기」(→ 직접
 // 확인, 둘 다 끈다). 빨리 멈추려고 누르는 버튼이라 결과를 확인 창이 먼저 말한다 -- 특히 rm 의 「미리보기 생략 끄기」는 멈추는 것이
-// 아니라 미리보기 뒤 **자동 삭제**라는 것을 빨간 글씨로(비판 R2-7). 파괴적 배치에 스케줄이 있으면 브레이크도 동의한 배치 지문을 바꿔
+// 아니라 미리보기 뒤 **자동 삭제**라는 것을 빨간 글씨로(비판 R2-7). 파괴적 배치에 켜진 스케줄이 있으면 브레이크도 동의한 배치 지문을 바꿔
 // 다음 회차에 스케줄이 일시정지된다(설계 §6-3 -- 기존 「자동 실행 끄기」와 같은 규칙). 끄기는 실행을 줄이기만 하므로 서버는
 // require_admin(어느 상태에서나)이다. 창은 제어형(CancelBatchControl 과 같은 모양) -- 확인 버튼 이름은 트리거와 겹치지 않게 「끄기」.
 function BrakeButton({ label, lines, schedulePauses, m }: {
@@ -1566,12 +1566,17 @@ export function BatchDetail() {
   const executing = b?.executing_count ?? null;
   const hasExecuting = executing !== null && executing > 0;
   // 미리보기 생략(2026-12-08): skip = 켜져 있음(표시), skipHold = 서버가 지금은 생략하지 않을 사유(Previewing·PreviewReady·Running 에서만
-  // 계산 -- null = 유효), skipLive = 켜져 있고 보류가 아님. 파괴적 배치에 스케줄이 있으면 생략·자동 실행 변경이 스케줄을 멈춘다.
+  // 계산 -- null = 유효), skipLive = 켜져 있고 보류가 아님. 파괴적 배치에 켜진 스케줄이 있으면 생략·자동 실행 변경이 스케줄을 멈춘다.
   const skip = isSkipPreview(b);
   const skipHold = skip ? b?.skip_preview_hold ?? null : null;
   const skipLive = skip && skipHold === null;
+  // 항목 추가·CSV 교체 창의 「자동 실행」 문구 판정: 자동 실행이 켜졌고 보류가 아님. auto_confirm_hold 는 Running 에서 계산되지 않으므로
+  // 생략 배치는 생략 보류 사유가 자동 확인 보류(auto_confirm_*·옵션)인지도 본다(리뷰 -- 그때는 사람이 확인한다).
+  const autoLive = b?.auto_confirm === true && !b.auto_confirm_hold && !skipHoldHoldsAutoConfirm(skipHold);
   const destructive = isDestructiveBatch(b?.operation, b?.options);
-  const schedulePauses = destructive && b?.schedule != null;
+  // 꺼진(사람 끄기·자동 일시정지) 스케줄은 돌지 않고, 다시 켤 때 지금 배치로 새로 동의·지문을 받는다(routes_batch_schedules enable →
+  // _arm) -- 그래서 「다음 회차에 일시정지」는 켜진 스케줄에만 참이다(리뷰 -- 취소 창 CancelBatchControl 과 같은 판정).
+  const schedulePauses = destructive && b?.schedule != null && scheduleEnabled(b.schedule.enabled);
   const updateItem = useUpdateBatchItem(batchId);
   const deleteItem = useDeleteBatchItem(batchId);
   // 드래프트는 서버 상태와 분리(이름·메모 편집과 같은 이유 — 폴링 리페치가 입력을
@@ -1926,14 +1931,17 @@ export function BatchDetail() {
         {/* sync 확인 단계 안내(2026-10-07): 미리보기 중·확인 대기는 사람이 다음에 무엇을 해야 하는지가 상태 배지만으론
             보이지 않았다. 확인 전에는 어떤 항목도 실행되지 않는다는 사실까지 말한다. */}
         {/* 미리보기 생략 + 보류 없음의 Previewing(2026-12-08): 자동 실행 배너(「미리보기 중 … 「자동 실행 끄기」를 누르세요」)는 이
-            순간 거짓이다 -- orchestrator 가 곧 Running 으로 넘기고 자식은 사전 점검 뒤 바로 실행된다(설계 §7-3 배너 첫째 경우). */}
+            순간 거짓이다 -- orchestrator 가 곧 Running 으로 넘기고 자식은 사전 점검 뒤 바로 실행된다(설계 §7-3 배너 첫째 경우).
+            단 미리보기를 거치는 자식(PreviewRunning·도장 없는 ConfirmPending)이 있으면 넘김이 막혀(batch_orchestrator._drive 의
+            blocked) 기존 Previewing 갈래가 그 회차의 남은 Queued 를 모두 Previewing 에서 만든다 -- 그것들도 미리보기를 거치고 회차는
+            미리보기 경로(PreviewReady → 자동 확인)로 끝난다. 화면은 그 상태를 모르므로 둘 다 참인 문장으로 말한다(리뷰). */}
         {skipLive && b?.status === "Previewing" && (
           <p className={`mt-2 text-sm ${b.operation === "rm" ? "text-bad" : "text-muted"}`}>
             {b.operation === "rm"
-              ? "실행 준비 중 — 미리보기 생략이 켜져 있어 곧 사전 점검 뒤 바로 삭제(root)됩니다. 일부 항목이 이미 미리보기를 "
-                + "거치는 중이면 그 항목은 미리보기 뒤 자동 삭제됩니다."
-              : "실행 준비 중 — 미리보기 생략이 켜져 있어 곧 사전 점검 뒤 바로 실행(root)됩니다. 일부 항목이 이미 미리보기를 "
-                + "거치는 중이면 그 항목은 미리보기 뒤 자동 실행됩니다."}
+              ? "실행 준비 중 — 미리보기 생략이 켜져 있어 곧 사전 점검 뒤 바로 삭제(root)됩니다. 단, 이미 미리보기를 거치는 항목이 "
+                + "있으면 이번 회차의 남은 항목도 모두 미리보기를 거친 뒤 자동 삭제됩니다."
+              : "실행 준비 중 — 미리보기 생략이 켜져 있어 곧 사전 점검 뒤 바로 실행(root)됩니다. 단, 이미 미리보기를 거치는 항목이 "
+                + "있으면 이번 회차의 남은 항목도 모두 미리보기를 거친 뒤 자동 실행됩니다."}
             {hasExecuting && ` 이미 실행 중인 항목 ${executing}개는 끝까지 실행(root)됩니다.`}
           </p>
         )}
@@ -2084,7 +2092,7 @@ export function BatchDetail() {
             )}
             {b && firstPayload && !deleting && (
               <AddItemDialog batchId={batchId} isSync={isSync} status={b.status}
-                             auto={b.auto_confirm === true && !b.auto_confirm_hold}
+                             auto={autoLive}
                              skip={skipLive}
                              confirmFlow={needsBatchConfirm(b.operation)}
                              isRm={b.operation === "rm"}
@@ -2093,7 +2101,7 @@ export function BatchDetail() {
             {b && terminal && firstPayload && (
               <ReplaceItemsCsvDialog batchId={batchId}
                                      operation={csvOp(b.operation)}
-                                     auto={b.auto_confirm === true && !b.auto_confirm_hold}
+                                     auto={autoLive}
                                      skip={skip} schedulePauses={schedulePauses}
                                      firstPayload={firstPayload} chown={String(b.options?.chown ?? "")} />
             )}

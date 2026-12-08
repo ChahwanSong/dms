@@ -9,7 +9,7 @@ import {
 import { ApiError } from "../../lib/api";
 import type { Batch } from "../../lib/types";
 import { autoConfirmable, skipPreviewable, useUpdateBatchExecution, type BatchExecutionBody } from "./useBatches";
-import { isDestructiveBatch } from "./batchSchedule";
+import { isDestructiveBatch, scheduleEnabled } from "./batchSchedule";
 import { useMe } from "../auth/useAuth";
 
 // 종단(완료·취소) 배치의 실행 설정 변경(사용자 요청 2026-10-02: 배치를 취소한 뒤 재실행할 때 노드·프로세스 수·
@@ -134,6 +134,7 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
   const meQ = useMe();
   const me = meQ.data?.actor ?? null;
   const sk = skipState(b, f, op, me);
+  const scheduleOn = b.schedule != null && scheduleEnabled(b.schedule.enabled);
   // 열 때마다 지금 배치 값으로 다시 채운다 — 닫았다 다시 열면 지난 미저장 입력이 아니라 서버 상태가 보여야 한다.
   const onOpenChange = (o: boolean) => {
     if (o) { setF(initialForm(b)); save.reset(); }
@@ -296,15 +297,18 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
               </div>
             )}
             {/* 스케줄이 있는 배치(설계 §6-2·§6-3·§7-4): 생략을 켜면 회차도 미리보기 없이 돈다. 파괴적 배치는 생략·자동 실행을 켜거나 끄면
-                동의한 배치 지문이 바뀌어 다음 회차에 스케줄이 일시정지된다(끄는 쪽도 -- 「안전해진 변경」 예외는 아직 없다). */}
+                동의한 배치 지문이 바뀌어 다음 회차에 스케줄이 일시정지된다(끄는 쪽도 -- 「안전해진 변경」 예외는 아직 없다). 꺼진 스케줄은
+                돌지 않고 다시 켤 때 지금 배치로 새로 동의·지문을 받으므로(enable → _arm) 일시정지 문장은 켜진 스케줄에만(리뷰). */}
             {b.schedule != null && sk.skipTurningOn && (
               <p className="text-xs text-attn" role="note" aria-label="스케줄 영향">
-                {sk.destructive
+                {!scheduleOn
+                  ? "스케줄을 다시 켜면 회차도 미리보기 없이 실행됩니다."
+                  : sk.destructive
                   ? "스케줄 회차도 미리보기 없이 실행됩니다. 다음 회차에 일시정지됩니다 — 스케줄 화면에서 다시 동의해야 돕니다."
                   : "스케줄 회차도 미리보기 없이 실행됩니다."}
               </p>
             )}
-            {b.schedule != null && !sk.skipTurningOn && isDestructiveBatch(op, b.options)
+            {scheduleOn && !sk.skipTurningOn && isDestructiveBatch(op, b.options)
               && ((b.skip_preview === true && !sk.skipOn) || (b.auto_confirm === true && !f.auto)) && (
               <p className="text-xs text-attn" role="note" aria-label="스케줄 영향">
                 스케줄은 다음 회차에 일시정지됩니다(배치가 바뀌었습니다) — 스케줄 화면에서 다시 켜세요.

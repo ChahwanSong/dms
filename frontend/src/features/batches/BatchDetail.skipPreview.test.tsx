@@ -66,7 +66,10 @@ test("Previewing + 생략 유효: 「실행 준비 중」 배너 -- 자동 실�
   renderBatch({ status: "Previewing", operation: "rm", options: { recursive: true } });
   const p = await screen.findByText(/^실행 준비 중 — 미리보기 생략이 켜져 있어 곧 사전 점검 뒤 바로 삭제\(root\)됩니다/);
   expect(p).toHaveClass("text-bad");
-  expect(p).toHaveTextContent("그 항목은 미리보기 뒤 자동 삭제됩니다.");
+  // 넘김이 막힌 상태(미리보기 중인 자식이 있다)에선 orchestrator 가 그 회차의 남은 Queued 를 모두 Previewing 에서 만든다 -- 「그
+  // 항목만」이 아니라 「남은 항목도 모두」(리뷰).
+  expect(p).toHaveTextContent("이미 미리보기를 거치는 항목이 있으면 이번 회차의 남은 항목도 모두 미리보기를 거친 뒤 자동 삭제됩니다.");
+  expect(p).not.toHaveTextContent("그 항목은 미리보기 뒤");
 });
 
 test("Previewing·PreviewReady + 생략 보류: 자동 실행 배너는 그대로, 「이번 회차는 미리보기 생략이 보류돼 미리보기를 거칩니다: 사유」를 덧붙인다", async () => {
@@ -163,6 +166,49 @@ test("진행 중 sync 생략 배치의 항목 추가: 「다시 미리보기 단
   const dlg = await screen.findByRole("dialog", { name: "항목 추가" });
   expect(dlg).toHaveTextContent("미리보기 생략 배치입니다 — 추가한 항목은 미리보기 없이 사전 점검 뒤 곧바로 실행(root)됩니다.");
   expect(dlg).not.toHaveTextContent("다시 미리보기 단계로 돌아갑니다");
+});
+
+test("진행 중 생략 배치의 생략이 자동 확인 사유로 보류되면 항목 추가는 「자동 실행」이 아니라 사람 확인 -- 생략 고유 사유면 자동 실행 문구 그대로", async () => {
+  // auto_confirm_hold 는 Running 에서 계산되지 않는다(null) -- 생략 보류 사유가 auto_confirm_*(켠 사람 강등 등)이면 자동 확인도 보류다.
+  const view = renderBatch({ skip_preview_hold: "auto_confirm_not_admin", auto_confirm_hold: null });
+  await userEvent.click(await screen.findByRole("button", { name: "항목 추가" }));
+  let dlg = await screen.findByRole("dialog", { name: "항목 추가" });
+  expect(dlg).not.toHaveTextContent("자동 실행이 켜진 배치입니다");
+  expect(dlg).not.toHaveTextContent("미리보기 생략 배치입니다");
+  expect(dlg).toHaveTextContent("진행 중인 배치에 추가하면 배치가 다시 미리보기 단계로 돌아갑니다");
+  expect(dlg).toHaveTextContent("「배치 확인」을 다시 눌러야 나머지가 실행되며");
+  view.unmount();
+  // 옵션이 지금 규칙에 어긋나 자동 확인이 보류된 경우(사유가 auto_confirm_* 가 아니어도 auto_confirm_hold 의 값)도 같다.
+  const v2 = renderBatch({ skip_preview_hold: "chown_name_not_supported", auto_confirm_hold: null });
+  await userEvent.click(await screen.findByRole("button", { name: "항목 추가" }));
+  dlg = await screen.findByRole("dialog", { name: "항목 추가" });
+  expect(dlg).not.toHaveTextContent("자동 실행이 켜진 배치입니다");
+  v2.unmount();
+  // 생략 고유 사유(불변식 위반 -- 자동 확인은 따로 판정된다)면 자동 실행 문구는 그대로다.
+  renderBatch({ skip_preview_hold: "skip_preview_without_auto_confirm", auto_confirm_hold: null });
+  await userEvent.click(await screen.findByRole("button", { name: "항목 추가" }));
+  dlg = await screen.findByRole("dialog", { name: "항목 추가" });
+  expect(dlg).toHaveTextContent("자동 실행이 켜진 배치입니다 — 추가한 항목도 미리보기가 끝나면 「배치 확인」 없이 실행(root)됩니다.");
+});
+
+test("꺼진 스케줄(사람 끄기·자동 일시정지)은 「다음 회차에 일시정지」가 거짓 -- 브레이크 창·CSV 교체 창이 말하지 않는다", async () => {
+  // 서버는 enabled 를 bool 로 접지만 옛 모양(INTEGER 0)도 꺼짐이다(scheduleEnabled).
+  const OFF = { ...DAILY, enabled: 0, next_run_at: null };
+  const view = renderBatch({ options: { delete: true }, schedule: OFF });
+  await userEvent.click(await screen.findByRole("button", { name: "자동 실행 끄기" }));
+  const dlg = await screen.findByRole("dialog", { name: "자동 실행 끄기" });
+  expect(dlg).toHaveTextContent("이미 실행 중인 항목은 끝까지 돕니다.");
+  expect(dlg).not.toHaveTextContent("스케줄은 다음 회차에 일시정지됩니다");
+  await userEvent.click(within(dlg).getByRole("button", { name: "닫기" }));
+  await userEvent.click(screen.getByRole("button", { name: "미리보기 생략 끄기" }));
+  expect(await screen.findByRole("dialog", { name: "미리보기 생략 끄기" })).not.toHaveTextContent("스케줄은 다음 회차에 일시정지됩니다");
+  view.unmount();
+  renderBatch({ status: "Completed", operation: "rm", options: { recursive: true }, schedule: { ...OFF, enabled: false },
+                items: [{ ...RM_ITEM, status: "Succeeded" }] });
+  await userEvent.click(await screen.findByRole("button", { name: "CSV로 전체 교체" }));
+  const rep = await screen.findByRole("dialog", { name: "CSV로 전체 교체" });
+  expect(within(rep).getByRole("note", { name: "삭제 경로 교체" })).toBeInTheDocument();
+  expect(within(rep).queryByRole("note", { name: "스케줄 일시정지" })).toBeNull();
 });
 
 // ---- 실행 설정 변경 창(설계 §7-4) ---------------------------------------------------------------------------------------------
@@ -264,6 +310,27 @@ test("실행 설정 스케줄 문장: 켜진 생략을 파괴적 배치에서 �
   await userEvent.click(q.getByLabelText("미리보기도 건너뛰기"));
   expect(q.getByRole("note", { name: "스케줄 영향" })).toHaveTextContent(
     "스케줄은 다음 회차에 일시정지됩니다(배치가 바뀌었습니다) — 스케줄 화면에서 다시 켜세요.");
+});
+
+// 꺼진(사람 끄기·자동 일시정지) 스케줄: 다시 켤 때 지금 배치로 새로 동의·지문을 받는다(enable → _arm) -- 일시정지 문장은 거짓이다(리뷰).
+const OFF_SCHEDULE = { ...DAILY, enabled: false, next_run_at: null };
+
+test("실행 설정 스케줄 문장: 꺼진 스케줄이면 파괴적 배치에서 생략·자동 실행을 꺼도 일시정지를 말하지 않는다", async () => {
+  const { q } = await openExec({ operation: "rm", options: { recursive: true }, schedule: OFF_SCHEDULE,
+                                 items: [{ ...RM_ITEM, status: "Succeeded" }] });
+  await userEvent.click(q.getByLabelText("미리보기도 건너뛰기"));                     // 켜진 생략을 끈다(파괴적)
+  expect(q.queryByRole("note", { name: "스케줄 영향" })).toBeNull();
+  await userEvent.click(q.getByLabelText("미리보기 후 자동 실행"));                    // 자동 실행까지 끈다
+  expect(q.queryByRole("note", { name: "스케줄 영향" })).toBeNull();
+});
+
+test("실행 설정 스케줄 문장: 꺼진 스케줄에서 생략을 켜면 「스케줄을 다시 켜면 회차도 미리보기 없이」만(일시정지 없음)", async () => {
+  const { q } = await openExec({ operation: "rm", options: { recursive: true }, skip_preview: false, skip_preview_by: null,
+                                 auto_confirm_by: "ops", schedule: OFF_SCHEDULE, items: [{ ...RM_ITEM, status: "Succeeded" }] });
+  await userEvent.click(q.getByLabelText("미리보기도 건너뛰기"));
+  const note = q.getByRole("note", { name: "스케줄 영향" });
+  expect(note).toHaveTextContent("스케줄을 다시 켜면 회차도 미리보기 없이 실행됩니다.");
+  expect(note).not.toHaveTextContent("일시정지");
 });
 
 test("배치 목록: 생략 배치의 작업 칸은 「자동」 대신 「생략」 -- rm 은 빨강 + 「미리보기·확인 없이 삭제」 제목", async () => {
