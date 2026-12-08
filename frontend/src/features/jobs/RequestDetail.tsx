@@ -19,7 +19,7 @@ import { deriveRequestSpec } from "./requestSpec";
 import { RequestSpecCard, RootBadge } from "./RequestSpecCard";
 import { JobCard } from "./JobCard";
 import { ActivitySection } from "./RequestActivity";
-import { deriveJobStages, stageAnnouncement, stageSnapshot, type StageSnapshot } from "./stageModel";
+import { deriveJobStages, isPreviewOmitted, stageAnnouncement, stageSnapshot, type StageSnapshot } from "./stageModel";
 import { deriveOutcome } from "./requestOutcome";
 import { kstClock } from "./format";
 import { FOCUS_RING, LINK_BTN, SMALL_BTN } from "./ui";
@@ -213,7 +213,8 @@ export function RequestDetail() {
       const snap = stageSnapshot(models[i]);
       next[j.job_id] = snap;
       if (msg === null && prevSnaps.current !== null) {
-        const m = stageAnnouncement(prevSnaps.current[j.job_id], snap, models[i].flow);
+        const m = stageAnnouncement(prevSnaps.current[j.job_id], snap, models[i].flow,
+                                    { previewOmitted: isPreviewOmitted(models[i]) });
         if (m !== null) msg = jobList.length > 1 ? `작업 ${i + 1} ${m}` : m;
       }
     });

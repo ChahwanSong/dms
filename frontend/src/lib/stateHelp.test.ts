@@ -34,4 +34,8 @@ test("단계 설명은 흐름을 따른다(scan 은 미리보기 언급 없음)"
   expect(stageHelp("exec", "scan")).toMatch(/스케줄 대기/);
   expect(stageHelp("exec", "previewed")).toMatch(/스케줄 대기/);
   expect(stageHelp("gate", "previewed", { batchChild: true })).toMatch(/배치 확인/);
+  // 미리보기 생략 승인 잡(d54 실증 nit ③): 구획 ① 은 사전 점검만 -- 「미리보기를 계산합니다」가 아니라 건너뛴다고 말한다
+  expect(stageHelp("pre", "previewed", { previewOmitted: true })).toMatch(/미리보기 생략 배치의 항목이라 미리보기\(dry-run\)와 작업 컨펌 없이/);
+  expect(stageHelp("pre", "previewed", { previewOmitted: true })).not.toMatch(/계산합니다/);
+  expect(stageHelp("pre", "scan", { previewOmitted: true })).toBe(stageHelp("pre", "scan"));
 });

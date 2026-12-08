@@ -1570,6 +1570,12 @@ export function BatchDetail() {
   const skip = isSkipPreview(b);
   const skipHold = skip ? b?.skip_preview_hold ?? null : null;
   const skipLive = skip && skipHold === null;
+  // 생략 보류와 자동 확인 보류가 같은 사유(서버 skip_preview_hold 의 4단계 = auto_confirm_hold 그대로 -- 같은 순간 같은 행)면 배너를
+  // 한 문장으로 합친다(d54 실증 nit ② -- 주황 줄과 자동 실행 배너가 같은 사유 문장을 두 번 말했다). 합친 문장은 「미리보기 생략과 자동
+  // 실행이 둘 다 보류」라는 사실과 사유(auto_confirm_* 문구가 「배치 확인」을 말한다)를 그대로 싣는다. 사유가 다르면(생략 고유 사유
+  // skip_preview_* 등) 둘 다 보인다. auto_confirm_hold 는 Previewing·PreviewReady 에서만 계산되므로 Running 에선 늘 false.
+  const holdShared = skipHold !== null && skipHold === (b?.auto_confirm_hold ?? null) && b?.auto_confirm === true
+    && autoConfirmable(b?.operation);
   // 항목 추가·CSV 교체 창의 「자동 실행」 문구 판정: 자동 실행이 켜졌고 보류가 아님. auto_confirm_hold 는 Running 에서 계산되지 않으므로
   // 생략 배치는 생략 보류 사유가 자동 확인 보류(auto_confirm_*·옵션)인지도 본다(리뷰 -- 그때는 사람이 확인한다).
   const autoLive = b?.auto_confirm === true && !b.auto_confirm_hold && !skipHoldHoldsAutoConfirm(skipHold);
@@ -1945,7 +1951,17 @@ export function BatchDetail() {
             {hasExecuting && ` 이미 실행 중인 항목 ${executing}개는 끝까지 실행(root)됩니다.`}
           </p>
         )}
-        {!skipLive && autoConfirmable(b?.operation) && b?.status === "Previewing" && b.auto_confirm === true && (
+        {/* 생략 보류와 자동 확인 보류가 같은 사유(holdShared)면 아래 자동 실행 배너와 주황 줄 대신 이 한 문장 -- 둘 다 보류라는 사실과
+            사유를 싣고, 주황 줄을 대신하므로 같은 주의 색(text-attn). */}
+        {holdShared && b?.status === "Previewing" && (
+          <p className="mt-2 text-sm text-attn">
+            {`항목별 미리보기(dry-run) 중입니다 — 미리보기 생략과 자동 실행이 켜져 있지만 둘 다 보류될 상태라, 이번 회차는 `
+              + `미리보기를 거치고 끝나면 「배치 확인」을 눌러야 ${b.operation === "rm" ? "삭제" : "실행"}됩니다: `
+              + reasonText(skipHold)}
+            {hasExecuting && ` 이미 실행 중인 항목 ${executing}개는 끝까지 실행(root)됩니다.`}
+          </p>
+        )}
+        {!skipLive && !holdShared && autoConfirmable(b?.operation) && b?.status === "Previewing" && b.auto_confirm === true && (
           <p className="mt-2 text-sm text-muted">
             {b.operation === "rm"
               ? (b.auto_confirm_hold
@@ -1977,8 +1993,9 @@ export function BatchDetail() {
           </p>
         )}
         {/* 미리보기 생략 보류(Previewing·PreviewReady): 위 배너(자동 실행 또는 직접 확인)에 이번 회차가 미리보기를 거친다는 것과
-            그 사유를 덧붙인다(설계 §7-3 배너 둘째 경우). */}
-        {skip && skipHold !== null && (b?.status === "Previewing" || b?.status === "PreviewReady") && (
+            그 사유를 덧붙인다(설계 §7-3 배너 둘째 경우). 자동 확인 보류와 같은 사유면 자동 실행 배너(Previewing)·상자(PreviewReady)가
+            합친 문장으로 말하므로 그리지 않는다(holdShared). */}
+        {skip && skipHold !== null && !holdShared && (b?.status === "Previewing" || b?.status === "PreviewReady") && (
           <p className="mt-1 text-sm text-attn">{`이번 회차는 미리보기 생략이 보류돼 미리보기를 거칩니다: ${reasonText(skipHold)}`}</p>
         )}
         {/* Running(설계 §7-3 배너 셋째 경우): 생략 배치에서 「확인된 항목은…」은 거짓이다(확인이 없다) -- 대신 생략 문장, 보류면
@@ -2009,11 +2026,13 @@ export function BatchDetail() {
         )}
         {b?.status === "PreviewReady" && b.auto_confirm === true && (
           <p className="mt-2 rounded-lg bg-infobg px-3 py-2 text-sm" role="status">
-            {b.auto_confirm_hold
-              ? `자동 실행이 보류됐습니다 — ${reasonText(b.auto_confirm_hold)}`
-              : b.operation === "rm"
-                ? "미리보기가 끝났습니다 — 자동 실행이 켜져 있어 곧 「배치 확인」 없이 삭제됩니다."
-                : "미리보기가 끝났습니다 — 자동 실행이 켜져 있어 곧 「배치 확인」 없이 실행됩니다."}
+            {holdShared
+              ? `이번 회차는 미리보기 생략과 자동 실행이 보류됐습니다 — ${reasonText(skipHold)}`
+              : b.auto_confirm_hold
+                ? `자동 실행이 보류됐습니다 — ${reasonText(b.auto_confirm_hold)}`
+                : b.operation === "rm"
+                  ? "미리보기가 끝났습니다 — 자동 실행이 켜져 있어 곧 「배치 확인」 없이 삭제됩니다."
+                  : "미리보기가 끝났습니다 — 자동 실행이 켜져 있어 곧 「배치 확인」 없이 실행됩니다."}
           </p>
         )}
         {b?.status === "PreviewReady" && b.auto_confirm !== true && (

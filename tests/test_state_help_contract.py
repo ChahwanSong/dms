@@ -23,4 +23,6 @@ def test_batch_help_covers_every_batch_state():
 
 
 def test_stage_help_keys():
-    assert set(HELP["stage"]) == {"pre_scan", "pre_previewed", "gate", "gate_batch_child", "exec_scan", "exec_previewed"}
+    # pre_preview_omitted(2026-12-08 d54 실증 nit ③): 미리보기 생략 승인 잡의 구획 ① 「사전 점검(미리보기 생략)」.
+    assert set(HELP["stage"]) == {"pre_scan", "pre_previewed", "pre_preview_omitted", "gate", "gate_batch_child",
+                                  "exec_scan", "exec_previewed"}

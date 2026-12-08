@@ -1,7 +1,8 @@
 import { expect, test } from "vitest";
 import type { DataJob, Transition } from "../../lib/types";
 import {
-  annotationsFor, deriveJobStages, outputsByStep, stageAnnouncement, stageSnapshot, stepDuration, submitFailedPhase,
+  annotationsFor, deriveJobStages, isPreviewOmitted, outputsByStep, stageAnnouncement, stageCode, stageSnapshot, stageTitle,
+  stepDuration, submitFailedPhase,
   type StepId, type StepStatus,
 } from "./stageModel";
 
@@ -520,6 +521,27 @@ test("생략 승인 진행 중·실패: 미리보기·컨펌은 그대로 omitte
                        phase_refs: { preflight: "pod/a", exec_preflight: "pod/c", execution: "vcjob/j1" } });
   expect(statuses(failed)).toEqual({ preflight: "done", preview: "omitted", confirm: "omitted", exec_preflight: "done",
                                      execution: "failed" });
+});
+
+test("구획 이름: 생략 승인 잡의 ① 은 「사전 점검(미리보기 생략)」·preflight, 낭독도 같은 이름 -- 미리보기를 거친 잡·scan 은 그대로(d54 실증 nit ③)", () => {
+  const skipped = deriveJobStages(job({ state: "Succeeded", transitions: SKIP_TR, skip_preview_grant: GRANT,
+                                        phase_refs: { preflight: "pod/a", exec_preflight: "pod/c", execution: "vcjob/j1" } }));
+  const previewed = deriveJobStages(job({ state: "Succeeded", phase_refs: ALL_REFS, transitions: SYNC_OK_TR }));
+  expect(isPreviewOmitted(skipped)).toBe(true);
+  expect(isPreviewOmitted(previewed)).toBe(false);
+  expect(stageTitle("pre", "previewed", { previewOmitted: true })).toBe("사전 점검(미리보기 생략)");
+  expect(stageCode("pre", "previewed", { previewOmitted: true })).toBe("preflight");
+  expect(stageTitle("pre", "previewed")).toBe("사전 점검·미리보기");
+  expect(stageCode("pre", "previewed")).toBe("preflight · preview");
+  expect(stageTitle("pre", "scan", { previewOmitted: true })).toBe("사전 점검");             // scan 은 원래 미리보기가 없다
+  // 실행·관문 구획 이름은 바뀌지 않는다(생략 잡도 실행 직전 재점검을 거친다)
+  expect(stageTitle("exec", "previewed", { previewOmitted: true })).toBe("실행");
+  expect(stageCode("exec", "previewed", { previewOmitted: true })).toBe("exec_preflight · execution");
+  expect(stageTitle("gate", "previewed", { previewOmitted: true })).toBe("작업 컨펌");
+  const running = { pre: "running", gate: "omitted", exec: "waiting" } as const;
+  const done = { pre: "done", gate: "omitted", exec: "waiting" } as const;
+  expect(stageAnnouncement(running, done, "previewed", { previewOmitted: true })).toBe("사전 점검(미리보기 생략) 단계: 완료");
+  expect(stageAnnouncement(running, done, "previewed")).toBe("사전 점검·미리보기 단계: 완료");
 });
 
 test("생략 승인 모양 방어: 객체가 아니면 승인 없음, 조각이 이상하면 그 조각만 모름(null) -- scan 엔 해당 없음", () => {

@@ -72,17 +72,56 @@ test("Previewing + 생략 유효: 「실행 준비 중」 배너 -- 자동 실�
   expect(p).not.toHaveTextContent("그 항목은 미리보기 뒤");
 });
 
-test("Previewing·PreviewReady + 생략 보류: 자동 실행 배너는 그대로, 「이번 회차는 미리보기 생략이 보류돼 미리보기를 거칩니다: 사유」를 덧붙인다", async () => {
+// 사유 문장을 담은 문단 수(같은 사유를 두 번 말하지 않는지 -- d54 실증 nit ②).
+const paragraphsWith = (text: string) =>
+  screen.queryAllByText((_, el) => el?.tagName === "P" && (el.textContent ?? "").includes(text));
+
+test("Previewing·PreviewReady + 생략 보류가 자동 확인 보류와 같은 사유: 한 문장으로 -- 둘 다 보류라는 사실과 사유를 한 번만(d54 실증 nit ②)", async () => {
+  // 서버 skip_preview_hold 의 4단계는 auto_confirm_hold 그대로라 같은 사유가 주황 줄과 자동 실행 배너·상자에 두 번 찍혔다.
+  const notPriv = REASON_MESSAGES.auto_confirm_not_privileged;
   const view = renderBatch({ status: "Previewing", skip_preview_hold: "auto_confirm_not_privileged",
                              auto_confirm_hold: "auto_confirm_not_privileged" });
-  expect(await screen.findByText(/자동 실행이 켜져 있지만 지금은 보류될 상태라/)).toBeInTheDocument();
-  expect(screen.getByText(`이번 회차는 미리보기 생략이 보류돼 미리보기를 거칩니다: ${REASON_MESSAGES.auto_confirm_not_privileged}`))
-    .toBeInTheDocument();
+  const p = await screen.findByText(/^항목별 미리보기\(dry-run\) 중입니다 — 미리보기 생략과 자동 실행이 켜져 있지만 둘 다 보류될 상태라/);
+  expect(p).toHaveTextContent(`이번 회차는 미리보기를 거치고 끝나면 「배치 확인」을 눌러야 실행됩니다: ${notPriv}`);
+  expect(p).toHaveClass("text-attn");                                  // 주황 줄을 대신한다
+  expect(screen.queryByText(/^이번 회차는 미리보기 생략이 보류돼/)).toBeNull();
+  expect(screen.queryByText(/자동 실행이 켜져 있지만 지금은 보류될 상태라/)).toBeNull();
   expect(screen.queryByText(/^실행 준비 중/)).toBeNull();
+  expect(paragraphsWith(notPriv)).toHaveLength(1);
   view.unmount();
+  const v2 = renderBatch({ status: "Previewing", operation: "rm", options: { recursive: true },
+                           skip_preview_hold: "auto_confirm_not_privileged", auto_confirm_hold: "auto_confirm_not_privileged" });
+  expect(await screen.findByText(/둘 다 보류될 상태라/)).toHaveTextContent("끝나면 「배치 확인」을 눌러야 삭제됩니다: ");
+  v2.unmount();
+  const notAdmin = REASON_MESSAGES.auto_confirm_not_admin;
   renderBatch({ status: "PreviewReady", skip_preview_hold: "auto_confirm_not_admin", auto_confirm_hold: "auto_confirm_not_admin" });
-  expect(await screen.findByRole("status")).toHaveTextContent("자동 실행이 보류됐습니다");
-  expect(screen.getByText(/^이번 회차는 미리보기 생략이 보류돼 미리보기를 거칩니다/)).toBeInTheDocument();
+  expect(await screen.findByRole("status"))
+    .toHaveTextContent(`이번 회차는 미리보기 생략과 자동 실행이 보류됐습니다 — ${notAdmin}`);
+  expect(screen.queryByText(/^이번 회차는 미리보기 생략이 보류돼/)).toBeNull();
+  expect(paragraphsWith(notAdmin)).toHaveLength(1);
+});
+
+test("Previewing·PreviewReady + 생략 보류의 사유가 자동 확인 보류와 다르면: 자동 실행 배너·상자는 그대로, 「이번 회차는 미리보기 생략이 보류돼 미리보기를 거칩니다: 사유」를 덧붙인다", async () => {
+  // 생략 고유 사유(켠 사람 불일치 -- 자동 확인은 그 사람으로 따로 판정된다)와 자동 확인 보류가 갈리는 경우.
+  const skipWhy = REASON_MESSAGES.skip_preview_without_auto_confirm;
+  const view = renderBatch({ status: "Previewing", auto_confirm_by: "ops2", skip_preview_hold: "skip_preview_without_auto_confirm",
+                             auto_confirm_hold: "auto_confirm_not_admin" });
+  expect(await screen.findByText(/자동 실행이 켜져 있지만 지금은 보류될 상태라/))
+    .toHaveTextContent(REASON_MESSAGES.auto_confirm_not_admin);
+  expect(screen.getByText(`이번 회차는 미리보기 생략이 보류돼 미리보기를 거칩니다: ${skipWhy}`)).toHaveClass("text-attn");
+  expect(screen.queryByText(/둘 다 보류될 상태라/)).toBeNull();
+  view.unmount();
+  const v2 = renderBatch({ status: "PreviewReady", auto_confirm_by: "ops2", skip_preview_hold: "skip_preview_without_auto_confirm",
+                           auto_confirm_hold: "auto_confirm_not_admin" });
+  expect(await screen.findByRole("status"))
+    .toHaveTextContent(`자동 실행이 보류됐습니다 — ${REASON_MESSAGES.auto_confirm_not_admin}`);
+  expect(screen.getByText(`이번 회차는 미리보기 생략이 보류돼 미리보기를 거칩니다: ${skipWhy}`)).toBeInTheDocument();
+  v2.unmount();
+  // 자동 확인은 보류가 아닌데 생략만 보류(생략 고유 사유): 상자는 「곧 자동 실행」, 주황 줄이 생략 보류를 말한다.
+  renderBatch({ status: "PreviewReady", auto_confirm_by: "ops2", skip_preview_hold: "skip_preview_without_auto_confirm",
+                auto_confirm_hold: null });
+  expect(await screen.findByRole("status")).toHaveTextContent("미리보기가 끝났습니다 — 자동 실행이 켜져 있어 곧");
+  expect(screen.getByText(`이번 회차는 미리보기 생략이 보류돼 미리보기를 거칩니다: ${skipWhy}`)).toBeInTheDocument();
 });
 
 test("Running + 생략: 「확인된 항목은…」 대신 「미리보기 생략 — 항목마다 사전 점검이 끝나면 …(동시 N개)」, 보류면 「남은 항목은 미리보기를 거칩니다」", async () => {

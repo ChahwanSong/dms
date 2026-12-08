@@ -1000,7 +1000,38 @@ test("미리보기 생략 승인 잡: 미리보기 행·관문 줄이 「생략(
       { from_state: "Executing", to_state: "Succeeded", at: "2026-10-08T03:15:30Z" }],
   });
   expect(await screen.findByText("미리보기·컨펌 생략(배치 설정) — 배치 승인: mason, 회차 3")).toBeInTheDocument();
-  const pre = screen.getByRole("list", { name: "사전 점검·미리보기 단계" });
+  const pre = screen.getByRole("list", { name: "사전 점검(미리보기 생략) 단계" });
   expect(within(pre).getByText("생략(배치 설정)")).toBeInTheDocument();
   expect(screen.queryByText("작업 컨펌 · 실행 안 됨")).toBeNull();
+});
+
+test("미리보기 생략 승인 잡의 구획 ① 머리: 「사전 점검(미리보기 생략)」·preflight·사전 점검 설명 -- 미리보기를 거친 잡은 그대로(d54 실증 nit ③)", async () => {
+  // 머리가 「사전 점검·미리보기 ✓ 완료」로 남으면 미리보기가 돈 것처럼 읽혔다(안쪽 행엔 「생략(배치 설정)」).
+  server.use(http.get("/api/user/jobs/j1/artifacts", () => HttpResponse.json({ entries: [], truncated: false })));
+  const skipped = {
+    phase_refs: { preflight: "pod/a", exec_preflight: "pod/c", execution: "vcjob/j1" },
+    skip_preview_grant: { batch_id: "b1", by: "mason", at: "2026-10-08T03:15:08Z", round_seq: 3, env_listed: false },
+    transitions: [
+      { from_state: null, to_state: "Pending", at: "2026-10-08T03:15:00Z" },
+      { from_state: "Pending", to_state: "Preflight", at: "2026-10-08T03:15:02Z" },
+      { from_state: "Preflight", to_state: "Executing", at: "2026-10-08T03:15:08Z", actor: "stepper" },
+      { from_state: "Executing", to_state: "Succeeded", at: "2026-10-08T03:15:30Z" }],
+  };
+  const view = renderStages(skipped);
+  const pre = await screen.findByRole("region", { name: "사전 점검(미리보기 생략)" });
+  // 머리 줄(제목·코드·구획 배지) -- 안쪽 단계 행에도 「preflight」 글자가 있어 머리만 본다
+  const head = within(pre).getByRole("heading", { name: "사전 점검(미리보기 생략)" }).parentElement!;
+  expect(head).toHaveTextContent("preflight");
+  expect(head).not.toHaveTextContent("preview");
+  expect(head).toHaveTextContent("완료");                                          // 구획 상태는 사전 점검의 완료
+  expect(screen.queryByRole("region", { name: "사전 점검·미리보기" })).toBeNull();
+  expect(within(pre).getByRole("button", { name: "사전 점검(미리보기 생략) 설명" }))
+    .toHaveAccessibleDescription(/^권한·경로를 점검합니다\(사전 점검\)\. 미리보기 생략 배치의 항목이라/);
+  view.unmount();
+  // 미리보기를 거친 잡(승인 없음)은 그대로
+  renderStages({ phase_refs: { preflight: "pod/a", preview: "pod/b", exec_preflight: "pod/c", execution: "vcjob/j1" } });
+  const pre2 = await screen.findByRole("region", { name: "사전 점검·미리보기" });
+  expect(within(pre2).getByRole("heading", { name: "사전 점검·미리보기" }).parentElement!)
+    .toHaveTextContent("preflight · preview");
+  expect(screen.queryByRole("region", { name: "사전 점검(미리보기 생략)" })).toBeNull();
 });

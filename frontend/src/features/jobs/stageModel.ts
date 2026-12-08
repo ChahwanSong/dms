@@ -95,13 +95,19 @@ export const STATUS_LABEL: Record<StepStatus, string> = {
 };
 export const FAILED_LIKE: ReadonlySet<StepStatus> = new Set(["failed", "rejected", "timed_out"]);
 
-export function stageTitle(stage: StageId | "gate", flow: Flow): string {
+// previewOmitted = 미리보기 생략 승인 잡(model.skipGrant !== null -- 미리보기·컨펌을 건너뛰었다). 구획 ① 의 머리·코드가 「사전 점검·
+// 미리보기 ✓ 완료」로 남으면 미리보기가 돈 것처럼 읽힌다(d54 실증 nit ③) -- 「사전 점검(미리보기 생략)」·preflight 로. 승인 전(사전
+// 점검 중)인 생략 배치 자식은 아직 생략이 정해지지 않았으므로(승인은 사전 점검 직후 원자적으로) 그대로 「사전 점검·미리보기」다.
+export interface StageNameOpts { previewOmitted?: boolean }
+export const isPreviewOmitted = (m: Pick<JobStagesModel, "skipGrant">): boolean => m.skipGrant !== null;
+export function stageTitle(stage: StageId | "gate", flow: Flow, { previewOmitted = false }: StageNameOpts = {}): string {
   if (stage === "gate") return "작업 컨펌";
   if (stage === "exec") return "실행";
-  return flow === "scan" ? "사전 점검" : "사전 점검·미리보기";
+  if (flow === "scan") return "사전 점검";
+  return previewOmitted ? "사전 점검(미리보기 생략)" : "사전 점검·미리보기";
 }
-export function stageCode(stage: StageId, flow: Flow): string {
-  if (stage === "pre") return flow === "scan" ? "preflight" : "preflight · preview";
+export function stageCode(stage: StageId, flow: Flow, { previewOmitted = false }: StageNameOpts = {}): string {
+  if (stage === "pre") return flow === "scan" || previewOmitted ? "preflight" : "preflight · preview";
   return flow === "scan" ? "execution" : "exec_preflight · execution";
 }
 
@@ -516,11 +522,12 @@ export interface StageSnapshot { pre: StepStatus; gate: StepStatus | null; exec:
 export function stageSnapshot(m: JobStagesModel): StageSnapshot {
   return { pre: m.pre.status, gate: m.gate?.status ?? null, exec: m.exec.status };
 }
-export function stageAnnouncement(prev: StageSnapshot | undefined, next: StageSnapshot, flow: Flow): string | null {
+export function stageAnnouncement(prev: StageSnapshot | undefined, next: StageSnapshot, flow: Flow,
+                                  opts: StageNameOpts = {}): string | null {
   if (prev === undefined) return null;
   // 실행 쪽 변화를 먼저 말한다(사용자가 기다리는 쪽이다).
   if (prev.exec !== next.exec) return `${stageTitle("exec", flow)} 단계: ${STATUS_LABEL[next.exec]}`;
   if (next.gate !== null && prev.gate !== next.gate) return `${stageTitle("gate", flow)} 단계: ${STATUS_LABEL[next.gate]}`;
-  if (prev.pre !== next.pre) return `${stageTitle("pre", flow)} 단계: ${STATUS_LABEL[next.pre]}`;
+  if (prev.pre !== next.pre) return `${stageTitle("pre", flow, opts)} 단계: ${STATUS_LABEL[next.pre]}`;
   return null;
 }

@@ -19,7 +19,7 @@ import { JobProgress } from "./JobProgress";
 import { showsProgress } from "./progressModel";
 import {
   ENDED, FAILED_LIKE, STATUS_LABEL, STEP_COPY, annotationsFor, deriveJobStages, isEstimated, normTransitions, outputsByStep,
-  stageCode, stageTitle, stepDuration, type JobStagesModel, type OutputItem, type StageModel, type StepModel,
+  isPreviewOmitted, stageCode, stageTitle, stepDuration, type JobStagesModel, type OutputItem, type StageModel, type StepModel,
   type StepStatus,
 } from "./stageModel";
 import { humanBytes, kstClock, msText, spanText } from "./format";
@@ -340,15 +340,16 @@ function StageSection({ n, stage, model, op, children, titleId, refIso }: {
   n: number; stage: StageModel; model: JobStagesModel; op: string; children: ReactNode; titleId: string;
   refIso?: string | null;
 }) {
-  const title = stageTitle(stage.id, model.flow);
+  const names = { previewOmitted: isPreviewOmitted(model) };
+  const title = stageTitle(stage.id, model.flow, names);
   return (
     <section aria-labelledby={titleId} className={`rounded-lg border ${STAGE_BORDER(stage.status)}`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line px-3 py-2.5 sm:px-4">
         <span aria-hidden className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-infobg text-xs font-bold text-accent">{n}</span>
         <h4 className="text-sm font-semibold"><span id={titleId}>{title}</span></h4>
         {/* 단계 설명(2026-10-12 사용자 요청) -- h4 **밖** 형제(안에 두면 heading 이름이 바뀐다). */}
-        <HelpTip label={`${title} 설명`} head={title} help={stageHelp(stage.id, model.flow)} className="-ml-2" />
-        <span className="hidden font-mono text-xs text-muted sm:inline">{stageCode(stage.id, model.flow)}</span>
+        <HelpTip label={`${title} 설명`} head={title} help={stageHelp(stage.id, model.flow, names)} className="-ml-2" />
+        <span className="hidden font-mono text-xs text-muted sm:inline">{stageCode(stage.id, model.flow, names)}</span>
         <StageBadge status={stage.status} />
         <StageTime stage={stage} refIso={refIso} />
       </div>
@@ -506,7 +507,7 @@ export function JobStages({ job, events, jobCount = 1, refIso, batchChild = fals
   const renderSteps = (stage: StageModel) => {
     const ctx = ctxFor(stage.id);
     return (
-      <ol aria-label={`${stageTitle(stage.id, model.flow)} 단계`}>
+      <ol aria-label={`${stageTitle(stage.id, model.flow, { previewOmitted: isPreviewOmitted(model) })} 단계`}>
         {stage.steps.map((s, i) => (
           <StepRow key={s.id} step={s} items={outputs.byStep[s.id] ?? []} notes={notes[s.id] ?? []}
                    last={i === stage.steps.length - 1} ctx={ctx} />

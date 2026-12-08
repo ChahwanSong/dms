@@ -15,12 +15,15 @@ export function jobStateHelp(state: string, { batchChild = false }: { batchChild
   return (batchChild ? pick(HELP.job_batch_child, state) : null) ?? pick(HELP.job, state);
 }
 export const batchStateHelp = (state: string): string | null => pick(HELP.batch, state);
-/** 요청 상세 단계 머리(사전 점검·미리보기 / 실행)와 컨펌 관문의 설명. flow 는 stageModel 의 흐름("scan" | 그 밖 = 미리보기 있음). */
+/** 요청 상세 단계 머리(사전 점검·미리보기 / 실행)와 컨펌 관문의 설명. flow 는 stageModel 의 흐름("scan" | 그 밖 = 미리보기 있음).
+ *  previewOmitted = 미리보기 생략 승인 잡(stageModel.isPreviewOmitted) -- 구획 ① 은 사전 점검만 돌았다(머리 「사전 점검(미리보기 생략)」). */
 export function stageHelp(stage: "pre" | "exec" | "gate", flow: string,
-                          { batchChild = false }: { batchChild?: boolean } = {}): string {
+                          { batchChild = false, previewOmitted = false }:
+                            { batchChild?: boolean; previewOmitted?: boolean } = {}): string {
   if (stage === "gate") return batchChild ? HELP.stage.gate_batch_child : HELP.stage.gate;
   const scan = flow === "scan";
-  if (stage === "pre") return scan ? HELP.stage.pre_scan : HELP.stage.pre_previewed;
+  if (stage === "pre") return scan ? HELP.stage.pre_scan
+    : previewOmitted ? HELP.stage.pre_preview_omitted : HELP.stage.pre_previewed;
   return scan ? HELP.stage.exec_scan : HELP.stage.exec_previewed;
 }
 export { HELP as STATE_HELP };
