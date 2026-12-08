@@ -234,3 +234,18 @@ test("기록 창: 결과·사유·직전 회차(0 은 「0개」, null 은 표�
   expect(within(dlg).getByText("배치 상태 확인 대기")).toBeInTheDocument();
   expect(calls.filter((c) => c.method === "RUNS")).toEqual([{ method: "RUNS", path: "s1" }]);
 });
+
+// 미리보기 생략(2026-12-08 -- 설계 §7-5): 머리 안내가 생략 배치의 회차·일시정지 조건을 말하고, 작업 칸은 「자동」 대신 「생략」.
+test("미리보기 생략 배치: 작업 칸 「생략」(rm 빨강·「미리보기·확인 없이 삭제」) -- 안내는 회차마다 사전 점검 뒤 바로 실행·실행 확인 방식 변경 일시정지", async () => {
+  serve([row({ batch_id: "brm", destructive: true, batch: { batch_id: "brm", name: "정리 rm", operation: "rm", status: "Completed",
+                                                            item_count: 2, storage: "ceph", auto_confirm: true, auto_confirm_by: "lee",
+                                                            skip_preview: true, skip_preview_by: "lee", options: { recursive: true } } })]);
+  renderPage();
+  const tr = (await screen.findByRole("link", { name: "정리 rm" })).closest("tr")!;
+  const chip = within(tr).getByTitle("미리보기·확인 없이 삭제");
+  expect(chip).toHaveTextContent("생략");
+  expect(chip).toHaveClass("text-bad");
+  expect(within(tr).queryByText("자동")).toBeNull();
+  expect(screen.getByText(/미리보기 없이 실행 배치는 회차마다 사전 점검 뒤 바로 실행합니다/)).toBeInTheDocument();
+  expect(screen.getByText(/삭제 배치의 실행 확인 방식\(자동 실행·미리보기 생략\)을 바꾸면/)).toBeInTheDocument();
+});

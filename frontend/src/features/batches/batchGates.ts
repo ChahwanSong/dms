@@ -7,7 +7,7 @@
 //
 // 성질:
 //   ① 합집합 불변식: gate.storage || gate.items || gate.controls === blocked 식에서 createPending 항만 뺀 것
-//      (parsePending || !itemsValid || controlsInvalid || storagesError || rmAutoAckMissing). 스토리지 항
+//      (parsePending || !itemsValid || controlsInvalid || storagesError || rmAutoAckMissing || skipAckMissing). 스토리지 항
 //      (!storageChosen && !storageFromCsv)은 !storageChosen ⇒ !itemsValid 라 흡수된다 -- itemsValid 를 이 함수 안에서 옛 식으로
 //      만드는 이유다(잎을 전수로 돌려도 「스토리지는 비었는데 항목은 유효」 같은 모순 조합이 생기지 않는다).
 //   ② 막힌 단계의 바에는 늘 이유가 있다: gate[s] 면 step === s 이고 scope !== "review" 인 항목이 하나 이상.
@@ -35,7 +35,11 @@ export interface BatchGateInput {
   rmPathErrorCount: number;        // rm 행 즉답(관리 디렉토리 자신·「..」·「/」) -- rm 이 아니면 화면이 0 을 넘긴다
   rmOverlapCount: number;          // rm 한 배치 안 겹침 -- rm 이 아니면 0
   controlsInvalid: boolean;        // 옵션·실행 제어 즉답 오류
-  rmAutoAckMissing: boolean;       // rm 자동 실행의 「되돌릴 수 없음」 동의 누락
+  rmAutoAckMissing: boolean;       // rm 자동 실행(미리보기 생략 아님)의 「되돌릴 수 없음」 동의 누락
+  // 미리보기 생략(2026-12-08)을 켠 파괴적 배치(rm·delete sync)의 「미리보기 없이 되돌릴 수 없음」 동의 누락. 화면은 rmAutoAckMissing 과
+  // **배타**로 계산한다(rm + 생략은 체크박스가 하나라 이유 줄이 둘이면 거짓 -- 설계 §7-1·비판 R2-10). 이 함수는 둘이 같이 참이어도
+  // 옛 식대로 합칠 뿐이고, 배타는 BatchCreate 의 식(rmAutoAckMissing 에 ¬skipPreview)이 지킨다.
+  skipAckMissing: boolean;
   op: BatchOperation;
 }
 
@@ -60,6 +64,24 @@ export interface BatchGates {
 export const STORAGE_EMPTY_CSV_BAR =
   "스토리지가 비어 있습니다 — 스토리지 열이 있는 CSV 를 반영하거나 ② 스토리지에서 고르세요";
 export const STORAGE_FIRST_BAR = "② 스토리지를 먼저 고르세요";
+export const SKIP_ACK_REASON = "미리보기 없이 실행하려면 경고를 읽고 동의를 체크하세요";
+
+/**
+ * 실행 확인 방식의 동의 잎 둘(2026-12-08 미리보기 생략) -- 화면(BatchCreate)이 이 식 하나로 만든다(전수 시험이 「둘이 같이 참인 조합
+ * 없음」을 고정한다). 체크박스는 늘 하나(autoConfirmAck)다: rm + 미리보기 후 자동 실행이면 옛 「자동 삭제 경고」 상자, 생략 + 파괴적
+ * (rm·delete sync)이면 그 상자 **대신** 「미리보기 없는 삭제 경고」 상자.
+ *   rmAutoAckMissing = rm ∧ autoConfirm ∧ ¬skipPreview ∧ ¬ack       (옛 식에 ¬skipPreview 만 더했다)
+ *   skipAckMissing   = autoConfirm ∧ skipPreview ∧ destructive ∧ ¬ack
+ * skipPreview 는 화면 상태 그대로 받는다(부모를 끄면 화면이 자식도 끈다 -- 그래도 식은 autoConfirm 을 다시 본다: 바디에 실리지 않는
+ * 자식 상태로 막지 않게). 연산이 생략을 모르면(scan) skipPreview 를 거짓으로 넘긴다.
+ */
+export function ackGateLeaves(a: { op: BatchOperation; autoConfirm: boolean; skipPreview: boolean; destructive: boolean;
+                                   ack: boolean }): { rmAutoAckMissing: boolean; skipAckMissing: boolean } {
+  return {
+    rmAutoAckMissing: a.op === "rm" && a.autoConfirm && !a.skipPreview && !a.ack,
+    skipAckMissing: a.autoConfirm && a.skipPreview && a.destructive && !a.ack,
+  };
+}
 
 export function batchGates(i: BatchGateInput): BatchGates {
   // 옛 BatchCreate 의 rowsComplete·itemsValid·blocked 식 그대로(생성 게이트는 이 하나다).
@@ -70,10 +92,10 @@ export function batchGates(i: BatchGateInput): BatchGates {
     kind: false,
     storage: i.storagesError || (!i.storageChosen && !i.storageFromCsv),
     items: !itemsValid || i.parsePending,
-    controls: i.controlsInvalid || i.rmAutoAckMissing,
+    controls: i.controlsInvalid || i.rmAutoAckMissing || i.skipAckMissing,
   };
   const blocked = i.createPending || i.parsePending || !itemsValid || i.controlsInvalid || i.storagesError
-    || i.rmAutoAckMissing;
+    || i.rmAutoAckMissing || i.skipAckMissing;
 
   // 이유 목록 -- 옛 hints 의 순서·문장 그대로, 단계 태그만 붙인다. 필드 옆 빨간 문구와 **다른 문장**으로 짧게(SubmitHints 계약).
   const items: BatchHintItem[] = [];
@@ -92,6 +114,7 @@ export function batchGates(i: BatchGateInput): BatchGates {
   if (i.rmOverlapCount > 0) add("items", `겹치는 삭제 경로 ${i.rmOverlapCount}개를 정리하세요`);
   if (i.controlsInvalid) add("controls", "빨간 안내가 붙은 옵션·실행 제어 값을 고치세요");
   if (i.rmAutoAckMissing) add("controls", "자동 실행으로 삭제하려면 경고를 읽고 동의를 체크하세요");
+  if (i.skipAckMissing) add("controls", SKIP_ACK_REASON);
 
   const hints = items.filter((h) => h.scope !== "bar").map((h) => h.text);
   const barReason = (s: BatchStep): string | null => {

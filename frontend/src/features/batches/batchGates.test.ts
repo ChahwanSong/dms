@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { batchGates, STORAGE_EMPTY_CSV_BAR, STORAGE_FIRST_BAR } from "./batchGates";
+import { ackGateLeaves, batchGates, SKIP_ACK_REASON, STORAGE_EMPTY_CSV_BAR, STORAGE_FIRST_BAR } from "./batchGates";
 import type { BatchGatedStep, BatchGateInput, BatchOperation } from "./batchGates";
 
 // 배치 생성 단계별 등록의 게이트 순수 함수(2026-11-26, design-wizard §1-4·§6-3). 잎 조합 **전수**로 세 성질을 본다 -- 검토 단계에서는
@@ -7,13 +7,13 @@ import type { BatchGatedStep, BatchGateInput, BatchOperation } from "./batchGate
 // 지킬 수 없다.
 
 // 옛 BatchCreate(a13ebab9 :146-204·:405-416)의 itemsValid·blocked·hints 를 글자 그대로 옮긴 기준 구현 -- 새 함수가 이것과 갈라지면
-// 빨갛다.
+// 빨갛다. 2026-12-08: 미리보기 생략 동의 잎(skipAckMissing)을 rm 자동 실행 동의 다음 자리에 더했다(설계 §7-1).
 function legacy(i: BatchGateInput): { blocked: boolean; hints: string[]; itemsValid: boolean } {
   const rowsComplete = i.rowsCount >= 1 && i.incompleteRows === 0;
   const itemsValid = i.storageChosen && rowsComplete && i.csvErrorCount === 0
     && i.rmPathErrorCount === 0 && i.rmOverlapCount === 0;
   const blocked = i.createPending || i.parsePending || !itemsValid || i.controlsInvalid || i.storagesError
-    || i.rmAutoAckMissing;
+    || i.rmAutoAckMissing || i.skipAckMissing;
   const hints: string[] = [];
   if (i.createPending) hints.push("생성 중…");
   if (i.storagesError) hints.push("스토리지 목록 조회 실패 — 새로고침 후 다시 시도하세요");
@@ -26,11 +26,13 @@ function legacy(i: BatchGateInput): { blocked: boolean; hints: string[]; itemsVa
   if (i.rmOverlapCount > 0) hints.push(`겹치는 삭제 경로 ${i.rmOverlapCount}개를 정리하세요`);
   if (i.controlsInvalid) hints.push("빨간 안내가 붙은 옵션·실행 제어 값을 고치세요");
   if (i.rmAutoAckMissing) hints.push("자동 실행으로 삭제하려면 경고를 읽고 동의를 체크하세요");
+  if (i.skipAckMissing) hints.push("미리보기 없이 실행하려면 경고를 읽고 동의를 체크하세요");
   return { blocked, hints, itemsValid };
 }
 
 const BOOL_LEAVES = [
   "createPending", "parsePending", "storagesError", "storageChosen", "storageFromCsv", "controlsInvalid", "rmAutoAckMissing",
+  "skipAckMissing",
 ] as const;
 const COUNT_LEAVES = ["rowsCount", "incompleteRows", "csvErrorCount", "rmPathErrorCount", "rmOverlapCount"] as const;
 const OPS: BatchOperation[] = ["scan", "sync", "rm"];
@@ -53,7 +55,8 @@ test("잎 조합 전수: 합집합 불변식 · 막힌 단계엔 바 이유 · �
     const old = legacy(i);
     // ① blocked 식에서 createPending 항만 뺀 것
     const union = g.gate.storage || g.gate.items || g.gate.controls;
-    if (union !== (i.parsePending || !old.itemsValid || i.controlsInvalid || i.storagesError || i.rmAutoAckMissing))
+    if (union !== (i.parsePending || !old.itemsValid || i.controlsInvalid || i.storagesError || i.rmAutoAckMissing
+                   || i.skipAckMissing))
       failures.push(`union ${JSON.stringify(i)}`);
     if (g.gate.kind) failures.push(`kind ${JSON.stringify(i)}`);
     if (g.blocked !== old.blocked) failures.push(`blocked ${JSON.stringify(i)}`);
@@ -77,7 +80,7 @@ test("잎 조합 전수: 합집합 불변식 · 막힌 단계엔 바 이유 · �
 const base: BatchGateInput = {
   createPending: false, parsePending: false, storagesError: false, storageChosen: true, storageFromCsv: false, rowsCount: 1,
   incompleteRows: 0, csvErrorCount: 0, rmPathErrorCount: 0, rmOverlapCount: 0, controlsInvalid: false, rmAutoAckMissing: false,
-  op: "scan",
+  skipAckMissing: false, op: "scan",
 };
 
 test("단계 태그: 스토리지 → 스토리지, 행·CSV·rm 경로 → 항목, 옵션·동의 → 옵션·실행 제어, 「생성 중…」 → 검토", () => {
@@ -118,4 +121,35 @@ test("다 채우면 어느 단계도 막히지 않고 이유가 없다", () => {
   expect(g.blocked).toBe(false);
   expect(g.hints).toEqual([]);
   expect(g.barReason("review")).toBeNull();
+});
+
+test("미리보기 생략 동의 잎: 옵션·실행 제어 단계를 막고 이유는 「미리보기 없이 실행하려면 …」", () => {
+  const g = batchGates({ ...base, skipAckMissing: true, op: "sync" });
+  expect(g.gate).toEqual({ kind: false, storage: false, items: false, controls: true });
+  expect(g.blocked).toBe(true);
+  expect(g.barReason("controls")).toBe(SKIP_ACK_REASON);
+  expect(g.hints).toEqual([SKIP_ACK_REASON]);
+});
+
+// 동의 잎 식(ackGateLeaves -- 화면이 이 식 하나로 만든다) 전수: 설계 §7-1 의 두 식 그대로이고, 둘이 같이 참인 조합이 없다(체크박스는
+// 하나 -- rm + 생략에서 이유 줄이 둘이면 거짓, 비판 R2-10).
+test("동의 잎 전수: 두 식 그대로 · 서로 배타 · 동의하면 둘 다 거짓 · 생략 없는 비파괴·scan 은 동의 없음", () => {
+  const failures: string[] = [];
+  for (const op of OPS) for (const autoConfirm of [false, true]) for (const skipPreview of [false, true])
+    for (const destructive of [false, true]) for (const ack of [false, true]) {
+      const a = { op, autoConfirm, skipPreview, destructive, ack };
+      const r = ackGateLeaves(a);
+      const tag = JSON.stringify(a);
+      if (r.rmAutoAckMissing !== (op === "rm" && autoConfirm && !skipPreview && !ack)) failures.push(`rm ${tag}`);
+      if (r.skipAckMissing !== (autoConfirm && skipPreview && destructive && !ack)) failures.push(`skip ${tag}`);
+      if (r.rmAutoAckMissing && r.skipAckMissing) failures.push(`both ${tag}`);
+      if (ack && (r.rmAutoAckMissing || r.skipAckMissing)) failures.push(`ack ${tag}`);
+      if (!autoConfirm && (r.rmAutoAckMissing || r.skipAckMissing)) failures.push(`no-auto ${tag}`);
+    }
+  expect(failures).toEqual([]);
+  // rm + 생략(파괴적) 은 생략 잎 하나만, sync(delete 끔) + 생략은 동의 없음
+  expect(ackGateLeaves({ op: "rm", autoConfirm: true, skipPreview: true, destructive: true, ack: false }))
+    .toEqual({ rmAutoAckMissing: false, skipAckMissing: true });
+  expect(ackGateLeaves({ op: "sync", autoConfirm: true, skipPreview: true, destructive: false, ack: false }))
+    .toEqual({ rmAutoAckMissing: false, skipAckMissing: false });
 });

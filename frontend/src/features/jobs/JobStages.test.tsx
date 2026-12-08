@@ -986,3 +986,21 @@ test("결과 카드: 출력이 넘친 요약(output_truncated)은 모르는 수�
     "도구 출력이 너무 커서 일부 수치(반영 항목 수 등)는 모릅니다 — stdout.log 는 앞부분과 끝부분만 남았습니다"))
     .toBeInTheDocument();
 });
+
+test("미리보기 생략 승인 잡: 미리보기 행·관문 줄이 「생략(배치 설정)」, 관문 줄은 배치 승인(켠 사람·회차)을 말한다", async () => {
+  server.use(http.get("/api/user/jobs/j1/artifacts", () => HttpResponse.json({ entries: [], truncated: false })));
+  renderStages({
+    phase_refs: { preflight: "pod/a", exec_preflight: "pod/c", execution: "vcjob/j1" },
+    skip_preview_grant: { batch_id: "b1", by: "mason", at: "2026-10-08T03:15:08Z", round_seq: 3, env_listed: false },
+    transitions: [
+      { from_state: null, to_state: "Pending", at: "2026-10-08T03:15:00Z" },
+      { from_state: "Pending", to_state: "Preflight", at: "2026-10-08T03:15:02Z" },
+      { from_state: "Preflight", to_state: "Executing", at: "2026-10-08T03:15:08Z", actor: "stepper" },
+      { from_state: "Executing", to_state: "Executing", at: "2026-10-08T03:15:15Z" },
+      { from_state: "Executing", to_state: "Succeeded", at: "2026-10-08T03:15:30Z" }],
+  });
+  expect(await screen.findByText("미리보기·컨펌 생략(배치 설정) — 배치 승인: mason, 회차 3")).toBeInTheDocument();
+  const pre = screen.getByRole("list", { name: "사전 점검·미리보기 단계" });
+  expect(within(pre).getByText("생략(배치 설정)")).toBeInTheDocument();
+  expect(screen.queryByText("작업 컨펌 · 실행 안 됨")).toBeNull();
+});

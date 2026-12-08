@@ -2,9 +2,10 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { setupServer } from "msw/node";
 import { http, HttpResponse } from "msw";
-import { beforeAll, afterAll, afterEach, test, expect } from "vitest";
+import { beforeAll, afterAll, afterEach, test, expect, vi } from "vitest";
 import { useBatch, useBatchItems, useBatches, useUpdateBatch, useUpdateBatchItem,
-         useReplaceBatchItems, useRerunBatchItems, needsBatchConfirm } from "./useBatches";
+         useReplaceBatchItems, useRerunBatchItems, needsBatchConfirm, isSkipPreview, skipPreviewable,
+         useDisableSkipPreview } from "./useBatches";
 const server = setupServer();
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
 test("useUpdateBatch PATCHes and invalidates batch queries", async () => {
@@ -143,4 +144,29 @@ test("needsBatchConfirm: 확인 흐름은 sync·rm 명시 집합 — scan·모�
   expect(needsBatchConfirm("sync")).toBe(true);
   expect(needsBatchConfirm("rm")).toBe(true);
   for (const op of ["scan", "bogus", "", undefined]) expect(needsBatchConfirm(op)).toBe(false);
+});
+
+test("skipPreviewable·isSkipPreview: 미리보기 생략은 sync·rm 명시 집합, 배치는 skip_preview === true 일 때만 -- scan·모르는 연산·부재는 아니다", () => {
+  expect(skipPreviewable("sync")).toBe(true);
+  expect(skipPreviewable("rm")).toBe(true);
+  for (const op of ["scan", "bogus", "", undefined]) expect(skipPreviewable(op)).toBe(false);
+  expect(isSkipPreview({ operation: "rm", skip_preview: true })).toBe(true);
+  expect(isSkipPreview({ operation: "sync" })).toBe(false);                       // 부재 = 꺼짐(옛 서버)
+  expect(isSkipPreview({ operation: "scan", skip_preview: true })).toBe(false);   // 변조 행이어도 scan 엔 생략 문구를 짓지 않는다
+  expect(isSkipPreview(undefined)).toBe(false);
+});
+
+test("useDisableSkipPreview POSTs :skip-preview-off and invalidates batch queries", async () => {
+  let hit = 0;
+  server.use(http.post("/api/admin/batches/b1:skip-preview-off", () => {
+    hit += 1; return HttpResponse.json({ batch_id: "b1", skip_preview: false }); }));
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const spy = vi.spyOn(qc, "invalidateQueries");
+  const { result } = renderHook(() => useDisableSkipPreview("b1"), { wrapper: ({children}) =>
+    <QueryClientProvider client={qc}>{children}</QueryClientProvider> });
+  result.current.mutate();
+  await waitFor(() => expect(result.current.isSuccess).toBe(true));
+  expect(hit).toBe(1);
+  expect(spy).toHaveBeenCalledWith({ queryKey: ["batch", "b1"] });
+  expect(spy).toHaveBeenCalledWith({ queryKey: ["batches"] });
 });

@@ -23,6 +23,18 @@ export const needsBatchConfirm = (op: string | undefined): boolean => op !== und
 // 연산이 자동 확인까지 저절로 얻지 않게(켜는 체크박스·「자동 실행 끄기」·자동 안내문이 이 술어 하나를 본다).
 const AUTO_CONFIRM_OPS: ReadonlySet<string> = new Set(["sync", "rm"]);
 export const autoConfirmable = (op: string | undefined): boolean => op !== undefined && AUTO_CONFIRM_OPS.has(op);
+// 미리보기 생략(「미리보기도 건너뛰기」, 2026-12-08)을 켤 수 있는 연산 = 서버 domain.skip_previewable 의 거울(SKIP_PREVIEW_OPERATIONS ⊆
+// 자동 확인 집합). 지금은 위 집합과 같지만 따로 둔다 -- 서버가 「rm 은 생략 불가」 같은 결정을 하더라도 자동 확인 술어를 건드리지
+// 않게(서버 domain 의 같은 이유). 켜는 자식 토글·「미리보기 생략 끄기」·생략 안내문이 이 술어 하나를 본다.
+const SKIP_PREVIEW_OPS: ReadonlySet<string> = new Set(["sync", "rm"]);
+export const skipPreviewable = (op: string | undefined): boolean => op !== undefined && SKIP_PREVIEW_OPS.has(op);
+// 이 배치가 지금 미리보기 생략 배치인가(화면 표시 판정 -- 진짜 판정은 서버 skip_preview_hold). 생략은 자동 실행의 상위 단계라 서버
+// 불변식상 auto_confirm 도 참이지만, 표시는 skip_preview 하나로 가른다 -- 변조·옛 행(생략만 남음)도 「미리보기 생략 끄기」로 지울 수
+// 있게(설계 §7-3).
+export const isSkipPreview = (b: { operation?: string; skip_preview?: boolean } | undefined): boolean =>
+  b !== undefined && skipPreviewable(b.operation) && b.skip_preview === true;
+// (파괴적 배치 판정 -- 생략을 켤 때 acknowledge_skip_preview 가 필요한 범위 -- 은 batchSchedule.isDestructiveBatch 하나를 쓴다:
+// 서버 batch_scheduler.is_destructive 의 거울이고 스케줄 동의와 같은 범위다.)
 // 목록 창(서버 list_batches 기본과 같은 최신 100건). 창 + 1 건을 받아 「더 오래된 배치가 있다」를 안다(2026-11-11 — 예전엔
 // 정확히 100건이 오면 잘린 것인지 알 수 없어, 탭 건수 「전체 (100)」을 전체로 보이고 오래된 배치는 안내 없이 사라졌다).
 // 캐시(["batches"])에는 받은 그대로(최대 창 + 1) 두고, 화면(BatchesList)이 창만큼 자르고 잘림을 알린다.
@@ -121,6 +133,11 @@ export interface CreateBatchBody {
   // rm 자동 확인의 「되돌릴 수 없음」 동의 — rm 에서 자동 확인을 켜고 동의 체크를 켰을 때만 싣는다(없으면 서버 422
   // batch_rm_auto_confirm_ack_required).
   acknowledge_irreversible?: true;
+  // 미리보기 생략(2026-12-08): 자동 실행과 함께 켰을 때만 true 를 싣는다(서버는 명시 true 만 켠다 -- 자동 실행 없이 오면 422
+  // batch_skip_preview_requires_auto_confirm).
+  skip_preview?: true;
+  // 파괴적 배치(rm·delete sync)에서 생략을 켜는 「미리보기 없이 되돌릴 수 없음」 동의 -- 없으면 서버 422 batch_skip_preview_ack_required.
+  acknowledge_skip_preview?: true;
 }
 export const useCreateBatch = () =>
   useMutation({ mutationFn: (b: CreateBatchBody) =>
@@ -186,8 +203,13 @@ export interface BatchExecutionBody {
   procs_per_node: number | null; options: Record<string, unknown>;
   // sync·rm 만, 바꿀 때만 싣는다(서버: 켜면 이 관리자가 켠 사람으로 남고, 이미 켜져 있으면 처음 켠 사람 그대로).
   auto_confirm?: boolean;
-  // rm 을 꺼짐 → 켜짐으로 바꿀 때만(동의 체크를 켰을 때) 싣는다 — 서버 422 batch_rm_auto_confirm_ack_required 의 짝.
+  // rm 에서 자동 실행 소유가 이 관리자로 바뀔 때만(새로 켜기 -- 또는 생략을 켜며 남이 켠 자동 실행을 넘겨받기) 싣는다 — 서버 422
+  // batch_rm_auto_confirm_ack_required 의 짝.
   acknowledge_irreversible?: true;
+  // 미리보기 생략(2026-12-08): 바꿨을 때만 싣는다(켜면 서버가 skip_preview_by·auto_confirm_by 를 둘 다 이 관리자로 쓴다).
+  skip_preview?: boolean;
+  // 파괴적 배치에서 생략을 켜거나, 생략이 켜진 채 delete 를 켤 때 -- 서버 422 batch_skip_preview_ack_required 의 짝.
+  acknowledge_skip_preview?: true;
 }
 export const useUpdateBatchExecution = (id: string) => {
   const qc = useQueryClient();
@@ -327,5 +349,8 @@ export const useRerunFailed = (id: string) => _action(id, "rerun-failed");
 // 트랜잭션에서 끈다. 취소 뒤 :disable 을 따로 부르면 그 사이 Cancelled(종단)를 본 회차가 다시 돌 수 있다). 그 밖엔 본문 없음.
 export const useCancelBatch = (id: string) => _action<{ disable_schedule: true } | void>(id, "cancel");
 // 자동 확인(sync·rm) 끄기(어느 상태에서나 -- 진행 중 브레이크). 켜기는 생성·실행 설정 변경(특권 게이트)뿐이다.
+// 서버는 생략(skip_preview_by)까지 같은 UPDATE 로 지운다(2026-12-08) -- 결과는 「직접 확인」.
 export const useDisableAutoConfirm = (id: string) => _action(id, "auto-confirm-off");
+// 미리보기 생략 끄기(2026-12-08, 어느 상태에서나 -- 진행 중 브레이크): 자동 실행은 남는다 → 결과는 「미리보기 후 자동 실행」.
+export const useDisableSkipPreview = (id: string) => _action(id, "skip-preview-off");
 export const useRescanBatch = (id: string) => _action(id, "rescan");

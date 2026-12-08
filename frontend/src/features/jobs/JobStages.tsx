@@ -3,7 +3,7 @@ import { HelpTip } from "../../components/ui/HelpTip";
 import { stageHelp } from "../../lib/stateHelp";
 import {
   Archive, Ban, CircleAlert, CircleCheck, CircleDashed, CircleHelp, CircleMinus, CirclePause, CircleX, Hourglass,
-  Info, LoaderCircle, OctagonAlert, TimerOff, TriangleAlert, type LucideIcon,
+  Info, LoaderCircle, OctagonAlert, SkipForward, TimerOff, TriangleAlert, type LucideIcon,
 } from "lucide-react";
 import { reasonText } from "../../lib/api";
 import { kstStamp } from "../../lib/datetime";
@@ -42,17 +42,19 @@ const STATUS_ICON: Record<StepStatus, { Icon: LucideIcon; tone: string; spin?: b
   cancelled: { Icon: Ban, tone: "text-ink/70" },
   expired: { Icon: Hourglass, tone: "text-attn" },
   skipped: { Icon: CircleMinus, tone: "text-ink/60" },
+  // 생략(배치 설정 -- 2026-12-08 미리보기 생략): 일부러 건너뛴 정상 흐름이라 중립 톤, 「실행 안 됨」과 다른 아이콘.
+  omitted: { Icon: SkipForward, tone: "text-ink/60" },
   unknown: { Icon: CircleHelp, tone: "text-ink/60" },
 };
 const BADGE_BG: Record<StepStatus, string> = {
   waiting: "bg-panel", running: "bg-busybg", awaiting: "bg-attnbg", done: "bg-okbg",
   failed: "bg-badbg", rejected: "bg-badbg", timed_out: "bg-badbg", cancelled: "bg-panel",
-  expired: "bg-attnbg", skipped: "bg-panel", unknown: "bg-panel",
+  expired: "bg-attnbg", skipped: "bg-panel", omitted: "bg-panel", unknown: "bg-panel",
 };
 // 배지 글자색. 흐린 상태(대기·실행 안 됨·모름)의 아이콘 톤 ink/60 은 bg-panel 위 12px 글자로 3.6:1 이라 AA(4.5:1)에
 // 못 미친다(리뷰 V5) -- 글자는 ink/70(약 4.75:1), 아이콘은 비텍스트 하한(3:1)을 넘는 ink/60 그대로 두어 흐린 느낌을 지킨다.
 const LABEL_TONE: Partial<Record<StepStatus, string>> = {
-  waiting: "text-ink/70", skipped: "text-ink/70", unknown: "text-ink/70",
+  waiting: "text-ink/70", skipped: "text-ink/70", omitted: "text-ink/70", unknown: "text-ink/70",
 };
 
 function StatusIcon({ status, className = "h-4 w-4" }: { status: StepStatus; className?: string }) {
@@ -146,6 +148,9 @@ function StepMeta({ step, refIso, hasRef, estimate }: {
       break;
     case "skipped":
       text = "실행 안 됨";
+      break;
+    case "omitted":
+      text = STATUS_LABEL.omitted;
       break;
     case "unknown":
       text = "모름";
@@ -399,6 +404,14 @@ function GateRow({ job, model, refIso, batchChild, showConfirm, rowId, resultOwn
         ? `작업 컨펌 · 만료 — ${kstStamp(job.preview_expires_at)}까지 컨펌되지 않았습니다` : "작업 컨펌 · 만료";
       break;
     case "skipped": text = "작업 컨펌 · 실행 안 됨"; break;
+    case "omitted": {
+      // 미리보기 생략 배치의 자식(2026-12-08): 누가(켠 사람)·어느 회차의 사전 동의로 실행됐는지 -- 모르는 조각은 빼고 말한다.
+      const g = model.skipGrant;
+      const who = [g?.by != null ? `배치 승인: ${g.by}` : null, g?.roundSeq != null ? `회차 ${g.roundSeq}` : null]
+        .filter(Boolean).join(", ");
+      text = `미리보기·컨펌 생략(배치 설정)${who !== "" ? ` — ${who}` : ""}`;
+      break;
+    }
     default: text = `작업 컨펌 · ${STATUS_LABEL[gate.status]}`;
   }
   return (

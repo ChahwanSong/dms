@@ -231,6 +231,13 @@ export interface DataJob {
   // 결과 파일 자동 만료(2026-10-26, DMS_ARTIFACT_RETENTION_DAYS): 결과 파일 정리를 맡긴 시각. null = 만료 전. 값이 있으면
   // 파일 열람은 410 artifact_expired 이고 목록은 빈 목록 + expired_at 이다 -- 잡의 나머지(상태·요약·전이)는 그대로다.
   artifacts_expired_at?: string | null;
+  // 미리보기 생략 승인(2026-12-08, data_jobs.skip_preview_grant): 생략 배치의 자식이 사전 점검 직후 배치 행과 원자적으로 묶여
+  // 미리보기·컨펌 없이 실행으로 간 기록. null/부재 = 승인 없음(보통 흐름). DB 가 신뢰 경계라 화면은 모양을 확인하고 읽는다.
+  skip_preview_grant?: SkipPreviewGrant | null;
+}
+/** 생략 승인 기록 -- 누가(by·env_listed)·언제(at)·어느 배치(batch_id)·어느 회차(round_seq, 생성 회차 0). */
+export interface SkipPreviewGrant {
+  batch_id?: string; by?: string; at?: string; round_seq?: number; env_listed?: boolean;
 }
 export interface ArtifactEntry { phase: string; name: string; size: number; modified_at: number }
 // 목록은 상한(MAX_ENTRIES)이 있어 배열이 아니라 truncated 플래그를 동반한 객체다.
@@ -406,6 +413,14 @@ export interface Batch {
   // 상세 GET 만: 자동 확인이 켜진 진행 중 sync·rm 배치가 지금 확인하면 보류될 사유 코드(null = 곧 자동 실행). 서버가
   // orchestrator 와 같은 술어로 판정한다(batch_orchestrator.auto_confirm_hold).
   auto_confirm_hold?: string | null;
+  // 미리보기 생략(2026-12-08 -- 「미리보기 후 자동 실행」의 상위 단계, sync·rm 만): 켜져 있으면 자식이 사전 점검 뒤 미리보기·확인 없이
+  // 실행으로 간다(서버 stepper 의 원자 승인). skip_preview_by = 켠 관리자(늘 auto_confirm_by 와 같은 사람 -- 서버 불변식).
+  // 부재(옛 서버·fixture)는 꺼짐으로 읽는다(=== true 로만 켜짐 판정 -- auto_confirm 관례).
+  skip_preview?: boolean;
+  skip_preview_by?: string | null;
+  // 상세 GET 만(Previewing·PreviewReady·Running 에서 계산): 생략이 켜졌는데 지금은 생략하지 않을 사유 코드(null = 생략이 유효).
+  // 서버가 orchestrator·stepper 와 같은 술어(skip_preview.skip_preview_hold)로 판정한다.
+  skip_preview_hold?: string | null;
   // 대상 스토리지(2026-11-16 -- 목록 GET·상세 요약 GET): 서버가 첫 항목 payload 에서 읽을 때 파생한다(배치는 스토리지 한 종류·한
   // 쌍이라 첫 항목이 배치의 스토리지다 -- domain.validate_batch). scan·rm 은 storage, sync 는 source_storage·destination_storage.
   // null = 모름(항목 0개·깨진 payload·문자열 아님) -- 빈 문자열로 접지 않는다. 옵션(?) = 옛 서버·fixture 호환(부재 = 모름).

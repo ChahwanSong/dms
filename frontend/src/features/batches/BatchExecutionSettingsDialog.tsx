@@ -8,7 +8,9 @@ import {
 } from "../jobs/optionRules";
 import { ApiError } from "../../lib/api";
 import type { Batch } from "../../lib/types";
-import { autoConfirmable, useUpdateBatchExecution, type BatchExecutionBody } from "./useBatches";
+import { autoConfirmable, skipPreviewable, useUpdateBatchExecution, type BatchExecutionBody } from "./useBatches";
+import { isDestructiveBatch } from "./batchSchedule";
+import { useMe } from "../auth/useAuth";
 
 // 종단(완료·취소) 배치의 실행 설정 변경(사용자 요청 2026-10-02: 배치를 취소한 뒤 재실행할 때 노드·프로세스 수·
 // 옵션 등을 바꿀 수 있어야 한다). 서버 PATCH /execution — 바뀐 값은 **다음 재실행**의 자식부터 적용되고 이미 끝난
@@ -45,8 +47,11 @@ interface Form {
   bools: Record<string, boolean>; ints: Record<string, string>; strs: Record<string, string>;
   // 자동 확인(sync 2026-10-11, rm 2026-10-21) — 지금 배치 값에서 시작한다(부재 = 꺼짐).
   auto: boolean;
-  // rm 을 꺼짐 → 켜짐으로 바꿀 때의 「되돌릴 수 없음」 동의(필수) — 열 때마다·자동 실행 체크를 바꿀 때마다 풀린다.
+  // rm 을 꺼짐 → 켜짐으로 바꿀 때의 「되돌릴 수 없음」 동의(필수) — 열 때마다·자동 실행 체크를 바꿀 때마다 풀린다. 미리보기 생략의
+  // 「미리보기 없이 되돌릴 수 없음」 동의도 같은 칸 하나다(상자는 늘 하나 -- 생성 화면과 같은 규칙, 설계 §7-4).
   ack: boolean;
+  // 미리보기 생략(2026-12-08) — 「미리보기 후 자동 실행」의 자식 체크. 지금 배치 값에서 시작한다(부재 = 꺼짐). 부모를 끄면 함께 꺼진다.
+  skip: boolean;
 }
 
 // 폼 초기값 = 지금 배치 행. 키가 없는 정수 옵션은 "" (= 서버 기본) — 생성 폼처럼 기본값을 프리필하지 않는다: 그
@@ -63,6 +68,7 @@ function initialForm(b: Batch): Form {
     strs: Object.fromEntries(STRS[op].map((k) => [k, str(o[k])])),
     auto: b.auto_confirm === true,
     ack: false,
+    skip: b.skip_preview === true,
   };
 }
 
@@ -73,8 +79,26 @@ const droppedKeys = (b: Batch): string[] =>
 // 이 저장이 자동 확인을 꺼짐 → 켜짐으로 바꾸는가(rm 동의가 필요한 유일한 경우 — 이미 켜진 배치는 켤 때 동의했다).
 const turningOn = (b: Batch, f: Form) => f.auto && b.auto_confirm !== true;
 
-function buildBody(b: Batch, f: Form): BatchExecutionBody {
+// 미리보기 생략(2026-12-08)의 동의 판정 -- 서버 _check_skip_preview_enable·실행 설정 규칙(설계 §2-3)의 화면 쪽. me = 저장하는 관리자
+// (모르면 null -- 넘겨받기로 본다: 동의를 더 받는 쪽이 안전하다).
+//   skipOn        : 결과로 생략이 켜져 있다(자동 실행도 켜져 있을 때만 -- 부모를 끄면 자식도 꺼진다)
+//   skipTurningOn : 꺼짐 → 켜짐
+//   needSkipAck   : 결과가 파괴적(rm·delete sync)이고, 생략을 켜거나 생략이 켜진 채 delete 를 켠다 → acknowledge_skip_preview
+//   ownerChanges  : 생략을 켜면 서버가 auto_confirm_by 도 이 관리자로 다시 쓴다 -- 새로 켜거나 남이 켠 자동 실행을 넘겨받으면 rm 은
+//                   acknowledge_irreversible 도 필요하다(체크 하나로 둘 다 싣는다)
+function skipState(b: Batch, f: Form, op: Op, me: string | null) {
+  const skipOn = skipPreviewable(op) && f.auto && f.skip;
+  const skipTurningOn = skipOn && b.skip_preview !== true;
+  const destructive = isDestructiveBatch(op, op === "sync" ? { delete: f.bools.delete === true } : {});
+  const deleteTurningOn = op === "sync" && f.bools.delete === true && b.options?.delete !== true;
+  const needSkipAck = skipOn && destructive && (skipTurningOn || deleteTurningOn);
+  const ownerChanges = skipTurningOn && (b.auto_confirm !== true || me === null || b.auto_confirm_by !== me);
+  return { skipOn, skipTurningOn, destructive, needSkipAck, ownerChanges };
+}
+
+function buildBody(b: Batch, f: Form, me: string | null): BatchExecutionBody {
   const op = opOf(b);
+  const sk = skipState(b, f, op, me);
   const options: Record<string, unknown> = {};
   for (const k of BOOLS[op]) if (f.bools[k]) options[k] = true;
   // 빈 정수 = 키 생략 = 서버 기본. "0" 은 정상 입력(배칭 끔)이라 생략과 다르다(null≠0).
@@ -88,7 +112,11 @@ function buildBody(b: Batch, f: Form): BatchExecutionBody {
     // 다른 설정과 함께 켠 사람을 바꾸지 않게(서버도 같은 값이면 쓰지 않는다).
     ...(autoConfirmable(op) && f.auto !== (b.auto_confirm === true) && { auto_confirm: f.auto }),
     // rm 을 켤 때만 동의를 싣는다(체크 전에는 아래 ackMissing 이 저장을 막는다 — 서버 422 batch_rm_auto_confirm_ack_required).
-    ...(op === "rm" && turningOn(b, f) && f.ack && { acknowledge_irreversible: true as const }),
+    // 생략을 켜며 자동 실행 소유가 이 관리자로 바뀌어도(넘겨받기) 같은 체크 하나에서 싣는다(설계 §7-4).
+    ...(op === "rm" && f.ack && (turningOn(b, f) || sk.ownerChanges) && { acknowledge_irreversible: true as const }),
+    // 미리보기 생략은 바꿨을 때만(자동 실행 관례 -- 손대지 않은 저장이 켠 사람을 바꾸지 않게). 부모를 끄면 결과도 꺼짐이다.
+    ...(skipPreviewable(op) && sk.skipOn !== (b.skip_preview === true) && { skip_preview: sk.skipOn }),
+    ...(sk.needSkipAck && f.ack && { acknowledge_skip_preview: true as const }),
   };
 }
 
@@ -103,6 +131,9 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
   const [f, setF] = useState<Form>(() => initialForm(b));
   const save = useUpdateBatchExecution(b.batch_id);
   const op = opOf(b);
+  const meQ = useMe();
+  const me = meQ.data?.actor ?? null;
+  const sk = skipState(b, f, op, me);
   // 열 때마다 지금 배치 값으로 다시 채운다 — 닫았다 다시 열면 지난 미저장 입력이 아니라 서버 상태가 보여야 한다.
   const onOpenChange = (o: boolean) => {
     if (o) { setF(initialForm(b)); save.reset(); }
@@ -135,22 +166,26 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
     ? [f.bools.recursive ? null : "재귀 옵션이 필요합니다",
        f.bools.stat && f.bools.lite ? "stat과 lite는 함께 쓸 수 없습니다" : null]
     : [];
-  // rm 자동 실행을 켜는 저장은 동의 체크가 있어야 한다(생성 화면과 같은 규칙 — 서버도 본다).
-  const ackMissing = op === "rm" && turningOn(b, f) && !f.ack;
+  // rm 자동 실행을 켜는 저장은 동의 체크가 있어야 한다(생성 화면과 같은 규칙 — 서버도 본다). 미리보기 생략을 함께 켜면 그
+  // 상자 대신 「미리보기 없는 삭제 경고」 상자 하나다(체크도 하나).
+  const rmAutoBox = op === "rm" && turningOn(b, f) && !sk.skipOn;
+  const skipBox = sk.needSkipAck;
+  const ackMissing = (rmAutoBox || skipBox) && !f.ack;
   const errors = [mcError, nodeCountError, procsPerNodeError, ...intErrors, chmodError, chownError, verboseQuiet,
                   ...rmErrors];
   const invalid = errors.some((e) => e !== null) || ackMissing;
 
   // 바뀐 것이 없으면 저장을 잠근다(서버도 같은 값이면 쓰지 않지만, 누를 이유가 없는 버튼은 헛클릭이다).
-  const body = invalid ? null : buildBody(b, f);
+  const body = invalid ? null : buildBody(b, f, me);
   const unchanged = body !== null
     && body.max_concurrency === b.max_concurrency && body.priority === (b.priority ?? null)
     && body.node_count === (b.node_count ?? null) && body.procs_per_node === (b.procs_per_node ?? null)
     && stable(body.options) === stable(b.options ?? {})
-    && body.auto_confirm === undefined;
+    && body.auto_confirm === undefined && body.skip_preview === undefined;
 
+  // delete 를 바꾸면 동의를 푼다(파괴적 여부가 바뀐다 -- 지난 동의가 다른 범위로 이어지지 않게).
   const setBool = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) =>
-    setF({ ...f, bools: { ...f.bools, [k]: e.target.checked } });
+    setF({ ...f, bools: { ...f.bools, [k]: e.target.checked }, ...(k === "delete" && { ack: false }) });
   const setInt = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setF({ ...f, ints: { ...f.ints, [k]: e.target.value } });
   const setStr = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) =>
@@ -202,18 +237,37 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
           <div className="space-y-1">
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" aria-label="미리보기 후 자동 실행" checked={f.auto}
-                     onChange={(e) => setF({ ...f, auto: e.target.checked, ack: false })} /> 미리보기 후 자동 실행
+                     onChange={(e) => setF({ ...f, auto: e.target.checked, ack: false,
+                                             ...(!e.target.checked && { skip: false }) })} /> 미리보기 후 자동 실행
             </label>
             <p className="text-muted text-xs">
-              {op === "rm"
+              {sk.skipOn
+                ? "아래 「미리보기도 건너뛰기」가 켜져 있어 다음 재실행부터 미리보기 없이 실행됩니다. 끄면 미리보기를 보고 직접 확인합니다."
+                : op === "rm"
                 ? "켜면 다음 재실행부터 모든 항목의 미리보기(지울 항목 수)가 끝나는 즉시 「배치 확인」 없이 삭제(root)됩니다. "
                   + "끄면 지울 대상을 보고 직접 확인합니다."
                 : "켜면 다음 재실행부터 모든 항목의 미리보기가 끝나는 즉시 「배치 확인」 없이 실행(root)됩니다. 끄면 미리보기를 "
                   + "보고 직접 확인합니다."}
             </p>
+            {/* 미리보기 생략(2026-12-08 -- 생성 화면 ④ 자식 토글과 같은 자리·같은 뜻): 부모가 켜졌을 때만, 들여써 딸린 설정임을 보인다. */}
+            {f.auto && skipPreviewable(op) && (
+              <div className="ml-6 space-y-1">
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" aria-label="미리보기도 건너뛰기" checked={f.skip}
+                         onChange={(e) => setF({ ...f, skip: e.target.checked, ack: false })} /> 미리보기도 건너뛰기
+                </label>
+                <p className={`text-xs ${op === "rm" ? "text-bad" : "text-muted"}`}>
+                  {op === "rm"
+                    ? "켜면 다음 재실행부터 사전 점검만 거치고 미리보기·확인 없이 곧바로 삭제(root)됩니다 — 지울 대상을 실행 전에 볼 수 "
+                      + "없고 되돌릴 수 없습니다."
+                    : "켜면 다음 재실행부터 사전 점검(경로·권한)만 거치고 미리보기(dry-run)·확인 없이 곧바로 실행(root)됩니다 — 무엇이 "
+                      + "바뀔지 실행 전에 볼 수 없고, 실패는 일부를 바꾼 뒤에 날 수 있습니다."}
+                </p>
+              </div>
+            )}
             {/* rm 을 켜는 저장(2026-10-21): 생성 화면과 같은 경고 + 필수 동의 체크(이미 켜진 배치를 그대로 두는 저장은 묻지
-                않는다 — 켤 때 동의했다). */}
-            {op === "rm" && turningOn(b, f) && (
+                않는다 — 켤 때 동의했다). 생략을 함께 켜면 아래 생략 상자가 대신한다. */}
+            {rmAutoBox && (
               <div role="note" aria-label="자동 삭제 경고"
                    className="rounded-lg border border-bad/30 bg-badbg px-3 py-2 text-sm text-bad">
                 <p className="font-medium">미리보기가 끝나면 사람 확인 없이 root 권한으로 삭제됩니다 — 되돌릴 수 없습니다</p>
@@ -223,6 +277,38 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
                   <span>확인 없이 root 로 삭제되며 되돌릴 수 없다는 것을 이해했습니다(필수)</span>
                 </label>
               </div>
+            )}
+            {/* 생략 + 파괴적(생략을 켜거나, 생략이 켜진 채 delete 를 켠다) -- 서버 422 batch_skip_preview_ack_required 의 짝. rm 은 같은
+                체크가 넘겨받기의 acknowledge_irreversible 도 싣는다(문장이 두 사실을 다 말한다). */}
+            {skipBox && (
+              <div role="note" aria-label="미리보기 없는 삭제 경고"
+                   className="rounded-lg border border-bad/30 bg-badbg px-3 py-2 text-sm text-bad">
+                <p className="font-medium">{op === "rm"
+                  ? "사전 점검이 끝나면 미리보기도 사람 확인도 없이 root 권한으로 삭제됩니다 — 되돌릴 수 없습니다"
+                  : "사전 점검이 끝나면 미리보기도 사람 확인도 없이 root 권한으로 미러 삭제가 실행됩니다 — 되돌릴 수 없습니다"}</p>
+                <label className="mt-2 flex items-start gap-2 font-medium">
+                  <input type="checkbox" className="mt-0.5" aria-required="true" checked={f.ack}
+                         onChange={(e) => setF({ ...f, ack: e.target.checked })} />
+                  <span>{op === "rm"
+                    ? "미리보기·확인 없이 root 로 삭제되며, 지울 대상을 미리 볼 수 없고 되돌릴 수 없다는 것을 이해했습니다(필수)"
+                    : "미리보기·확인 없이 root 로 미러 삭제(목적지에만 있는 파일 삭제)가 실행되며 되돌릴 수 없다는 것을 이해했습니다(필수)"}</span>
+                </label>
+              </div>
+            )}
+            {/* 스케줄이 있는 배치(설계 §6-2·§6-3·§7-4): 생략을 켜면 회차도 미리보기 없이 돈다. 파괴적 배치는 생략·자동 실행을 켜거나 끄면
+                동의한 배치 지문이 바뀌어 다음 회차에 스케줄이 일시정지된다(끄는 쪽도 -- 「안전해진 변경」 예외는 아직 없다). */}
+            {b.schedule != null && sk.skipTurningOn && (
+              <p className="text-xs text-attn" role="note" aria-label="스케줄 영향">
+                {sk.destructive
+                  ? "스케줄 회차도 미리보기 없이 실행됩니다. 다음 회차에 일시정지됩니다 — 스케줄 화면에서 다시 동의해야 돕니다."
+                  : "스케줄 회차도 미리보기 없이 실행됩니다."}
+              </p>
+            )}
+            {b.schedule != null && !sk.skipTurningOn && isDestructiveBatch(op, b.options)
+              && ((b.skip_preview === true && !sk.skipOn) || (b.auto_confirm === true && !f.auto)) && (
+              <p className="text-xs text-attn" role="note" aria-label="스케줄 영향">
+                스케줄은 다음 회차에 일시정지됩니다(배치가 바뀌었습니다) — 스케줄 화면에서 다시 켜세요.
+              </p>
             )}
           </div>
         )}

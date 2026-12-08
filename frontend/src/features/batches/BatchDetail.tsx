@@ -1,11 +1,12 @@
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Search } from "lucide-react";
 import { useBatch, useBatchAll, useBatchItems, useBatchPayloads, useConfirmBatch, useRerunFailed, useRequestScanStats,
          useCancelBatch, useRescanBatch, useUpdateBatch, useDeleteBatch,
          useUpdateBatchItem, useDeleteBatchItem, useDeleteBatchItems,
          useAddBatchItem, useReplaceBatchItems, useRerunBatchItems,
-         useDisableAutoConfirm, needsBatchConfirm, autoConfirmable, useParseBatchCsv, batchGone } from "./useBatches";
+         useDisableAutoConfirm, useDisableSkipPreview, needsBatchConfirm, autoConfirmable, isSkipPreview, useParseBatchCsv,
+         batchGone } from "./useBatches";
 import { ITEM_NOT_RUN, ITEM_SEARCH_LABEL, ITEM_SEARCH_RULE, ITEM_STATUS_CHIPS, chipStatus,
          directToolsOf, itemPageCount, parseItemsPage, type BatchDirectTools, type BatchHeader,
          type BatchPayloadItem } from "./batchView";
@@ -38,7 +39,7 @@ import { HelpTip } from "../../components/ui/HelpTip";
 // 배치 스케줄러(2026-11-16): 상세 머리의 스케줄 배지·「스케줄 추가」(스케줄러 화면과 같은 창)·취소 창의 「스케줄도 끄기」.
 import { useMe } from "../auth/useAuth";
 import { BatchScheduleDialog } from "./BatchScheduleDialog";
-import { scheduleDeleteNotice, scheduleEnabled, scheduleSummary, schedulableOp } from "./batchSchedule";
+import { isDestructiveBatch, scheduleDeleteNotice, scheduleEnabled, scheduleSummary, schedulableOp } from "./batchSchedule";
 import { exactBytes, INVALID_NAMES_HELP, INVALID_NAMES_LABEL, invalidNamesText, scanCount,
          SUMMARY_KEYS_SHOWN_ELSEWHERE } from "../../lib/scanCounters";
 import { kindsText, readSummary, sumKinds, summaryTool, type ActionKind } from "../../lib/toolSummary";
@@ -226,10 +227,14 @@ function BatchSettings({ b }: { b: BatchHeader }) {
           <dd>{b.owner_username}</dd>
         </>)}
         {/* 실행 확인 방식(자동 확인 sync 2026-10-11·rm 2026-10-21) — scan 은 확인 단계가 없어 행 생략. */}
+        {/* 미리보기 생략(2026-12-08)은 세 번째 값 -- 자동 실행의 상위 단계라 먼저 본다(켠 사람은 skip_preview_by). */}
         {needsBatchConfirm(b.operation) && (<>
           <dt className="text-muted">실행 확인</dt>
-          <dd className={b.operation === "rm" && b.auto_confirm === true ? "text-bad" : undefined}>
-            {b.auto_confirm === true && autoConfirmable(b.operation)
+          <dd className={b.operation === "rm" && (b.auto_confirm === true || isSkipPreview(b)) ? "text-bad" : undefined}>
+            {isSkipPreview(b)
+              ? `${b.operation === "rm" ? "미리보기 없이 — 사전 점검 뒤 곧바로 삭제" : "미리보기 없이 — 사전 점검 뒤 곧바로 실행"}${
+                  b.skip_preview_by ? ` (켠 사람 ${b.skip_preview_by})` : ""}`
+              : b.auto_confirm === true && autoConfirmable(b.operation)
               ? `${b.operation === "rm" ? "자동 — 미리보기가 끝나면 확인 없이 삭제" : "자동 — 미리보기가 끝나면 바로 실행"}${
                   b.auto_confirm_by ? ` (켠 사람 ${b.auto_confirm_by})` : ""}`
               : "직접 — 미리보기 후 「배치 확인」"}</dd>
@@ -383,11 +388,16 @@ function ItemScanStats({ requestId, succeeded }: {
 // 실행 제어·옵션만). 종단 배치는 항목이 반드시 있으므로 첫 항목 payload 에서
 // 물려받는다(항목 추가와 같은 동질성 계약) — 항목 0개면 호출측이 이 컴포넌트
 // 자체를 안 그린다(물려받을 스토리지가 없다).
-function ReplaceItemsCsvDialog({ batchId, operation, firstPayload, chown, auto = false }: {
+function ReplaceItemsCsvDialog({ batchId, operation, firstPayload, chown, auto = false, skip = false,
+                                 schedulePauses = false }: {
   batchId: string; operation: ItemsCsvOp;
   firstPayload: Record<string, unknown>; chown: string;
   // 자동 실행이 켜져 있고 보류가 아님(AddItemDialog 와 같은 식) -- rm 이면 「배치 확인」을 거친다는 약속이 거짓이 된다(리뷰).
   auto?: boolean;
+  // 미리보기 생략(2026-12-08)이 켜져 있고 보류가 아님 -- 다음 재실행은 미리보기도 없다(설계 §7-3).
+  skip?: boolean;
+  // 파괴적 배치(rm·delete sync)에 스케줄이 있다 -- 교체는 동의한 배치 지문을 바꿔 다음 회차에 스케줄이 일시정지된다(기존 지문 규칙).
+  schedulePauses?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const replace = useReplaceBatchItems(batchId);
@@ -428,11 +438,24 @@ function ReplaceItemsCsvDialog({ batchId, operation, firstPayload, chown, auto =
         {operation === "sync" && <SyncDestHint chown={chown} />}
         {operation === "rm" && (
           <p className="text-xs text-bad" role="note" aria-label="삭제 경로 교체">
-            {auto
+            {skip
+              ? "교체만으로는 아무것도 지워지지 않습니다 — 단, 미리보기 생략이 켜져 있어 다음 재실행에서 미리보기 없이 사전 점검이 "
+                + "끝나는 즉시 「배치 확인」 없이 이 경로들이 root 로 삭제됩니다. 되돌릴 수 없습니다."
+              : auto
               ? "교체만으로는 아무것도 지워지지 않습니다 — 단, 자동 실행이 켜져 있어 재실행하면 미리보기가 끝나는 즉시 "
                 + "「배치 확인」 없이 이 경로들이 root 로 삭제됩니다. 되돌릴 수 없습니다."
               : "교체만으로는 아무것도 지워지지 않습니다 — 재실행하면 미리보기 뒤 「배치 확인」을 거쳐 이 경로들이 root 로 "
                 + "삭제됩니다."}
+          </p>
+        )}
+        {operation === "sync" && skip && (
+          <p className="text-xs text-muted" role="note" aria-label="미리보기 생략 교체">
+            교체만으로는 실행되지 않습니다 — 미리보기 생략이 켜져 있어 다음 재실행에서 미리보기 없이 실행됩니다.
+          </p>
+        )}
+        {schedulePauses && (
+          <p className="text-xs text-attn" role="note" aria-label="스케줄 일시정지">
+            이 배치의 스케줄은 배치가 바뀌어 다음 회차에 일시정지됩니다 — 스케줄 화면에서 다시 켜세요.
           </p>
         )}
         <label className="text-sm block">
@@ -534,13 +557,17 @@ function SyncDestHint({ chown }: { chown: string }) {
 
 // 항목 추가(경로만 입력 — 스토리지는 첫 항목에서 물려받는다). 종단 배치에
 // 추가하면 서버가 재활성화(scan→Running/sync·rm→Previewing)하고 신규 Queued 항목만
-// 실행된다. 성공 시 팝업을 닫는다: 추가된 항목은 뒤의 목록에 나타나므로 화면에
+// 실행된다(미리보기 생략이 유효한 sync·rm 은 진행 중 Running 이면 Running 그대로 -- 서버가 같은 트랜잭션에 감사
+// batch/skip_preview_items_queued 를 남기고, 종단이면 Previewing 으로 되살린 뒤 orchestrator 가 Running 으로 넘긴다). 성공 시 팝업을 닫는다: 추가된 항목은 뒤의 목록에 나타나므로 화면에
 // 남아 있을 이유가 없다(invalidate 는 훅 onSettled 몫). 항목이 없으면 물려받을
 // 스토리지가 없어 호출측이 버튼 대신 안내를 보인다.
-function AddItemDialog({ batchId, isSync, firstPayload, chown, status, auto, confirmFlow, isRm }: {
+function AddItemDialog({ batchId, isSync, firstPayload, chown, status, auto, skip = false, confirmFlow, isRm }: {
   batchId: string; isSync: boolean; firstPayload: Record<string, unknown>; chown: string; status: string;
   // 자동 확인이 켜져 있고 **보류되지 않은** 배치만 true -- 보류 중이면 종전처럼 사람이 확인한다(문구도 그 말).
   auto: boolean;
+  // 미리보기 생략(2026-12-08)이 켜져 있고 보류가 아닌 배치만 true(서버 skip_preview_hold === null) -- 추가한 항목은 미리보기 없이
+  // 사전 점검 뒤 곧바로 실행된다(진행 중 Running 배치는 Running 그대로 -- 서버 _reopen_after_new_queued, 설계 §5-1).
+  skip?: boolean;
   // 확인 흐름(sync·rm — needsBatchConfirm): 진행 중·확인 대기 배치에 추가하면 다시 미리보기 → 「배치 확인」을 거친다.
   confirmFlow: boolean;
   // rm 배치면 기존 대상과의 겹침을 즉답한다(재료는 창을 열 때 받는다 -- 아래).
@@ -604,7 +631,15 @@ function AddItemDialog({ batchId, isSync, firstPayload, chown, status, auto, con
               새 경로가 사람 확인 없이 root 로 돌지 않게. 누르기 전에 그 결과를 말한다. */}
           {/* 자동 확인(2026-10-11)이 켜진 배치는 새 항목도 미리보기가 끝나면 확인 없이 실행된다 -- 아래 「다시 눌러야」
               문구가 거짓이 되므로 대신 이 사실을 말한다. */}
-          {auto && (
+          {/* 미리보기 생략(2026-12-08): 자동 실행 문구(「미리보기가 끝나면」)도 거짓이 된다 -- 대신 이 사실을 말한다. rm 은 빨강. */}
+          {skip && (
+            <p className={`text-xs ${isRm ? "text-bad" : "text-muted"}`}>
+              {isRm
+                ? "미리보기 생략 배치입니다 — 추가한 경로는 미리보기 없이 사전 점검 뒤 곧바로 삭제(root)됩니다 — 되돌릴 수 없습니다."
+                : "미리보기 생략 배치입니다 — 추가한 항목은 미리보기 없이 사전 점검 뒤 곧바로 실행(root)됩니다."}
+            </p>
+          )}
+          {auto && !skip && (
             <p className={`text-xs ${isRm ? "text-bad" : "text-muted"}`}>
               {isRm
                 ? "자동 실행이 켜진 배치입니다 — 추가한 경로도 미리보기가 끝나면 「배치 확인」 없이 삭제(root)됩니다. 되돌릴 수 없습니다."
@@ -1242,6 +1277,34 @@ function CancelBatchControl({ schedule, cancel }: {
   </>);
 }
 
+// 미리보기 생략 배치의 진행 중 브레이크(2026-12-08, 설계 §7-3): 「미리보기 생략 끄기」(→ 미리보기 후 자동 실행)와 「자동 실행 끄기」(→ 직접
+// 확인, 둘 다 끈다). 빨리 멈추려고 누르는 버튼이라 결과를 확인 창이 먼저 말한다 -- 특히 rm 의 「미리보기 생략 끄기」는 멈추는 것이
+// 아니라 미리보기 뒤 **자동 삭제**라는 것을 빨간 글씨로(비판 R2-7). 파괴적 배치에 스케줄이 있으면 브레이크도 동의한 배치 지문을 바꿔
+// 다음 회차에 스케줄이 일시정지된다(설계 §6-3 -- 기존 「자동 실행 끄기」와 같은 규칙). 끄기는 실행을 줄이기만 하므로 서버는
+// require_admin(어느 상태에서나)이다. 창은 제어형(CancelBatchControl 과 같은 모양) -- 확인 버튼 이름은 트리거와 겹치지 않게 「끄기」.
+function BrakeButton({ label, lines, schedulePauses, m }: {
+  label: string; lines: ReactNode; schedulePauses: boolean;
+  m: ReturnType<typeof useDisableSkipPreview>;
+}) {
+  const [open, setOpen] = useState(false);
+  return (<>
+    <Button variant="ghost" disabled={m.isPending} onClick={() => { m.reset(); setOpen(true); }}>{label}</Button>
+    <Dialog open={open} onOpenChange={(o) => { if (!m.isPending) setOpen(o); }} title={label} busy={m.isPending}>
+      <div className="space-y-3 text-sm break-keep">
+        {lines}
+        {schedulePauses && (
+          <p className="text-attn">스케줄은 다음 회차에 일시정지됩니다 — 스케줄 화면에서 다시 켜세요.</p>
+        )}
+        {m.isError && <p role="alert" className="text-bad">{(m.error as ApiError).message}</p>}
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" disabled={m.isPending} onClick={() => setOpen(false)}>닫기</Button>
+          <Button disabled={m.isPending} onClick={() => m.mutate(undefined, { onSuccess: () => setOpen(false) })}>끄기</Button>
+        </div>
+      </div>
+    </Dialog>
+  </>);
+}
+
 // 배치를 아직 못 읽었거나 읽지 못한 화면(2026-11-11): 예전엔 q.isLoading·q.isError 를 보지 않아 404(기록을 지운 배치·없는 id)
 // 에서도 「배치 xxx」·「…」 배지·숫자 없는 「성공 /실패 /전체」·빈 항목 카드만 남았다 — 오류 문구도 돌아갈 길도 없었다.
 // 404 는 오류가 아니라 상태라 중립 상자이고 「다시 시도」가 없다(다시 읽어도 404 — RequestDetail NotFoundView 관례). 그 밖의
@@ -1464,6 +1527,7 @@ export function BatchDetail() {
   const rescan = useRescanBatch(batchId);
   const confirm = useConfirmBatch(batchId);
   const autoOff = useDisableAutoConfirm(batchId);
+  const skipOff = useDisableSkipPreview(batchId);
   const update = useUpdateBatch(batchId);
   const b = q.data;
   // 이름·메모 인라인 편집: 열 때 현재값을 드래프트로 복사한다 — 폴링 리페치가
@@ -1501,6 +1565,13 @@ export function BatchDetail() {
   // 있다). null = 서버가 세지 않았다(미리보기 단계가 아님 -- 그 배너들이 뜨지 않는 상태) -- 「N개는 끝까지」 구절은 1 이상일 때만.
   const executing = b?.executing_count ?? null;
   const hasExecuting = executing !== null && executing > 0;
+  // 미리보기 생략(2026-12-08): skip = 켜져 있음(표시), skipHold = 서버가 지금은 생략하지 않을 사유(Previewing·PreviewReady·Running 에서만
+  // 계산 -- null = 유효), skipLive = 켜져 있고 보류가 아님. 파괴적 배치에 스케줄이 있으면 생략·자동 실행 변경이 스케줄을 멈춘다.
+  const skip = isSkipPreview(b);
+  const skipHold = skip ? b?.skip_preview_hold ?? null : null;
+  const skipLive = skip && skipHold === null;
+  const destructive = isDestructiveBatch(b?.operation, b?.options);
+  const schedulePauses = destructive && b?.schedule != null;
   const updateItem = useUpdateBatchItem(batchId);
   const deleteItem = useDeleteBatchItem(batchId);
   // 드래프트는 서버 상태와 분리(이름·메모 편집과 같은 이유 — 폴링 리페치가 입력을
@@ -1746,7 +1817,17 @@ export function BatchDetail() {
             {/* 자동 확인(sync 2026-10-11, rm 2026-10-21)은 어느 상태에서나 보인다 -- 끝난 배치에서도 재실행이 확인 없이
                 root 로 돈다는 뜻이라 접힌 「실행 설정」 안에만 두면 모른 채 재실행을 누른다(리뷰). rm 은 무엇이 생략되는지
                 (확인 없이 삭제)까지 빨강으로 말한다 -- 「자동 실행」만으로는 지우는 배치임이 헤더에서 보이지 않는다. */}
-            {autoConfirmable(b?.operation) && b?.auto_confirm === true && (b.operation === "rm" ? (
+            {/* 미리보기 생략(2026-12-08)은 자동 실행의 상위 단계라 그 배지 **대신** 보인다(목록·스케줄 화면의 「생략」 칩과 같은 뜻). */}
+            {skip && b && (b.operation === "rm" ? (
+              <span className="text-bad text-sm" title="사전 점검 뒤 미리보기·「배치 확인」 없이 root 로 삭제 — 되돌릴 수 없음">
+                {`미리보기 생략 — 사전 점검 뒤 확인 없이 삭제${b.skip_preview_by ? ` (켠 사람 ${b.skip_preview_by})` : ""}`}
+              </span>
+            ) : (
+              <span className="text-accent text-sm" title="사전 점검 뒤 미리보기·「배치 확인」 없이 실행">
+                {`미리보기 생략${b.skip_preview_by ? ` (켠 사람 ${b.skip_preview_by})` : ""}`}
+              </span>
+            ))}
+            {!skip && autoConfirmable(b?.operation) && b?.auto_confirm === true && (b.operation === "rm" ? (
               <span className="text-bad text-sm" title="미리보기가 끝나면 「배치 확인」 없이 root 로 삭제 — 되돌릴 수 없음">
                 {`자동 실행 — 미리보기가 끝나면 확인 없이 삭제${b.auto_confirm_by ? ` (켠 사람 ${b.auto_confirm_by})` : ""}`}
               </span>
@@ -1776,9 +1857,27 @@ export function BatchDetail() {
             {/* 스케줄 추가(2026-11-16): 스케줄이 없는(null — 부재는 옛 서버라 모름) scan·sync·rm 배치. 있으면 위 배지가 링크다. */}
             {b?.schedule === null && !deleting && schedulableOp(b.operation) && <ScheduleAddButton batchId={batchId} />}
             {/* 자동 실행 끄기(2026-10-11): 진행 중 브레이크 — 미리보기를 보고 직접 확인하겠다. 종단 배치는 「실행 설정 변경」. */}
-            {autoConfirmable(b?.operation) && b?.auto_confirm === true && !terminal && !deleting && (
-              <Button variant="ghost" disabled={autoOff.isPending} onClick={() => autoOff.mutate()}>자동 실행 끄기</Button>
+            {/* 미리보기 생략 배치(2026-12-08)는 브레이크가 둘이고 둘 다 확인 창을 거친다(BrakeButton). 생략만 남은 변조·옛 행(자동 실행
+                꺼짐 -- 보류 skip_preview_without_auto_confirm)은 「미리보기 생략 끄기」만 보인다. */}
+            {skip && !terminal && !deleting && b && (
+              <BrakeButton label="미리보기 생략 끄기" m={skipOff} schedulePauses={schedulePauses} lines={<>
+                <p>이미 실행 중인 항목은 끝까지 돕니다. 사전 점검 중·대기 중인 항목은 미리보기를 거칩니다.</p>
+                {b.auto_confirm === true ? (
+                  <p>
+                    <strong className={b.operation === "rm" ? "text-bad" : undefined}>
+                      {b.operation === "rm" ? "미리보기가 끝나면 자동으로 삭제됩니다" : "미리보기가 끝나면 자동으로 실행됩니다"}
+                    </strong>
+                    {" — 결과를 보고 직접 확인하려면 「자동 실행 끄기」를 누르세요."}
+                  </p>
+                ) : <p>남은 항목은 미리보기 뒤 「배치 확인」을 기다립니다.</p>}
+              </>} />
             )}
+            {autoConfirmable(b?.operation) && b?.auto_confirm === true && !terminal && !deleting && (skip ? (
+              <BrakeButton label="자동 실행 끄기" m={autoOff} schedulePauses={schedulePauses} lines={
+                <p>이미 실행 중인 항목은 끝까지 돕니다. 남은 항목은 미리보기 뒤 「배치 확인」을 기다립니다(미리보기 생략도 함께 꺼집니다).</p>} />
+            ) : (
+              <Button variant="ghost" disabled={autoOff.isPending} onClick={() => autoOff.mutate()}>자동 실행 끄기</Button>
+            ))}
             {(b?.status === "Running" || b?.status === "Previewing" || b?.status === "PreviewReady") &&
               <CancelBatchControl schedule={b.schedule} cancel={cancel} />}
           </div>
@@ -1791,7 +1890,7 @@ export function BatchDetail() {
             (2026-10-01: 이름 chown 옛 배치는 모두 422 chown_name_not_supported). 배치 확인의 거부는 확인 대기
             동안엔 대화상자가 말하고, 거부 뒤 배치가 Previewing 등으로 바뀌어 대화상자가 사라지면 여기서 이어 말한다
             (409 batch_not_confirmable -- 말하지 않으면 확인이 조용히 사라진 것처럼 보였다). */}
-        {[rerun, rescan, autoOff, cancel, ...(b?.status !== "PreviewReady" ? [confirm] : [])].filter((m) => m.isError).map((m, i) => (
+        {[rerun, rescan, autoOff, skipOff, cancel, ...(b?.status !== "PreviewReady" ? [confirm] : [])].filter((m) => m.isError).map((m, i) => (
           // 자동 확인이 먼저 확인해 사람 확인이 409 로 진 경우(배치는 이미 실행 중) -- 「확인할 수 없는 상태」는 거짓 경보다.
           m === confirm && b?.auto_confirm === true && b.status === "Running"
             && (m.error as ApiError).code === "batch_not_confirmable"
@@ -1799,7 +1898,16 @@ export function BatchDetail() {
             : <p key={i} role="alert" className="text-bad text-sm mt-2">{(m.error as ApiError).message}</p>
         ))}
         {/* 끝난 자동 배치: 재실행·항목 추가는 미리보기 뒤 확인 없이 root 로 돈다 -- 누르기 전에 말한다(리뷰). */}
-        {autoConfirmable(b?.operation) && b?.auto_confirm === true && terminal && (
+        {skip && terminal && b && (
+          <p className={`mt-2 text-sm ${b.operation === "rm" ? "text-bad" : "text-muted"}`}>
+            {b.operation === "rm"
+              ? "미리보기 생략이 켜져 있어 재실행하거나 항목을 추가하면 미리보기 없이 사전 점검 뒤 곧바로 삭제(root)됩니다 — "
+                + "되돌릴 수 없습니다. 끄려면 「실행 설정 변경」에서 끄세요."
+              : "미리보기 생략이 켜져 있어 재실행하거나 항목을 추가하면 미리보기 없이 사전 점검 뒤 곧바로 실행(root)됩니다 — "
+                + "끄려면 「실행 설정 변경」에서 끄세요."}
+          </p>
+        )}
+        {!skip && autoConfirmable(b?.operation) && b?.auto_confirm === true && terminal && (
           <p className={`mt-2 text-sm ${b.operation === "rm" ? "text-bad" : "text-muted"}`}>
             {b.operation === "rm"
               ? "자동 실행이 켜져 있어 재실행하거나 항목을 추가하면 미리보기가 끝나는 즉시 「배치 확인」 없이 삭제(root)됩니다 — "
@@ -1817,7 +1925,19 @@ export function BatchDetail() {
         )}
         {/* sync 확인 단계 안내(2026-10-07): 미리보기 중·확인 대기는 사람이 다음에 무엇을 해야 하는지가 상태 배지만으론
             보이지 않았다. 확인 전에는 어떤 항목도 실행되지 않는다는 사실까지 말한다. */}
-        {autoConfirmable(b?.operation) && b?.status === "Previewing" && b.auto_confirm === true && (
+        {/* 미리보기 생략 + 보류 없음의 Previewing(2026-12-08): 자동 실행 배너(「미리보기 중 … 「자동 실행 끄기」를 누르세요」)는 이
+            순간 거짓이다 -- orchestrator 가 곧 Running 으로 넘기고 자식은 사전 점검 뒤 바로 실행된다(설계 §7-3 배너 첫째 경우). */}
+        {skipLive && b?.status === "Previewing" && (
+          <p className={`mt-2 text-sm ${b.operation === "rm" ? "text-bad" : "text-muted"}`}>
+            {b.operation === "rm"
+              ? "실행 준비 중 — 미리보기 생략이 켜져 있어 곧 사전 점검 뒤 바로 삭제(root)됩니다. 일부 항목이 이미 미리보기를 "
+                + "거치는 중이면 그 항목은 미리보기 뒤 자동 삭제됩니다."
+              : "실행 준비 중 — 미리보기 생략이 켜져 있어 곧 사전 점검 뒤 바로 실행(root)됩니다. 일부 항목이 이미 미리보기를 "
+                + "거치는 중이면 그 항목은 미리보기 뒤 자동 실행됩니다."}
+            {hasExecuting && ` 이미 실행 중인 항목 ${executing}개는 끝까지 실행(root)됩니다.`}
+          </p>
+        )}
+        {!skipLive && autoConfirmable(b?.operation) && b?.status === "Previewing" && b.auto_confirm === true && (
           <p className="mt-2 text-sm text-muted">
             {b.operation === "rm"
               ? (b.auto_confirm_hold
@@ -1848,7 +1968,23 @@ export function BatchDetail() {
                 : "항목별 미리보기(dry-run) 중입니다 — 끝나면 「배치 확인」을 눌러야 실행됩니다."}
           </p>
         )}
-        {needsBatchConfirm(b?.operation) && b?.status === "Running" && (
+        {/* 미리보기 생략 보류(Previewing·PreviewReady): 위 배너(자동 실행 또는 직접 확인)에 이번 회차가 미리보기를 거친다는 것과
+            그 사유를 덧붙인다(설계 §7-3 배너 둘째 경우). */}
+        {skip && skipHold !== null && (b?.status === "Previewing" || b?.status === "PreviewReady") && (
+          <p className="mt-1 text-sm text-attn">{`이번 회차는 미리보기 생략이 보류돼 미리보기를 거칩니다: ${reasonText(skipHold)}`}</p>
+        )}
+        {/* Running(설계 §7-3 배너 셋째 경우): 생략 배치에서 「확인된 항목은…」은 거짓이다(확인이 없다) -- 대신 생략 문장, 보류면
+            (브레이크 직후 한 틱 등) 남은 항목이 미리보기를 거친다고 말한다. */}
+        {skip && b?.status === "Running" && (skipHold === null ? (
+          <p className={`mt-2 text-sm ${b.operation === "rm" ? "text-bad" : "text-muted"}`}>
+            {b.operation === "rm"
+              ? `미리보기 생략 — 항목마다 사전 점검이 끝나면 미리보기·확인 없이 삭제됩니다(동시 ${b.max_concurrency}개).`
+              : `미리보기 생략 — 항목마다 사전 점검이 끝나면 미리보기·확인 없이 실행됩니다(동시 ${b.max_concurrency}개).`}
+          </p>
+        ) : (
+          <p className="mt-2 text-sm text-attn">{`미리보기 생략 보류 — 남은 항목은 미리보기를 거칩니다: ${reasonText(skipHold)}`}</p>
+        ))}
+        {!skip && needsBatchConfirm(b?.operation) && b?.status === "Running" && (
           <p className="mt-2 text-sm text-muted">
             확인된 항목은 동시 실행 상한({b.max_concurrency})만큼씩 차례로 실행됩니다.
           </p>
@@ -1949,6 +2085,7 @@ export function BatchDetail() {
             {b && firstPayload && !deleting && (
               <AddItemDialog batchId={batchId} isSync={isSync} status={b.status}
                              auto={b.auto_confirm === true && !b.auto_confirm_hold}
+                             skip={skipLive}
                              confirmFlow={needsBatchConfirm(b.operation)}
                              isRm={b.operation === "rm"}
                              firstPayload={firstPayload} chown={String(b.options?.chown ?? "")} />
@@ -1957,6 +2094,7 @@ export function BatchDetail() {
               <ReplaceItemsCsvDialog batchId={batchId}
                                      operation={csvOp(b.operation)}
                                      auto={b.auto_confirm === true && !b.auto_confirm_hold}
+                                     skip={skip} schedulePauses={schedulePauses}
                                      firstPayload={firstPayload} chown={String(b.options?.chown ?? "")} />
             )}
           </div>

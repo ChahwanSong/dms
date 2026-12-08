@@ -252,3 +252,34 @@ test("수정 창: 저장된 규칙으로 채우고, 바꾸지 않으면 「변�
   await waitFor(() => expect(posts(calls)).toEqual([{ method: "PATCH", path: "s1", body: {
     kind: "monthly", spec: { day: 15, hour: 5, minute: 0 }, acknowledge_irreversible: true } }]));
 });
+
+// 미리보기 생략(2026-12-08 -- 설계 §7-5): 대상 배치 모드 「· 미리보기 없이 실행」, 회차 안내, 파괴적이면 반복 삭제 경고·동의 문장을 강하게.
+// 무장 동의 키는 acknowledge_irreversible 그대로다(문구만 바뀐다 -- 생략 동의는 켤 때 감사 행에 이미 있다).
+test("미리보기 생략 rm 배치: 「미리보기 없이 실행」 + 「미리보기도 확인도 없이」 반복 삭제 경고·동의 -- 싣는 키는 그대로 acknowledge_irreversible", async () => {
+  const SKIP_RM = "bskiprm000000hhh";
+  const calls = serve({ batches: [...BATCHES, batch(SKIP_RM, { operation: "rm", options: { recursive: true },
+    auto_confirm: true, auto_confirm_by: "lee", skip_preview: true, skip_preview_by: "lee" })] });
+  const dlg = await openDialog();
+  await pick(dlg, SKIP_RM);
+  expect(within(dlg).getByText("작업").nextSibling).toHaveTextContent("rm · 미리보기 없이 실행");
+  expect(await within(dlg).findByText(/「미리보기 없이 실행」이 켜져 있어 회차마다 사전 점검 뒤 미리보기·사람 확인 없이 실행됩니다/))
+    .toHaveTextContent("켠 사람: lee · 스케줄을 켠 사람: ops");
+  expect(within(dlg).queryByText(/「미리보기 후 자동 실행」이 켜져 있어/)).toBeNull();
+  expect(within(dlg).getByRole("note", { name: "반복 삭제 경고" })).toHaveTextContent("(미리보기도 확인도 없이 — 회차마다 root 로 삭제)");
+  const ack = within(dlg).getByRole("checkbox", { name: "반복 실행이 미리보기도 확인도 없이 되돌릴 수 없는 삭제를 만든다는 것을 이해했습니다(필수)" });
+  await userEvent.click(ack);
+  await userEvent.click(within(dlg).getByRole("button", { name: "추가" }));
+  await waitFor(() => expect(posts(calls)[0]?.body).toMatchObject({ batch_id: SKIP_RM, acknowledge_irreversible: true }));
+  expect(posts(calls)[0]?.body).not.toHaveProperty("acknowledge_skip_preview");
+});
+
+test("미리보기 생략 비파괴 sync 배치: 동의 없이 안내 한 줄(회차마다 미리보기 없이)", async () => {
+  const SKIP_SYNC = "bskipsync0000iii";
+  serve({ batches: [...BATCHES, batch(SKIP_SYNC, { operation: "sync", auto_confirm: true, auto_confirm_by: "lee",
+                                                    skip_preview: true, skip_preview_by: "lee" })] });
+  const dlg = await openDialog();
+  await pick(dlg, SKIP_SYNC);
+  expect(await within(dlg).findByText(/「미리보기 없이 실행」이 켜져 있어 회차마다/)).toBeInTheDocument();
+  expect(within(dlg).queryByRole("note", { name: "반복 삭제 경고" })).toBeNull();
+  expect(within(dlg).getByRole("button", { name: "추가" })).toBeEnabled();
+});

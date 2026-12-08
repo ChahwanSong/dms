@@ -22,6 +22,8 @@ export interface BatchScheduleBatch {
   name: string | null; operation: string; status: string; item_count: number | null;
   requester_id?: string | null;
   auto_confirm?: boolean; auto_confirm_by?: string | null;
+  // 미리보기 생략(2026-12-08 -- 서버 스케줄 요약 SQL 의 skip_preview_by). 부재 = 꺼짐(옛 서버).
+  skip_preview?: boolean; skip_preview_by?: string | null;
   options?: Record<string, unknown> | null;
   // 대상 스토리지(첫 항목 payload — 서버가 모양 투영). null = 모름.
   storage?: string | null; source_storage?: string | null; destination_storage?: string | null;

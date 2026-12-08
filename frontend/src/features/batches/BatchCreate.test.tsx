@@ -1316,6 +1316,192 @@ test("rm: 자동 실행을 껐다 켜거나 연산을 바꿨다 오면 동의를
   expectNextBlocked();
 });
 
+// ---- 미리보기 생략(2026-12-08 사용자 요청 「미리보기도 skip 하는 기능」 -- 「미리보기 후 자동 실행」의 자식 토글) ------------------
+// 설계 §7-1·§7-2: 자식 토글 「미리보기도 건너뛰기」는 부모가 켜졌고 sync·rm 일 때만 보인다. 바디는 켰을 때만 키를 싣는다(skip_preview·
+// acknowledge_skip_preview). 파괴적(rm·delete sync)이면 빨간 상자 하나·체크 하나로 동의를 받는다(rm 은 그 체크가 두 동의를 다 싣는다).
+const SKIP = "미리보기도 건너뛰기";
+const AUTO = "미리보기 후 자동 실행";
+const stepperValue = () =>
+  within(screen.getByRole("navigation", { name: "진행 단계" })).getByRole("button", { name: /^옵션·실행 제어/ }).getAttribute("title");
+
+test("미리보기 생략: 자식 토글은 부모(자동 실행)가 켜졌을 때만 보이고, 부모를 끄면 함께 꺼진다 -- scan 엔 둘 다 없다", async () => {
+  renderPage();
+  await fillScan();
+  await toControls();
+  expect(screen.queryByLabelText(SKIP)).toBeNull();                         // scan
+  await goStep("작업 종류");
+  await chooseOperation("sync");
+  await toStorage();
+  await pickStorage("소스 스토리지", "s1");
+  await pickStorage("목적지 스토리지", "s2");
+  await toItems();
+  await userEvent.type(screen.getByLabelText("1행 목적지"), "b");
+  await toControls();
+  expect(screen.queryByLabelText(SKIP)).toBeNull();                         // 부모 꺼짐
+  await userEvent.click(screen.getByLabelText(AUTO));
+  const skip = screen.getByLabelText(SKIP);
+  expect(skip).not.toBeChecked();                                           // 기본 꺼짐
+  expect(screen.getByText("미리보기도 건너뛰기 — 사전 점검 뒤 곧바로 실행")).toBeInTheDocument();
+  await userEvent.click(skip);
+  expect(stepperValue()).toBe("옵션·실행 제어 — 동시 32 · 미리보기 생략");
+  await userEvent.click(screen.getByLabelText(AUTO));                       // 부모를 끄면
+  expect(screen.queryByLabelText(SKIP)).toBeNull();
+  expect(stepperValue()).toBe("옵션·실행 제어 — 동시 32 · 직접 확인");
+  await userEvent.click(screen.getByLabelText(AUTO));                       // 다시 켜도 자식은 꺼진 채(물려받지 않는다)
+  expect(screen.getByLabelText(SKIP)).not.toBeChecked();
+  expect(stepperValue()).toBe("옵션·실행 제어 — 동시 32 · 자동 실행");
+});
+
+test("미리보기 생략 sync(delete 끔): 동의 없이 켜지고 바디는 {auto_confirm, skip_preview} -- 부모 요약이 「미리보기 없이」로 바뀌고 검토 행·빨간 경고 카드", async () => {
+  renderPage();
+  const captured = captureCreate();
+  await fillSync();
+  await toControls();
+  await userEvent.click(screen.getByLabelText(AUTO));
+  expect(screen.getByText(/확인하는 단계를 건너뜁니다/)).toBeInTheDocument();     // 자식 꺼짐: 부모 전문 그대로
+  await userEvent.click(screen.getByLabelText(SKIP));
+  // 「미리보기는 그대로 돌고」가 거짓이 된다 -- 부모 요약을 바꾸고 전문은 접는다
+  expect(screen.getByText("아래 「미리보기도 건너뛰기」가 켜져 있어 미리보기 없이 실행됩니다.")).toBeInTheDocument();
+  expect(screen.queryByText(/미리보기는 그대로 돌고/)).toBeNull();
+  expect(screen.getByText(/무엇이 바뀔지 실행 전에 볼 수 없고, 실패는 일부를 바꾼 뒤에 날 수 있습니다/)).toBeVisible();
+  expect(screen.queryByRole("note", { name: "미리보기 없는 삭제 경고" })).toBeNull();   // 비파괴 sync 는 동의 없음
+  expectNextOpen();
+  await toReviewStep();
+  expect(summaryRow("실행 확인")).toHaveTextContent("미리보기 없이 — 사전 점검 뒤 곧바로 실행(root)");
+  const card = screen.getByRole("note", { name: "미리보기 생략 경고" });
+  expect(card).toHaveClass("text-bad");
+  expect(card).toHaveTextContent("건너뛰는 것: 미리보기(dry-run) · 「배치 확인」 · 항목별 대상 목록");
+  expect(card).toHaveTextContent("남는 것: 사전 점검 · 실행 직전 재점검 · 경로 겹침 순서");
+  expect(card).toHaveTextContent("실패는 일부를 바꾼 뒤에 날 수 있습니다");
+  expect(card).toHaveTextContent("진행 중에도 배치 화면에서 끌 수 있습니다(이미 실행 중인 항목은 끝까지 돕니다).");
+  await goStep("작업 종류");
+  expect(screen.getByText(/미리보기·「배치 확인」 없이 곧바로 실행됩니다\(미리보기 생략 켜짐\)/)).toBeInTheDocument();
+  expect(screen.queryByText(/미리보기가 끝나면 「배치 확인」 없이 바로 실행됩니다/)).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "검토로 돌아가기" }));
+  await userEvent.click(createButton());
+  await screen.findByRole("heading", { name: "배치 b9" });
+  expect(captured.body.auto_confirm).toBe(true);
+  expect(captured.body.skip_preview).toBe(true);
+  expect("acknowledge_skip_preview" in captured.body).toBe(false);
+  expect("acknowledge_irreversible" in captured.body).toBe(false);
+});
+
+test("미리보기 생략 sync(delete 켬): 빨간 「미리보기 없는 삭제 경고」 + 필수 동의 -- delete 를 바꾸면 동의가 풀리고, 체크하면 acknowledge_skip_preview", async () => {
+  renderPage();
+  const captured = captureCreate();
+  await fillSync();
+  await toControls();
+  await userEvent.click(screen.getByLabelText("delete"));
+  await userEvent.click(screen.getByLabelText(AUTO));
+  await userEvent.click(screen.getByLabelText(SKIP));
+  const warn = screen.getByRole("note", { name: "미리보기 없는 삭제 경고" });
+  expect(warn).toHaveClass("text-bad");
+  expect(warn).toHaveTextContent("미러 삭제(목적지에만 있는 파일 삭제)");
+  const ack = screen.getByLabelText(/되돌릴 수 없다는 것을 이해했습니다/);
+  expect(ack).toHaveAttribute("data-wizard-nudge", "true");
+  expectNextBlocked("미리보기 없이 실행하려면 경고를 읽고 동의를 체크하세요");
+  await userEvent.click(ack);
+  expectNextOpen();
+  await userEvent.click(screen.getByLabelText("delete"));                   // 비파괴로 바꾸면 상자가 사라지고
+  expect(screen.queryByRole("note", { name: "미리보기 없는 삭제 경고" })).toBeNull();
+  await userEvent.click(screen.getByLabelText("delete"));                   // 다시 켜면 동의를 다시 받는다
+  expect(screen.getByLabelText(/되돌릴 수 없다는 것을 이해했습니다/)).not.toBeChecked();
+  expectNextBlocked("미리보기 없이 실행하려면 경고를 읽고 동의를 체크하세요");
+  await userEvent.click(screen.getByLabelText(/되돌릴 수 없다는 것을 이해했습니다/));
+  await toReviewStep();
+  expect(summaryRow("실행 확인").querySelector("dd")).toHaveClass("text-bad");
+  await userEvent.click(createButton());
+  await screen.findByRole("heading", { name: "배치 b9" });
+  expect(captured.body.options.delete).toBe(true);
+  expect(captured.body.auto_confirm).toBe(true);
+  expect(captured.body.skip_preview).toBe(true);
+  expect(captured.body.acknowledge_skip_preview).toBe(true);
+  expect("acknowledge_irreversible" in captured.body).toBe(false);           // sync 에는 rm 동의가 없다
+});
+
+test("미리보기 생략 rm: 「자동 삭제 경고」 대신 「미리보기 없는 삭제 경고」 상자 하나·체크 하나 -- 이유 줄도 하나, 체크하면 두 동의를 싣는다", async () => {
+  const captured = captureCreate();
+  renderPage(RM_POLICIES);
+  await fillRm();
+  await toControls();
+  await userEvent.click(screen.getByLabelText(AUTO));
+  expect(screen.getByRole("note", { name: "자동 삭제 경고" })).toBeInTheDocument();
+  await userEvent.click(screen.getByLabelText(SKIP));
+  expect(screen.queryByRole("note", { name: "자동 삭제 경고" })).toBeNull();          // 대신
+  const warn = screen.getByRole("note", { name: "미리보기 없는 삭제 경고" });
+  expect(warn).toHaveTextContent("사전 점검이 끝나면 미리보기도 사람 확인도 없이 root 권한으로 삭제됩니다 — 되돌릴 수 없습니다");
+  expect(screen.getAllByLabelText(/되돌릴 수 없다는 것을 이해했습니다/)).toHaveLength(1);   // 체크박스는 하나
+  expect(screen.getByLabelText(/되돌릴 수 없다는 것을 이해했습니다/)).toHaveAccessibleName(
+    "미리보기·확인 없이 root 로 삭제되며, 지울 대상을 미리 볼 수 없고 되돌릴 수 없다는 것을 이해했습니다(필수)");
+  expectNextBlocked("미리보기 없이 실행하려면 경고를 읽고 동의를 체크하세요");
+  expect(reasonLine()).not.toHaveTextContent("자동 실행으로 삭제하려면");                // 이유 줄도 하나
+  expect(screen.getByLabelText(SKIP).closest("div.rounded-xl")).toHaveClass("bg-badbg/60");   // 켜면 빨강(danger)
+  await userEvent.click(screen.getByLabelText(/되돌릴 수 없다는 것을 이해했습니다/));
+  await toReviewStep();
+  const row = summaryRow("실행 확인");
+  expect(row).toHaveTextContent("미리보기 없이 — 사전 점검 뒤 확인 없이 삭제(root)");
+  expect(row.querySelector("dd")).toHaveClass("text-bad");
+  expect(screen.getByRole("note", { name: "미리보기 생략 경고" })).toHaveTextContent("항목별 삭제 대상 목록");
+  expect(screen.getByRole("note", { name: "삭제 범위" })).toHaveTextContent("미리보기 생략이 켜져 있습니다");
+  expect(screen.getByText(/미리보기 생략이 켜져 있어 항목마다 사전 점검이 끝나는 즉시 미리보기·「배치 확인」 없이 삭제됩니다/))
+    .toBeInTheDocument();
+  expect(screen.queryByText(/자동 실행이 켜져 있어 항목별 미리보기가 끝나는 즉시/)).toBeNull();
+  await userEvent.click(createButton());
+  await screen.findByRole("heading", { name: "배치 b9" });
+  expect(captured.body.auto_confirm).toBe(true);
+  expect(captured.body.skip_preview).toBe(true);
+  expect(captured.body.acknowledge_irreversible).toBe(true);
+  expect(captured.body.acknowledge_skip_preview).toBe(true);
+});
+
+test("미리보기 생략 rm: 막힌 「다음」은 동의 체크로 포커스(data-wizard-nudge), 자식·부모·연산을 바꾸면 동의를 다시 받는다", async () => {
+  renderPage(RM_POLICIES);
+  await fillRm();
+  await toControls();
+  await userEvent.click(screen.getByLabelText(AUTO));
+  await userEvent.click(screen.getByLabelText(/되돌릴 수 없다는 것을 이해했습니다/));      // 자동 실행 동의
+  await userEvent.click(screen.getByLabelText(SKIP));                                    // 자식을 켜면 그 동의는 풀린다
+  const ack = screen.getByLabelText(/되돌릴 수 없다는 것을 이해했습니다/);
+  expect(ack).not.toBeChecked();
+  await userEvent.click(nextButton());
+  expect(stepHeading()).toHaveTextContent("옵션·실행 제어");
+  expect(ack).toHaveFocus();
+  await userEvent.click(ack);
+  expect(ack).not.toHaveAttribute("data-wizard-nudge");
+  expectNextOpen();
+  await userEvent.click(screen.getByLabelText(SKIP));                                    // 자식을 끄면 자동 삭제 동의를 다시
+  expect(screen.getByLabelText(/되돌릴 수 없다는 것을 이해했습니다/)).not.toBeChecked();
+  expectNextBlocked("자동 실행으로 삭제하려면 경고를 읽고 동의를 체크하세요");
+  await userEvent.click(screen.getByLabelText(SKIP));
+  await userEvent.click(screen.getByLabelText(/되돌릴 수 없다는 것을 이해했습니다/));
+  await goStep("작업 종류");
+  await chooseOperation("sync");
+  await chooseOperation("rm");                                                           // rm 으로 들어오면 둘 다 꺼진 채
+  await goStep("옵션·실행 제어");
+  expect(screen.getByLabelText(AUTO)).not.toBeChecked();
+  expect(screen.queryByLabelText(SKIP)).toBeNull();
+  await userEvent.click(screen.getByLabelText(AUTO));
+  expect(screen.getByLabelText(SKIP)).not.toBeChecked();
+});
+
+test("미리보기 생략을 켠 뒤 scan 으로 바꾸면 skip_preview·동의를 싣지 않는다", async () => {
+  renderPage();
+  const captured = captureCreate();
+  await fillSync();
+  await toControls();
+  await userEvent.click(screen.getByLabelText(AUTO));
+  await userEvent.click(screen.getByLabelText(SKIP));
+  await goStep("작업 종류");
+  await chooseOperation("scan");
+  await toStorage();
+  await pickStorage("스토리지", "s1");
+  await toReviewStep();
+  expect(screen.queryByRole("note", { name: "미리보기 생략 경고" })).toBeNull();
+  await userEvent.click(createButton());
+  await screen.findByRole("heading", { name: "배치 b9" });
+  for (const k of ["auto_confirm", "skip_preview", "acknowledge_skip_preview"]) expect(k in captured.body).toBe(false);
+});
+
 test("rm: 재귀 삭제(필수) 해제·stat+lite 는 즉답과 함께 「다음」이 잠긴다(SubmitJob 과 같은 문구)", async () => {
   renderPage(RM_POLICIES);
   await fillRm();
