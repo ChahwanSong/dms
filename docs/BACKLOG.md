@@ -646,10 +646,11 @@ CHANGELOG 「배치 미리보기 생략 — …」. 지금 동작은 `skip_previ
 「배치 재검토·확인 게이트」의 「미리보기 생략」.
 
 - ~~**라이브 실증**~~ — 해소(2026-12-08 d54, CHANGELOG 같은 절 — L0~L8 통과).
-- 📝 **d54 실증 nit 셋**: ① 이벤트 문구 「round N」이 `batch_skip_preview_held` 는 `current_round_seq`, `batch_auto_confirm_held`·`batch_auto_confirmed`
-  는 `preview_round` 라 같은 실행에서 번호가 다르다(`batch_orchestrator.py` — 운영자가 회차를 착각할 수 있음, 이름을 「회차 N」/「미리보기 N차」로 가르거나
-  하나로). ② 보류 상세에 같은 사유 문장이 주황 줄과 파란 상자에 두 번(설계 §7-3 그대로 — 하나로 합치기). ③ 작업 상세 단계 그림 1단계 머리
-  「사전 점검·미리보기 ✓ 완료」가 미리보기를 생략한 잡에도 그대로(안쪽 행엔 「미리보기 생략(배치 설정)」) — 머리를 「사전 점검(미리보기 생략)」으로.
+- ~~**d54 실증 nit 셋**~~ — 해소(2026-12-08 다음 빌드, CHANGELOG 같은 절 「실증 후속」): ① 이벤트 문구 「round N」이 `batch_skip_preview_held` 는
+  `current_round_seq`, `batch_auto_confirm_held`·`batch_auto_confirmed` 는 `preview_round` 라 같은 실행에서 번호가 달랐다 → 「round N」은 늘 회차, 자동 확인
+  문구는 미리보기 차수를 「(preview pass N)」로 따로(`batch_orchestrator._round_label`). ② 보류 상세에 같은 사유 문장이 주황 줄과 파란 상자에 두 번 →
+  생략 보류와 자동 확인 보류가 같은 사유면 한 문장(`BatchDetail` 의 `holdShared`), 다르면 둘 다. ③ 작업 상세 단계 그림 1단계 머리 「사전 점검·미리보기
+  ✓ 완료」가 생략 잡에도 그대로 → 생략 승인 잡은 「사전 점검(미리보기 생략)」·코드 `preflight`·설명 `stage.pre_preview_omitted`(`stageModel.isPreviewOmitted`).
 - 📝 **L6 실증 한계**: 스케줄 지문의 `skip_preview` 키만의 효과(자동 실행이 이미 켜진 생략 꺼진 rm 배치에 무장 → 생략만 켜기)는 라이브로 따로
   보이지 않았다 — 단위 시험(`test_batch_scheduler.py` 골든 해시)이 덮는다. 다시 실증할 때 그 순서로.
 - 📝 **종단 배치 상세는 다시 읽지 않는다**(기존 동작 — `useBatches` 의 BATCH_TERMINAL 이면 refetchInterval false): 열린 화면이 다른 경로의 :rescan·스케줄
