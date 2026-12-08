@@ -183,6 +183,17 @@ _TRANSITION_LOST: dict[str, tuple] = {}
 _TRANSITION_LOST_LIMIT = 3
 
 
+def _round_label(repos, batch) -> str:
+    """자동 확인 이벤트 문구의 회차 표기(2026-12-08 d54 실증 nit ①). 배치에는 카운터가 둘이라 문구에서 이름으로 가른다:
+    「round N」 = 회차(BatchesRepository.current_round_seq = MAX(batch_rounds.round_seq), 생성 회차 0 -- :rescan·스케줄 회차만
+    올린다), 「preview pass N」 = 미리보기 차수(batches.preview_round -- mark_preview_ready 가 PreviewReady 마다 올리고 확인 CAS 의
+    expected_round 가 이 값). 생략 보류(batch_skip_preview_held)·넘김 CAS(batch_skip_preview_transition_lost)는 회차만 쓴다 -- 예전엔
+    자동 확인 문구가 미리보기 차수를 「round」로 써서 한 실행에 「round 1」(생략 보류)과 「round 2」(자동 확인 보류)가 같이 찍혔다.
+    문구에만 쓴다(이벤트 payload 는 없다). 회차 읽기는 이벤트를 남길 때만이라 틱마다 질의가 늘지 않는다."""
+    return (f"round {repos.batches.current_round_seq(batch['batch_id'])} "
+            f"(preview pass {batch['preview_round']})")
+
+
 def _hold(*, reason_code: str) -> str:
     """보류 사유 코드. 사유 코드 커버리지 추출기는 `reason_code=` 키워드 리터럴만 읽는다 -- 반환 리터럴로만 쓰면 포탈
     문구 목록(reasonCodes.json) 계약 밖으로 샌다."""
@@ -447,7 +458,7 @@ class BatchOrchestrator:
                 _HELD_ROUND[bid] = rnd
                 self._repos.observability.record_event(
                     component="batch-orchestrator", severity="warning", event_type="batch_auto_confirm_held",
-                    message=(f"batch {bid} round {rnd}: auto-confirm held ({hold}) -- "
+                    message=(f"batch {bid} {_round_label(self._repos, batch)}: auto-confirm held ({hold}) -- "
                              f"enabled by {batch.get('auto_confirm_by')}, waiting for a manual batch confirm")[:500])
             return
         # 확인한 미리보기의 대상 수 합계 -- 사람의 확인과 같은 함수·같은 입력(list_items_detail)이라 감사 행 모양이 같다.
@@ -464,8 +475,8 @@ class BatchOrchestrator:
             _HELD_ROUND.pop(bid, None)
             self._repos.observability.record_event(
                 component="batch-orchestrator", severity="info", event_type="batch_auto_confirmed",
-                message=(f"batch {bid} round {rnd}: auto-confirmed {previewed}/{total} previewed items "
-                         f"(enabled by {batch['auto_confirm_by']})")[:500])
+                message=(f"batch {bid} {_round_label(self._repos, batch)}: auto-confirmed {previewed}/{total} "
+                         f"previewed items (enabled by {batch['auto_confirm_by']})")[:500])
         else:
             self._repos.batches.reopen_if_queued(bid)
 
