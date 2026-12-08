@@ -270,6 +270,8 @@ export const REASON_MESSAGES: Record<string, string> = {
   batch_skip_preview_ack_required: "미리보기 없이 삭제(rm·미러 삭제)하려면 「미리보기·확인 없이 되돌릴 수 없음」 동의가 필요합니다 — 화면을 새로고침한 뒤 경고를 읽고 동의 체크를 켜세요",
   skip_preview_without_auto_confirm: "미리보기 생략과 자동 실행을 켠 사람이 맞지 않아 미리보기를 거칩니다 — 「미리보기 생략 끄기」 뒤 실행 설정에서 다시 켜 주세요",
   skip_preview_off: "미리보기 생략이 꺼져 있습니다",
+  // 실행 설정 저장의 읽은 값 대조(2026-12-08 리뷰 — BatchesRepository.update_execution_settings expect): 화면을 연 뒤 자동 실행·생략·옵션이 바뀌었다.
+  batch_settings_changed: "그 사이 이 배치의 자동 실행·미리보기 생략·연산 옵션이 바뀌어 저장하지 않았습니다 — 화면을 새로고침해 지금 설정을 확인한 뒤 다시 저장하세요",
   // 배치 스케줄러(2026-11-16 — batch_scheduler·routes_batch_schedules): 라우트 거부와 회차 결과(건너뜀·놓침·일시정지) 사유.
   // 이름·문구는 dms-ssc 라인과 같다(골라서 cherry-pick) — 요청자 자격만 k8s 문구(낮출 비 root 신원이 없어 자식이 거부된다).
   invalid_batch_schedule: "실행 주기 설정이 올바르지 않습니다 — 매일·매주(요일 1개 이상)·매월(1~31일)·N시간마다(1·2·3·4·6·8·12) 중 하나와 시각(KST)을 다시 고르세요",

@@ -12,7 +12,7 @@ from ..domain import (DataJobState, DomainValidationError, Operation, auto_confi
                       validate_batch_options, validate_owner_username)
 from ..execution import ExecutionError
 from ..privileged import privileged_names
-from ..repositories.batches import DELETING
+from ..repositories.batches import DELETING, SETTINGS_CHANGED
 from ..skip_preview import skip_preview_hold
 from .auth import Identity, audit_actor, require_admin, require_session_admin
 from .cancel import terminate_job
@@ -415,9 +415,19 @@ def patch_batch_execution(batch_id: str, body: BatchExecutionBody, request: Requ
     audit_extra = dict(_auto_confirm_audit(b["operation"]) or {}) if turning_on else {}
     audit_extra.update(_skip_preview_change(b, sent, body, merged_options=merged["options"], actor=identity.actor,
                                             changed=changed))
-    if changed and not repo.update_execution_settings(
-            batch_id, changed, before={k: b[k] for k in changed}, actor=identity.actor,
-            audit_extra=audit_extra or None):
+    if not changed:
+        return repo.get(batch_id)
+    # 위 판정(자동 실행·생략을 켜는 검사, 동의, 파괴적 전환)은 이 요청이 읽은 auto_confirm_by·skip_preview_by·options 위에서 했다
+    # -- 쓰는 순간 그 셋이 그대로인지 저장소가 잠근 행으로 다시 본다(expect). 그 사이 브레이크(:auto-confirm-off·:skip-preview-off)나
+    # 다른 실행 설정 변경이 커밋됐으면 409 batch_settings_changed: 겹친 두 PATCH 가 「자동 실행 NULL·생략만 남음」이나 「동의 없이
+    # 켜진 생략 + delete 켜짐」을 남기지 않게(2026-12-08 리뷰).
+    result = repo.update_execution_settings(
+        batch_id, changed, before={k: b[k] for k in changed}, actor=identity.actor,
+        audit_extra=audit_extra or None,
+        expect={k: b.get(k) for k in ("auto_confirm_by", "skip_preview_by", "options")})
+    if result == SETTINGS_CHANGED:
+        raise HTTPException(status_code=409, detail="batch_settings_changed")
+    if result is not True:
         # 위에서 종단을 봤는데 가드가 0 행 = 그 사이 재실행이 시작됐다(또는 동시 삭제의 극소 창).
         raise HTTPException(status_code=409, detail="batch_settings_locked")
     return repo.get(batch_id)
@@ -433,13 +443,23 @@ def _skip_preview_change(b, sent, body, *, merged_options, actor, changed) -> di
       - 켜짐 → 꺼짐(본문 skip_preview: false, 또는 auto_confirm: false 가 자동 실행을 끔): skip_preview_by = NULL.
       - 켜진 채 유지인데 옵션 변경이 배치를 파괴적으로 만듦(sync delete false → true): acknowledge_skip_preview 가 있어야 한다(422
         batch_skip_preview_ack_required) -- 비파괴 sync 로 켠(동의 없는) 생략이 그대로 root 미러 삭제를 미리보기 없이 돌리지 않게.
-      - 이미 켜진 생략에 true 를 다시 보냄: 변경 없음(파괴적 전환이 없으면 동의를 보지 않는다)."""
+      - 이미 켜진 생략에 true 를 다시 보냄: 변경 없음(파괴적 전환이 없으면 동의를 보지 않는다).
+    「켜짐」은 **지금 유효한** 생략이다 -- skip_preview_by 가 NULL 이 아니고 auto_confirm_by 와 같다(불변식 「같은 사람」, skip_preview
+    모듈). skip_preview_by 만 남은 낡은 행(auto_confirm_by 가 NULL 이거나 다른 사람 -- 롤링 배포·롤백 중 옛 API 파드의 자동 확인 끄기,
+    변조)은 꺼짐으로 다룬다: 본문이 skip_preview: true 면 꺼짐 → 켜짐과 같은 검사·동의를 거치고, 아니면 그 칸을 NULL 로 지운다(감사
+    before·after 에 남는다). 「이미 켜짐」으로 다루면 같은 사람이 자동 실행만 다시 켜는 요청이 생략 동의·감사 없이 그 칸을 되살린다
+    (rm·delete sync 가 미리보기 없이 돈다)."""
     auto_result = sent["auto_confirm"] if "auto_confirm" in sent else b["auto_confirm"]
-    skip_now = b.get("skip_preview_by") is not None
+    skip_by = b.get("skip_preview_by")
+    skip_now = skip_by is not None and b.get("auto_confirm_by") == skip_by
+    stale = skip_by is not None and not skip_now
     want = sent.get("skip_preview")
     if want is True and auto_result is not True:
         raise HTTPException(status_code=422, detail="batch_skip_preview_requires_auto_confirm")
     op = b["operation"]
+    if stale and want is not True:
+        changed["skip_preview_by"] = None
+        return {}
     if want is True and not skip_now:
         owner_changes = b.get("auto_confirm_by") != actor
         extra = _check_skip_preview_enable(op, merged_options, auto_on=auto_result,
@@ -622,11 +642,13 @@ def disable_batch_auto_confirm(batch_id: str, request: Request,
     require_admin 그대로다(항목 삭제·취소와 같은 블록 주석의 규칙). 유지보수 중에도 받는다 -- 취소처럼 멈추는 쪽의
     동작이다. 이미 꺼져 있으면 아무것도 쓰지 않고 지금 배치를 돌려준다(멱등). 이미 확인된 회차(Running)는 되돌리지
     않는다 -- 다음 확인(항목 추가·재실행 뒤)부터 사람이 한다. 미리보기 생략(2026-12-08)도 함께 끈다(생략은 자동 확인의 상위
-    단계 -- 결과는 「직접 확인」; 감사 before·after 에 skip_preview_by 는 켜져 있었을 때만 -- BatchesRepository.disable_auto_confirm)."""
+    단계 -- 결과는 「직접 확인」; 감사 before·after 에 skip_preview_by 는 켜져 있었을 때만 -- BatchesRepository.disable_auto_confirm).
+    「어느 상태에서나」의 예외는 묘비(Deleting -- 배치 단위 백그라운드 삭제)뿐이다: 409 batch_deleting(_reject_frozen + 저장소 원자
+    가드 -- 지워질 배치에 칸·감사 행을 쓰지 않는다). 브레이크라 취소 중(Cancelling)은 받는다."""
     repo = request.app.state.repos.batches
-    if repo.get(batch_id) is None:
-        raise HTTPException(status_code=404, detail="batch_not_found")
-    repo.disable_auto_confirm(batch_id, actor=identity.actor)
+    _reject_frozen(_get_batch_or_404(request, batch_id), cancelling=False)
+    if repo.disable_auto_confirm(batch_id, actor=identity.actor) == DELETING:
+        raise HTTPException(status_code=409, detail="batch_deleting")      # 읽은 뒤 묘비가 섰다
     b = repo.get(batch_id)
     if b is None:
         raise HTTPException(status_code=404, detail="batch_not_found")
@@ -642,11 +664,12 @@ def disable_batch_skip_preview(batch_id: str, request: Request,
     끈 뒤: 이미 Executing 인 자식은 끝까지 돈다. Preflight 를 마치는 자식은 stepper 의 원자 승인(batches FOR SHARE 아래 CAS)이 0 행이라
     미리보기로 물러서고, Queued 항목은 orchestrator 가 Previewing 으로 되돌려 미리보기 → 자동 확인 경로로 보낸다. 자동 확인 없이
     생략 칸만 남은 행(변조·옛 행 -- 보류 skip_preview_without_auto_confirm)도 이 라우트가 지운다. 감사 batch/skip_preview_off
-    (actor = audit_actor -- 공유 토큰이면 출처 표시)."""
+    (actor = audit_actor -- 공유 토큰이면 출처 표시). 「어느 상태에서나」의 예외는 묘비(Deleting)뿐이다: 409 batch_deleting
+    (:auto-confirm-off 와 같다 -- _reject_frozen + 저장소 원자 가드). 취소 중(Cancelling)은 받는다."""
     repo = request.app.state.repos.batches
-    if repo.get(batch_id) is None:
-        raise HTTPException(status_code=404, detail="batch_not_found")
-    repo.disable_skip_preview(batch_id, actor=audit_actor(identity))
+    _reject_frozen(_get_batch_or_404(request, batch_id), cancelling=False)
+    if repo.disable_skip_preview(batch_id, actor=audit_actor(identity)) == DELETING:
+        raise HTTPException(status_code=409, detail="batch_deleting")      # 읽은 뒤 묘비가 섰다
     b = repo.get(batch_id)
     if b is None:
         raise HTTPException(status_code=404, detail="batch_not_found")
@@ -703,8 +726,9 @@ def _reject_frozen(b, *, cancelling: bool = True) -> None:
       굴리지 않는 상태라 그 항목은 영영 돌지 않고, 배치도 Cancelled 로 넘어가지 못한다(남은 Queued). 취소가 끝난(Cancelled) 뒤에는
       종전대로 재활성화가 된다. 그 사이 경합으로 끼어든 Queued 는 컨트롤러 그물이 다시 막는다. cancelling=False 면 보지 않는다.
     - 삭제 중(Deleting, 2026-11-19 -- 백그라운드 배치 단위 삭제의 묘비): 모든 변경(항목 추가·수정·삭제·교체·재실행·메타·실행
-      설정·자동 확인·rescan·기록 삭제)이 409 batch_deleting -- 되돌릴 수 없는 삭제가 진행 중이다(끝나면 배치가 사라진다). 라우트가
-      읽은 뒤 묘비가 서는 경합은 저장소 원자 가드(sentinel DELETING·0행)가 같은 사유로 접는다."""
+      설정·자동 확인·미리보기 생략(브레이크 둘 포함)·rescan·기록 삭제)이 409 batch_deleting -- 되돌릴 수 없는 삭제가 진행
+      중이다(끝나면 배치가 사라진다). 라우트가 읽은 뒤 묘비가 서는 경합은 저장소 원자 가드(sentinel DELETING·0행)가 같은 사유로
+      접는다."""
     if b["status"] == DELETING:
         raise HTTPException(status_code=409, detail="batch_deleting")
     if cancelling and b["status"] == "Cancelling":

@@ -337,6 +337,115 @@ def test_execution_settings_making_a_skip_batch_destructive_needs_the_consent(db
     assert _patch(client, plain, {"options": {"delete": True}}).status_code == 200
 
 
+def test_execution_settings_stale_skip_column_is_cleared_not_revived_when_auto_comes_back(db):
+    # 2026-12-08 리뷰: skip_preview_by 만 남은 낡은 행(auto_confirm_by NULL -- 롤링 배포 중 옛 파드의 자동 확인 끄기·겹친 PATCH)을
+    # 「이미 켜진 생략」으로 보면, 같은 사람이 자동 실행만 다시 켜는 요청이 생략 동의·감사 없이 rm·delete sync 의 생략을 되살린다.
+    # 유효한 생략 = skip_preview_by == auto_confirm_by -- 아니면 꺼짐으로 다루고, 본문이 생략을 켜지 않으면 그 칸을 지운다.
+    client = TestClient(_app(db))
+    repos = client.app.state.repos
+    rm = _batch(repos, op="rm", auto_by=None, skip_by="ops")
+    dsync = _batch(repos, auto_by=None, skip_by="ops", options={"delete": True})
+    _login(client, "ops")
+    r = _patch(client, rm, {"auto_confirm": True, "acknowledge_irreversible": True})
+    assert r.status_code == 200, r.text
+    assert (r.json()["auto_confirm_by"], r.json()["skip_preview_by"], r.json()["skip_preview"]) == ("ops", None, False)
+    r = _patch(client, dsync, {"auto_confirm": True})
+    assert r.status_code == 200 and (r.json()["auto_confirm_by"], r.json()["skip_preview_by"]) == ("ops", None)
+    rows = {a["target_key"]: a for a in _audit(db, "execution_settings")}
+    # 지운 칸은 감사 before·after 에 남는다(생략이 다시 켜졌다는 거짓 기록도, 말없이 사라진 칸도 없다)
+    assert json.loads(rows[rm]["before_state"]) == {"auto_confirm_by": None, "skip_preview_by": "ops"}
+    assert json.loads(rows[rm]["after_state"]) == {"auto_confirm_by": "ops", "skip_preview_by": None,
+                                                   "acknowledged_irreversible": True}
+    assert json.loads(rows[dsync]["after_state"]) == {"auto_confirm_by": "ops", "skip_preview_by": None}
+
+
+def test_execution_settings_stale_skip_column_turned_on_again_goes_through_the_consents(db):
+    # 낡은 칸 위에 생략을 다시 켜는 본문은 꺼짐 → 켜짐과 같다 -- rm 은 두 동의, 감사 행에 받은 동의가 남는다.
+    client = TestClient(_app(db))
+    repos = client.app.state.repos
+    bid = _batch(repos, op="rm", auto_by=None, skip_by="ops")
+    _login(client, "ops")
+    r = _patch(client, bid, {"auto_confirm": True, "skip_preview": True, "acknowledge_irreversible": True})
+    assert r.status_code == 422 and r.json()["detail"] == "batch_skip_preview_ack_required"
+    assert (repos.batches.get(bid)["auto_confirm_by"], repos.batches.get(bid)["skip_preview_by"]) == (None, "ops")
+    r = _patch(client, bid, {"auto_confirm": True, "skip_preview": True, "acknowledge_irreversible": True,
+                             "acknowledge_skip_preview": True})
+    assert r.status_code == 200 and (r.json()["auto_confirm_by"], r.json()["skip_preview_by"]) == ("ops", "ops")
+    [a] = _audit(db, "execution_settings")
+    assert json.loads(a["after_state"]) == {"auto_confirm_by": "ops", "skip_preview_by": "ops",
+                                            "acknowledged_irreversible": True, "acknowledged_skip_preview": True}
+
+
+def test_execution_settings_stale_skip_owned_by_someone_else_is_cleared_by_any_settings_change(db):
+    # 두 칸이 다른 사람(ops2 의 자동 실행, ops 의 생략 칸)이면 생략은 보류 중(skip_preview_without_auto_confirm)이다 -- 다른 설정만
+    # 바꾸는 요청도 그 칸을 지운다(줄이기만 한다). 「이미 켜짐」으로 보고 파괴적 전환 동의를 묻지도 않는다.
+    client = TestClient(_app(db))
+    repos = client.app.state.repos
+    _account(repos, "ops2")
+    bid = _batch(repos, auto_by="ops2", skip_by="ops", options={"delete": False})
+    _login(client, "ops")
+    r = _patch(client, bid, {"options": {"delete": True}})
+    assert r.status_code == 200, r.text
+    assert (r.json()["auto_confirm_by"], r.json()["skip_preview_by"], r.json()["options"]) == \
+        ("ops2", None, {"delete": True})
+    [a] = _audit(db, "execution_settings")
+    assert json.loads(a["before_state"]) == {"options": {"delete": False}, "skip_preview_by": "ops"}
+    assert json.loads(a["after_state"]) == {"options": {"delete": True}, "skip_preview_by": None}
+
+
+def _interleave(monkeypatch, repos, between):
+    """라우트가 배치를 읽은 뒤 · 저장소가 쓰기 전에 다른 쓰기(between)가 커밋된 경합을 재현한다."""
+    real = repos.batches.update_execution_settings
+
+    def wrapped(*a, **kw):
+        between()
+        return real(*a, **kw)
+    monkeypatch.setattr(repos.batches, "update_execution_settings", wrapped)
+
+
+def test_execution_settings_write_rechecks_what_it_read_against_a_brake(db, monkeypatch):
+    # 겹친 「생략 켜기」와 「자동 실행 끄기」(:auto-confirm-off -- 어느 상태에서나): 상태 가드만으론 자동 실행 NULL·생략만 남는다.
+    client = TestClient(_app(db))
+    repos = client.app.state.repos
+    bid = _batch(repos, auto_by="ops", skip_by=None)
+    _login(client, "ops")
+    _interleave(monkeypatch, repos, lambda: repos.batches.disable_auto_confirm(bid, actor="ops2"))
+    r = _patch(client, bid, {"skip_preview": True})
+    assert r.status_code == 409 and r.json()["detail"] == "batch_settings_changed"
+    assert (repos.batches.get(bid)["auto_confirm_by"], repos.batches.get(bid)["skip_preview_by"]) == (None, None)
+    assert _audit(db, "execution_settings") == []
+
+
+def test_execution_settings_write_rechecks_the_options_it_judged(db, monkeypatch):
+    # 겹친 「delete 켜기」와 비파괴 sync 의 「생략 켜기」: 각자 읽은 옵션으로는 동의가 필요 없어 보였다 -- 뒤에 쓰는 쪽이 409.
+    client = TestClient(_app(db))
+    repos = client.app.state.repos
+    bid = _batch(repos, auto_by="ops", skip_by=None, options={"delete": False})
+    _login(client, "ops")
+    real = repos.batches.update_execution_settings          # 겹친 쪽은 감싸기 전 원본으로 쓴다
+    _interleave(monkeypatch, repos, lambda: real(bid, {"options": {"delete": True}},
+                                                 before={"options": {"delete": False}}, actor="ops2"))
+    r = _patch(client, bid, {"skip_preview": True})
+    assert r.status_code == 409 and r.json()["detail"] == "batch_settings_changed"
+    assert (repos.batches.get(bid)["skip_preview_by"], repos.batches.get(bid)["options"]) == (None, {"delete": True})
+
+
+def test_update_execution_settings_expect_contract(db):
+    repos = Repositories(db)
+    bid = _batch(repos, auto_by="ops", skip_by="ops", options={"delete": False})
+    bt = repos.batches
+    same = {"auto_confirm_by": "ops", "skip_preview_by": "ops", "options": {"delete": False}}
+    assert bt.update_execution_settings(bid, {"max_concurrency": 3}, before={"max_concurrency": 2}, actor="a",
+                                        expect=same) is True
+    for key, other in (("auto_confirm_by", None), ("skip_preview_by", "ops2"), ("options", {"delete": True})):
+        assert bt.update_execution_settings(bid, {"max_concurrency": 4}, before={"max_concurrency": 3}, actor="a",
+                                            expect={**same, key: other}) == "settings_changed"
+    assert bt.get(bid)["max_concurrency"] == 3 and len(_audit(db, "execution_settings")) == 1
+    with pytest.raises(ValueError):
+        bt.update_execution_settings(bid, {"max_concurrency": 4}, before={}, actor="a", expect={"priority": "mid"})
+    assert bt.update_execution_settings("nope", {"max_concurrency": 4}, before={}, actor="a", expect=same) is False
+
+
 # --- 2) 브레이크 -----------------------------------------------------------------------------------------------------
 
 def test_skip_preview_off_works_in_any_state_is_idempotent_and_audited(db):
@@ -387,6 +496,49 @@ def test_auto_confirm_off_turns_both_off_and_adds_the_skip_key_only_when_it_was_
     # 생략이 꺼진 배치는 이 기능 전과 바이트 단위로 같은 모양(test_batch_auto_confirm 의 골든)
     assert json.loads(rows[plain]["before_state"]) == {"auto_confirm_by": "ops"}
     assert json.loads(rows[plain]["after_state"]) == {"auto_confirm_by": None}
+
+
+@pytest.mark.parametrize("brake", ["skip-preview-off", "auto-confirm-off"])
+def test_brakes_fold_a_tombstone_raised_after_the_route_read_into_batch_deleting(db, monkeypatch, brake):
+    # 「어느 상태에서나」의 예외는 묘비(Deleting) 하나 -- 라우트가 읽은 뒤 묘비가 서도 저장소가 같은 사유로 접는다(쓰지 않는다).
+    client = TestClient(_app(db))
+    repos = client.app.state.repos
+    _account(repos)
+    method = {"skip-preview-off": "disable_skip_preview", "auto-confirm-off": "disable_auto_confirm"}[brake]
+    tomb = "UPDATE batches SET status = 'Deleting' WHERE batch_id = :b"
+    # ① 라우트가 읽은 뒤 · 저장소가 읽기 전
+    bid = _batch(repos, status="Running")
+    real = getattr(repos.batches, method)
+
+    def raised_first(batch_id, **kw):
+        db.execute(tomb, {"b": batch_id})
+        return real(batch_id, **kw)
+    monkeypatch.setattr(repos.batches, method, raised_first)
+    r = client.post(f"/api/admin/batches/{bid}:{brake}", headers=TOKEN)
+    assert (r.status_code, r.json().get("detail")) == (409, "batch_deleting"), r.text
+    monkeypatch.undo()
+    # ② 저장소가 읽은 뒤 · UPDATE 전(원자 가드 0 행 → 다시 읽어 sentinel)
+    bid2 = _batch(repos, status="Running")
+    real_q = db.query_one
+    seen = {"n": 0}
+
+    def stale_read(sql, params=None):
+        row = real_q(sql, params)
+        if row is not None and "status" in row and params == {"b": bid2} and seen["n"] == 0:
+            seen["n"] += 1
+            db.execute(tomb, {"b": bid2})
+            row = {**row, "status": "Running"}
+        return row
+    monkeypatch.setattr(db, "query_one", stale_read)
+    assert getattr(repos.batches, method)(bid2, actor="ops") == "Deleting"
+    monkeypatch.undo()
+    for b in (bid, bid2):
+        got = repos.batches.get(b)
+        assert (got["status"], got["auto_confirm_by"], got["skip_preview_by"]) == ("Deleting", "ops", "ops")
+    assert _audit(db, "skip_preview_off") == [] and _audit(db, "auto_confirm_off") == []
+    # 취소 중(Cancelling)은 브레이크라 받는다
+    c = _batch(repos, status="Cancelling")
+    assert client.post(f"/api/admin/batches/{c}:{brake}", headers=TOKEN).status_code == 200
 
 
 # --- 3) 상세 GET ------------------------------------------------------------------------------------------------------

@@ -539,7 +539,9 @@ def test_routes_refuse_deleting_batches(client, db, session_admin):
              ("delete", f"{b}/items/0", None), ("put", f"{b}/items", {"items": [{"storage": "s1", "target": "z"}]}),
              ("post", f"{b}/items:rerun", {"seqs": [0]}), ("post", f"{b}:rerun-failed", None),
              ("patch", b, {"name": "x"}), ("patch", f"{b}/execution", {"max_concurrency": 2}),
-             ("post", f"{b}:rescan", None), ("delete", b, None)]
+             ("post", f"{b}:rescan", None),
+             # 브레이크 둘(2026-12-08 리뷰): 「어느 상태에서나」의 예외 -- 지워질 배치에 칸·감사 행을 쓰지 않는다.
+             ("post", f"{b}:skip-preview-off", None), ("post", f"{b}:auto-confirm-off", None), ("delete", b, None)]
     for method, url, body in calls:
         r = getattr(client, method)(url, **({"json": body} if body is not None else {}))
         assert (r.status_code, r.json().get("detail")) == (409, "batch_deleting"), (method, url, r.text)
@@ -563,6 +565,12 @@ def test_repository_atomic_guards(repos, db):
     assert bt.update_meta(bid, name="x") == 0
     assert bt.delete(bid, actor="o") is False
     assert bt.rescan_if_terminal(bid, actor="o") is None
+    # 브레이크(2026-12-08 리뷰) -- 켜진 칸이 있어도 묘비 뒤엔 쓰지 않는다(sentinel, 감사 행 없음)
+    repos.db.execute("UPDATE batches SET auto_confirm_by = 'o', skip_preview_by = 'o' WHERE batch_id = :b", {"b": bid})
+    assert bt.disable_skip_preview(bid, actor="o") == "Deleting"
+    assert bt.disable_auto_confirm(bid, actor="o") == "Deleting"
+    assert (bt.get(bid)["auto_confirm_by"], bt.get(bid)["skip_preview_by"]) == ("o", "o")
+    assert repos.db.query("SELECT 1 FROM audit_log WHERE operation IN ('skip_preview_off', 'auto_confirm_off')") == []
     from dms.domain import DomainValidationError
     with pytest.raises(DomainValidationError) as e:
         repos.batch_schedules.create(batch_id=bid, kind="daily", spec={"hour": 1, "minute": 0}, enabled=False,
