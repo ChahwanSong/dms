@@ -163,8 +163,8 @@ export function DeleteRequestsDialog({ rows, batches = [], disabled, del, onDele
   // (「0개 삭제됨 · N개 제외」 -- 이미 지워짐)을 보였다(2026-10-09 검증 지적). 동기 ref 로 창 하나에 POST 하나.
   const sending = useRef(false);
   const succeeded = useRef(false);
-  // 닫힐 때 **전체 실패** 오류만 비운다(ConfirmDialog 관례: 「닫기」는 setOpen(false) 를 직접 불러 Radix 가
-  // onOpenChange 를 발화하지 않으므로 effect 로). 성공 결과는 지우지 않는다 -- 툴바의 「N개 삭제됨」이 그 데이터다.
+  // 닫힐 때 **전체 실패** 오류만 비운다(ConfirmDialog 와 같은 관례 -- 닫는 길이 여럿이라(「닫기」·Esc·바깥 클릭) open 을 보는
+  // effect 한 곳에서). 성공 결과는 지우지 않는다 -- 툴바의 「N개 삭제됨」이 그 데이터다.
   useEffect(() => { if (!open && del.isError) del.reset(); }, [open]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   const onOpenChange = (o: boolean) => {

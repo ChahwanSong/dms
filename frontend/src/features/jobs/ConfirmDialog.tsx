@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { TriangleAlert } from "lucide-react";
 import type { DataJob } from "../../lib/types";
 import { useConfirmJob } from "./useJobs";
@@ -68,21 +68,25 @@ export function confirmWarnings(job: PreviewJob & Partial<Pick<DataJob, "options
 // resultOwner(2026-10-26): sync 의 결과 소유 한 줄 -- 요청 상세 「목적지 소유」와 같은 값(requestSpec.ownership: 목적지 스토리지
 // 기본 소유자 | 운영자가 고른 PV 루트 소유자(잰 값) | chown 지정값 | 옛 행 문구). 컨펌은 실행 승인이라 「결과가 누구 소유가 되나」를
 // 승인하는 자리에서 보인다. 모르면(null·생략) 줄을 그리지 않는다(지어내지 않는다).
-export function ConfirmDialog({ job, resultOwner = null }: { job: DataJob; resultOwner?: string | null }) {
-  const [open, setOpen] = useState(false);
+//
+// 트리거가 없는 제어형 창이다(2026-12-09): 여닫기는 요청 상세의 한 자리(confirmHost.ConfirmHostProvider)가 하고, 여는 버튼은
+// 「컨펌하기」(confirmHost.ConfirmButton -- 배너 또는 관문 줄)다. 창을 트리거와 떼어야 트리거가 옮겨 가도(배너 초점 변경) 열린
+// 창이 사라지지 않는다(리뷰 N5).
+export function ConfirmDialog({ job, open, onOpenChange, onCloseAutoFocus, resultOwner = null }: {
+  job: DataJob; open: boolean; onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: (e: Event) => void; resultOwner?: string | null;
+}) {
   const confirm = useConfirmJob(job.request_id);
-  // 닫힐 때마다 에러를 비운다. onOpenChange만으로는 부족하다 — "닫기"는 setOpen(false)를
-  // 직접 부르고 Radix는 그 경우 onOpenChange를 발화하지 않아 낡은 지문 만료·변경 409가
-  // 재오픈 시 남는다(StoragesList DeleteButton 선례와 같은 처방).
+  // 닫힐 때마다 에러를 비운다 -- 다시 열었을 때 낡은 지문 만료·변경 409 가 남지 않게(StoragesList DeleteButton 선례와 같은 처방).
+  // 지금 호스트는 닫으면 창을 내리므로(언마운트) 상태도 함께 사라지지만, 열린 채 남는 호출측이 생겨도 같게 둔다.
   useEffect(() => { if (!open) confirm.reset(); }, [open]);
   const warnings = confirmWarnings(job);
   // 문구(사용자 결정 2026-09-17): "미리보기 확인" 은 "미리보기를 열어 본다" 로 읽혀
-  // 애매했다 — 이 버튼은 dry-run 결과를 보고 **실행을 승인**하는 행위라 "작업 컨펌".
+  // 애매했다 — 이 창은 dry-run 결과를 보고 **실행을 승인**하는 자리라 제목이 "작업 컨펌"(여는 버튼은 「컨펌하기」, 2026-12-09).
   // 본문 글자색은 ink/70(흰 4.94:1, AA). text-muted(#888, 3.54:1)는 장식 전용이다(요청 상세 스펙 §9) -- 이 창은
   // 컨펌하는 유일한 자리라 안내·지문·만료는 읽혀야 하는 글자다(2026-10-08 리뷰 3차, 스펙의 「무변경」 예외).
   return (
-    <Dialog open={open} onOpenChange={setOpen} title={`${job.operation} 작업 컨펌`}
-            trigger={<Button>작업 컨펌</Button>}>
+    <Dialog open={open} onOpenChange={onOpenChange} title={`${job.operation} 작업 컨펌`} onCloseAutoFocus={onCloseAutoFocus}>
       <div className="space-y-2 text-sm">
         <p className="text-ink/70">
           미리보기(dry-run)가 끝났습니다. 아래 결과를 확인하고 컨펌하면 실제 실행이 시작됩니다.
@@ -109,11 +113,11 @@ export function ConfirmDialog({ job, resultOwner = null }: { job: DataJob; resul
         <p className="text-ink/70">만료: {kstStampOrDash(job.preview_expires_at)}</p>
         {confirm.isError && <p className="text-bad">{(confirm.error as ApiError).message}</p>}
         <div className="flex justify-end gap-2 pt-2">
-          <Button variant="ghost" onClick={() => setOpen(false)}>닫기</Button>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>닫기</Button>
           <Button disabled={confirm.isPending || !job.preview_fingerprint}
                   onClick={() => confirm.mutate(
                     { jobId: job.job_id, fingerprint: job.preview_fingerprint! },
-                    { onSuccess: () => setOpen(false) })}>컨펌</Button>
+                    { onSuccess: () => onOpenChange(false) })}>컨펌</Button>
         </div>
       </div>
     </Dialog>

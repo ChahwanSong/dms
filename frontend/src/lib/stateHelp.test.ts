@@ -21,7 +21,7 @@ test("모르는 상태는 null(설명을 지어내지 않는다), 배치 자식�
   expect(requestStateHelp("Weird")).toBeNull();
   expect(jobStateHelp("Weird")).toBeNull();
   expect(batchStateHelp("Weird")).toBeNull();
-  expect(jobStateHelp("ConfirmPending")).toMatch(/「작업 컨펌」/);
+  expect(jobStateHelp("ConfirmPending")).toMatch(/「컨펌하기」/);
   expect(jobStateHelp("ConfirmPending", { batchChild: true })).toMatch(/「배치 확인」/);
   expect(jobStateHelp("Executing", { batchChild: true })).toBe(jobStateHelp("Executing"));   // 나머지는 같다
 });

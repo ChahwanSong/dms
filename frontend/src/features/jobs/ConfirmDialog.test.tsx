@@ -4,7 +4,8 @@ import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
 import { setupServer } from "msw/node";
 import { http, HttpResponse } from "msw";
 import { beforeAll, afterAll, afterEach, test, expect } from "vitest";
-import { ConfirmDialog, confirmWarnings, previewSummaryText } from "./ConfirmDialog";
+import { confirmWarnings, previewSummaryText } from "./ConfirmDialog";
+import { ConfirmButton, ConfirmHostProvider } from "./confirmHost";
 
 const server = setupServer();
 beforeAll(() => server.listen());
@@ -22,16 +23,24 @@ function wrap(ui: React.ReactNode) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
 }
+// 컨펌 창은 트리거가 없는 제어형이다(2026-12-09) -- 요청 상세와 같은 길(호스트 + 「컨펌하기」)로 연다.
+function Confirm({ job: j, resultOwner }: { job: any; resultOwner?: string | null }) {
+  return (
+    <ConfirmHostProvider jobs={[j]} batchChild={false} resultOwner={resultOwner ?? null}>
+      <ConfirmButton jobId={j.job_id} />
+    </ConfirmHostProvider>
+  );
+}
 
-test("버튼·제목은 '작업 컨펌'이고 미리보기 요약(개수·크기)과 지문을 보여준 뒤 지문을 POST 한다", async () => {
+test("「컨펌하기」가 「sync 작업 컨펌」 창을 열고 미리보기 요약(개수·크기)과 지문을 보여준 뒤 지문을 POST 한다", async () => {
   let body: any = null;
   server.use(http.post("/api/user/jobs/j1:confirm", async ({ request }) => {
     body = await request.json();
     return HttpResponse.json({ state: "Executing" });
   }));
-  wrap(<ConfirmDialog job={job as any} />);
+  wrap(<Confirm job={job} />);
   expect(screen.queryByRole("button", { name: "미리보기 확인" })).toBeNull();
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   expect(await screen.findByText("sync 작업 컨펌")).toBeInTheDocument();
   expect(screen.getByText(/abc123/)).toBeInTheDocument();
   // 도구를 모르는 옛 잡(3키 요약) -- 뜻을 단정하지 않는 중립 라벨(「복사 대상」은 nsync 의 삭제까지 섞어 불렀다, 괴리 [1])
@@ -66,8 +75,8 @@ test("요약 문구: null(모름)과 0 을 구분하고, 요약이 없는 옛 �
 test("shows error message on fingerprint mismatch", async () => {
   server.use(http.post("/api/user/jobs/j1:confirm",
     () => HttpResponse.json({ detail: "fingerprint_mismatch" }, { status: 409 })));
-  wrap(<ConfirmDialog job={job as any} />);
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  wrap(<Confirm job={job} />);
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   await userEvent.click(screen.getByRole("button", { name: "컨펌" }));
   expect(await screen.findByText("미리보기가 변경되었습니다. 다시 확인해 주세요")).toBeInTheDocument();
 });
@@ -78,20 +87,20 @@ test("닫았다 다시 열면 이전 확인 오류가 남지 않는다", async (
   // 혼동된다(StoragesList DeleteButton 의 useEffect reset 선례와 같은 처방).
   server.use(http.post("/api/user/jobs/j1:confirm",
     () => HttpResponse.json({ detail: "fingerprint_mismatch" }, { status: 409 })));
-  wrap(<ConfirmDialog job={job as any} />);
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  wrap(<Confirm job={job} />);
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   await userEvent.click(screen.getByRole("button", { name: "컨펌" }));
   expect(await screen.findByText("미리보기가 변경되었습니다. 다시 확인해 주세요")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "닫기" }));
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   expect(await screen.findByText(/abc123/)).toBeInTheDocument(); // 재오픈이 실제로 됐다
   expect(screen.queryByText("미리보기가 변경되었습니다. 다시 확인해 주세요")).toBeNull();
 });
 
 test("rm job shows rm-specific dialog title", async () => {
   const rmJob = { ...job, operation: "rm" };
-  wrap(<ConfirmDialog job={rmJob as any} />);
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  wrap(<Confirm job={rmJob} />);
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   expect(await screen.findByText("rm 작업 컨펌")).toBeInTheDocument();
 });
 
@@ -100,22 +109,22 @@ test("rm job shows rm-specific dialog title", async () => {
 test("옛 행의 supplementary_gids 키는 읽지 않는다 -- rm 확인 창에 보조 그룹 삭제 경고가 없다", async () => {
   const old = { worker_pool: { identity: { username: "alice", uid: 10003, gid: 10000, privileged: false,
     supplementary_gids: [10010], supplementary_gids_status: "applied" } } };
-  wrap(<ConfirmDialog job={{ ...job, operation: "rm", ...old } as any} />);
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  wrap(<Confirm job={{ ...job, operation: "rm", ...old }} />);
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   expect(await screen.findByText("rm 작업 컨펌")).toBeInTheDocument();
   expect(screen.queryByText(/보조 그룹/)).toBeNull();
 });
 
 // ---- 결과 소유 줄(2026-10-26): sync 컨펌은 「결과가 누구 소유가 되나」를 승인하는 자리 -- 요청 상세 「목적지 소유」와 같은 값 ----
 test("sync: 결과 소유를 알면 한 줄로 보이고(0:0 도 실제 값), 모르면(null·생략) 줄을 그리지 않는다", async () => {
-  const view = wrap(<ConfirmDialog job={job as any} resultOwner="목적지 스토리지 기본 소유자 0:0(root)" />);
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  const view = wrap(<Confirm job={job} resultOwner="목적지 스토리지 기본 소유자 0:0(root)" />);
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   const line = await screen.findByText("결과 소유:", { exact: false, selector: "p" });
   expect(line.textContent).toBe("결과 소유: 목적지 스토리지 기본 소유자 0:0(root)");
   view.unmount();
   for (const owner of [null, undefined]) {
-    const v = wrap(<ConfirmDialog job={job as any} resultOwner={owner} />);
-    await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+    const v = wrap(<Confirm job={job} resultOwner={owner} />);
+    await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
     expect(await screen.findByText(/abc123/)).toBeInTheDocument();
     expect(screen.queryByText(/^결과 소유:/)).toBeNull();
     v.unmount();
@@ -123,8 +132,8 @@ test("sync: 결과 소유를 알면 한 줄로 보이고(0:0 도 실제 값), �
 });
 
 test("rm: 결과 소유 줄이 없다(소유를 만드는 연산이 아니다)", async () => {
-  wrap(<ConfirmDialog job={{ ...job, operation: "rm" } as any} resultOwner="목적지 스토리지 기본 소유자 1500:1500" />);
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  wrap(<Confirm job={{ ...job, operation: "rm" }} resultOwner="목적지 스토리지 기본 소유자 1500:1500" />);
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   expect(await screen.findByText("rm 작업 컨펌")).toBeInTheDocument();
   expect(screen.queryByText(/^결과 소유:/)).toBeNull();
 });
@@ -164,8 +173,8 @@ test("요약 문구 v2: nsync 는 「변경 예정」 + 종류별(삭제 포함)
 });
 
 test("컨펌 전 주의: 삭제 예정·타입 교체 실패 예고가 창에 목록으로 보인다(nsync 타입 교체, 삭제 꺼짐)", async () => {
-  wrap(<ConfirmDialog job={{ ...job, tool: "nsync", preview_summary: NSYNC_PREVIEW_TC, options: { delete: false } } as any} />);
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  wrap(<Confirm job={{ ...job, tool: "nsync", preview_summary: NSYNC_PREVIEW_TC, options: { delete: false } }} />);
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   expect(await screen.findByText("변경 예정 3개(복사 2 · 삭제 1) · 복사할 크기 16 B")).toBeInTheDocument();
   const list = screen.getByRole("list", { name: "컨펌 전 주의 사항" });
   expect(Array.from(list.querySelectorAll("li")).map((li) => li.textContent)).toEqual([
@@ -202,9 +211,9 @@ test("confirmWarnings: 특수 파일·소스 읽기 오류·dsync 삭제(수 모
 // dms-k8s: 컨펌 전 주의(d192)와 결과 소유 줄(2026-10-26)이 한 창에 함께 -- 둘 다 승인 근거라 하나가 다른 하나를 가리지 않는다.
 // 읽는 순서는 요약 → 주의 → 결과 소유(무엇이 바뀌나 → 무엇을 조심하나 → 누구 소유가 되나).
 test("k8s: nsync 타입 교체 경고와 결과 소유 줄이 함께 보인다(삭제 꺼짐 → 「교체를 시도합니다」)", async () => {
-  wrap(<ConfirmDialog job={{ ...job, tool: "nsync", preview_summary: NSYNC_PREVIEW_TC, options: { delete: false } } as any}
+  wrap(<Confirm job={{ ...job, tool: "nsync", preview_summary: NSYNC_PREVIEW_TC, options: { delete: false } }}
                       resultOwner="목적지 스토리지 기본 소유자 1500:1500" />);
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   const list = await screen.findByRole("list", { name: "컨펌 전 주의 사항" });
   expect(list.textContent).toContain("교체를 시도합니다");
   const owner = screen.getByText("결과 소유:", { exact: false, selector: "p" });

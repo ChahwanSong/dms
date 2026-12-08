@@ -141,22 +141,64 @@ test("6 미리보기 실패의 result_summary 는 ①의 「미리보기 결과 
   expect(screen.queryByText("returncode")).toBeNull();     // 원 키 타일(실행 결과)로 그리지 않았다
 });
 
-test("7 단건 컨펌 대기: 「작업 컨펌」 버튼은 정확히 1개(관문 줄), 배너 「컨펌하러 가기」는 그 버튼으로 포커스, 「미리보기 결과 보기」는 ①의 제목으로 포커스", async () => {
-  serve({ ...REQ, state: "Planned" }, [{ ...JOB, state: "ConfirmPending", result_summary: null,
-    preview_fingerprint: "sha256:fp", preview_expires_at: "2099-01-01T00:00:00Z",
-    preview_summary: { files: 1204, bytes: 3435973837, returncode: 0 }, phase_refs: { preflight: "a", preview: "b" },
-    transitions: SYNC_OK_TR.slice(0, 4) }]);
+const CP_SINGLE = { ...JOB, state: "ConfirmPending", result_summary: null,
+  preview_fingerprint: "sha256:fp", preview_expires_at: "2099-01-01T00:00:00Z",
+  preview_summary: { files: 1204, bytes: 3435973837, returncode: 0 }, phase_refs: { preflight: "a", preview: "b" },
+  transitions: SYNC_OK_TR.slice(0, 4) };
+
+test("7 단건 컨펌 대기: 컨펌 버튼은 배너 「컨펌하기」 하나(관문 줄·「컨펌하러 가기」 없음) -- 누르면 창이 바로 열리고 닫으면 포커스가 돌아온다, 「미리보기 결과 보기」는 ①의 제목으로 포커스", async () => {
+  // 2026-12-09 사용자 요청: 예전엔 배너 「컨펌하러 가기」 → 관문 줄 「작업 컨펌」 → 창 「컨펌」 세 번이었다.
+  serve({ ...REQ, state: "Planned" }, [CP_SINGLE]);
   renderAt();
   await screen.findByRole("heading", { level: 2, name: "컨펌을 기다리고 있습니다" });
-  const confirmBtns = screen.getAllByRole("button", { name: "작업 컨펌" });
+  const confirmBtns = screen.getAllByRole("button", { name: "컨펌하기" });
   expect(confirmBtns).toHaveLength(1);
-  // 리뷰 N5: 창은 배너가 아니라 잡 카드의 관문 줄에 산다(「데이터 작업」 구획 안)
-  expect(confirmBtns[0].closest('section[aria-labelledby="jobs-h"]')).not.toBeNull();
-  await userEvent.click(screen.getByRole("button", { name: "컨펌하러 가기" }));
+  // 배너에 있다(「데이터 작업」 구획 밖) -- 관문 줄은 상태(유효기간)만 말한다
+  expect(confirmBtns[0].closest('section[aria-labelledby="jobs-h"]')).toBeNull();
+  expect(screen.queryByRole("button", { name: /^(컨펌하러 가기|작업 컨펌)$/ })).toBeNull();
+  expect(screen.getByText(/^작업 컨펌 · 컨펌 대기 — 유효기간 /)).toBeInTheDocument();
+  await userEvent.click(confirmBtns[0]);
+  const dlg = await screen.findByRole("dialog", { name: "sync 작업 컨펌" });
+  expect(within(dlg).getByText(/sha256:fp/)).toBeInTheDocument();
+  await userEvent.click(within(dlg).getByRole("button", { name: "닫기" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   await waitFor(() => expect(confirmBtns[0]).toHaveFocus());
   await userEvent.click(screen.getByRole("button", { name: "미리보기 결과 보기" }));
   await waitFor(() => expect(screen.getByText("미리보기 결과")).toHaveFocus());
   expect(screen.getByText(/^유효기간 2099-01-01 09:00:00 KST · /)).toBeInTheDocument();
+});
+
+test("7b 배너 「컨펌하기」 → 창 「컨펌」이 지문을 POST 하고, 잡이 실행으로 넘어가면 창과 「컨펌하기」가 사라진다", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  let body: unknown = null;
+  let jobs: object[] = [CP_SINGLE];
+  server.use(http.post("/api/user/jobs/j1:confirm", async ({ request }) => {
+    body = await request.json();
+    jobs = [{ ...CP_SINGLE, state: "Executing", transitions: SYNC_OK_TR.slice(0, 5) }];
+    return HttpResponse.json({ state: "Executing" });
+  }));
+  serve({ ...REQ, state: "Planned", transitions: [tr(null, "Pending", 0), tr("Pending", "Planned", 2)] }, () => jobs);
+  renderAt();
+  await userEvent.click(await screen.findByRole("button", { name: "컨펌하기" }));
+  const dlg = await screen.findByRole("dialog", { name: "sync 작업 컨펌" });
+  await userEvent.click(within(dlg).getByRole("button", { name: "컨펌" }));
+  await waitFor(() => expect(body).toEqual({ fingerprint: "sha256:fp" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await act(async () => { await vi.advanceTimersByTimeAsync(2200); });
+  await waitFor(() => expect(screen.queryByRole("button", { name: "컨펌하기" })).toBeNull());
+});
+
+test("7c 다른 곳에서 컨펌·취소돼 잡이 컨펌 대기를 떠나면 열어 둔 창이 닫힌다(낡은 지문으로 컨펌하지 않게)", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  let jobs: object[] = [CP_SINGLE];
+  serve({ ...REQ, state: "Planned", transitions: [tr(null, "Pending", 0), tr("Pending", "Planned", 2)] }, () => jobs);
+  renderAt();
+  await userEvent.click(await screen.findByRole("button", { name: "컨펌하기" }));
+  expect(await screen.findByRole("dialog", { name: "sync 작업 컨펌" })).toBeInTheDocument();
+  jobs = [{ ...CP_SINGLE, state: "Cancelled", transitions: [...SYNC_OK_TR.slice(0, 4), tr("ConfirmPending", "Cancelled", 30)] }];
+  await act(async () => { await vi.advanceTimersByTimeAsync(2200); });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.queryByRole("button", { name: "컨펌하기" })).toBeNull();
 });
 
 test("8 E6 거울: Succeeded 요청 + 잡 2개 = 정확 일치 「Succeeded」 3개, job_id 는 각 1개", async () => {
@@ -381,7 +423,7 @@ test("V1 잡 첫 조회 실패(요청 비종단): 화면이 2초마다 로딩 �
   expect(await screen.findByText("서버 오류가 발생했습니다")).toBeInTheDocument();
 });
 
-test("V2 잡 2개(거부 + 비배치 컨펌 대기): 실패 잡이 배너 초점이어도 「작업 컨펌」 버튼은 정확히 1개(관문 줄)", async () => {
+test("V2 잡 2개(거부 + 비배치 컨펌 대기): 실패 잡이 배너 초점이면 「컨펌하기」는 컨펌 대기 잡의 관문 줄에 정확히 1개", async () => {
   // 리뷰 exp1 이식: 예전엔 초점(실패)의 갈래가 컨펌 소유를 'none' 으로 정해 컨펌 대기 잡을 이 화면에서 컨펌할 수 없었다.
   const failed = { ...JOB, job_id: "jA", state: "Rejected", reason_code: "destination_not_writable", result_summary: null,
     preview_summary: null, phase_refs: { preflight: "pod/a" },
@@ -393,13 +435,18 @@ test("V2 잡 2개(거부 + 비배치 컨펌 대기): 실패 잡이 배너 초점
   serve({ ...REQ, state: "Planned" }, [failed, confirm]);
   renderAt();
   await screen.findByText("jB");
-  expect(screen.getAllByRole("button", { name: "작업 컨펌" })).toHaveLength(1);
+  const btns = screen.getAllByRole("button", { name: "컨펌하기" });
+  expect(btns).toHaveLength(1);
+  expect(btns[0].closest('section[aria-labelledby="jobs-h"]')).not.toBeNull();
   expect(screen.getByText(/다른 작업 1개가 컨펌을 기다립니다/)).toBeInTheDocument();
+  await userEvent.click(btns[0]);
+  expect(await screen.findByRole("dialog", { name: "sync 작업 컨펌" })).toBeInTheDocument();
 });
 
-test("N5 열어 둔 컨펌 창은 폴링으로 다른 잡이 실패해 배너 초점이 바뀌어도 닫히지 않는다(창은 관문 줄에만)", async () => {
+test("N5 배너 「컨펌하기」로 연 창은 폴링으로 다른 잡이 실패해 버튼이 관문 줄로 옮겨 가도 닫히지 않는다(창은 한 자리)", async () => {
   // 리뷰 N5(fixcheck/v2flip.test.tsx): 예전엔 단건 초점이면 창이 배너에 있다가, 다른 잡이 실패해 초점이 옮겨 가면
-  // 배너의 창이 언마운트되고 관문 줄에 닫힌 새 창이 생겼다 -- 컨펌하던 사람의 창이 눈앞에서 사라졌다.
+  // 배너의 창이 언마운트되고 관문 줄에 닫힌 새 창이 생겼다 -- 컨펌하던 사람의 창이 눈앞에서 사라졌다. 2026-12-09 부터 창은
+  // 버튼과 떨어진 한 자리(confirmHost)라 버튼이 배너 → 관문 줄로 옮겨 가도 그대로다.
   vi.useFakeTimers({ shouldAdvanceTime: true });
   const TO_CP = SYNC_OK_TR.slice(0, 4);
   const cp = { ...JOB, job_id: "jCP", state: "ConfirmPending", result_summary: null, preview_fingerprint: "fp",
@@ -413,8 +460,9 @@ test("N5 열어 둔 컨펌 창은 폴링으로 다른 잡이 실패해 배너 �
   serve({ ...REQ, state: "Planned", transitions: [tr(null, "Pending", 0), tr("Pending", "Planned", 2)] }, () => jobs);
   renderAt();
   await screen.findByText("jCP");
-  const btns = screen.getAllByRole("button", { name: "작업 컨펌" });
+  const btns = screen.getAllByRole("button", { name: "컨펌하기" });
   expect(btns).toHaveLength(1);
+  expect(btns[0].closest('section[aria-labelledby="jobs-h"]')).toBeNull();      // 처음엔 배너(초점 = 컨펌 대기)
   await userEvent.click(btns[0]);
   expect(await screen.findByRole("dialog", { name: "sync 작업 컨펌" })).toBeInTheDocument();
   jobs = [preFailed, cp];                                   // 다음 2초 폴링에서 다른 잡이 거부된다 → 배너 초점이 그 잡으로
@@ -422,6 +470,15 @@ test("N5 열어 둔 컨펌 창은 폴링으로 다른 잡이 실패해 배너 �
   await waitFor(() => expect(screen.getByText(/다른 작업 1개가 컨펌을 기다립니다/)).toBeInTheDocument());
   expect(screen.getByRole("dialog", { name: "sync 작업 컨펌" })).toBeInTheDocument();
   expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  // 닫으면 「컨펌하기」는 이제 관문 줄에 하나(배너 버튼은 사라졌다)
+  await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "닫기" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const after = screen.getAllByRole("button", { name: "컨펌하기" });
+  expect(after).toHaveLength(1);
+  expect(after[0].closest('section[aria-labelledby="jobs-h"]')).not.toBeNull();
+  // 연 버튼(배너)이 사라졌으니 포커스는 같은 잡의 지금 「컨펌하기」(관문 줄)로 -- <body> 로 떨어지지 않는다
+  await waitFor(() => expect(after[0]).toHaveFocus());
+  expect(after[0]).toHaveAttribute("aria-haspopup", "dialog");
 });
 
 test("N2 잡 조회 실패가 캐시에 남은 채 다시 들어오면: 재조회 동안 붉은 경보 대신 중립 골격, 다시 실패하면 그 문구로 경보", async () => {
@@ -521,7 +578,7 @@ test("3차 대비: 잡 카드·결과 타일·컨펌 창의 의미 있는 글자
   // 잡 2개라 도구 라벨은 잡 카드에 남는다.
   const spec = screen.getByRole("region", { name: "요청 내용" });
   await within(jobs).findAllByText("dsync · 4 노드");
-  await userEvent.click(within(jobs).getByRole("button", { name: "작업 컨펌" }));
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));     // 컨펌 대기가 초점 → 배너
   const dlg = await screen.findByRole("dialog", { name: "sync 작업 컨펌" });
   const offenders = [jobs, spec, dlg].flatMap((root) => Array.from(root.querySelectorAll<HTMLElement>(".text-muted")))
     .filter((el) => !(el.classList.contains("hidden") && el.classList.contains("sm:inline")))   // 장식 코드 라벨(§9)

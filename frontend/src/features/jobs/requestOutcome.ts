@@ -15,7 +15,8 @@ import { STEP_COPY, isEstimated, normTransitions, type JobStagesModel, type Stag
 
 export type Tone = "ok" | "bad" | "busy" | "action" | "neutral";
 export type OutcomeIcon = "check" | "x" | "clock" | "loader" | "bell" | "ban" | "hourglass" | "help";
-// confirm = 배너의 「컨펌하러 가기」(그 잡 관문 줄의 「작업 컨펌」으로 스크롤·포커스). 컨펌 창 자체는 배너에 없다.
+// confirm = 배너의 「컨펌하기」 -- 초점 잡의 컨펌 창을 바로 연다(2026-12-09 사용자 요청: 예전의 「컨펌하러 가기」는 관문 줄로
+// 스크롤만 해 한 번 더 눌러야 했다). 창은 버튼과 떨어진 요청 상세의 한 자리(confirmHost)에 산다.
 // cancelJob = 배너의 「작업 취소」/「컨펌하지 않고 취소」(2026-10-12 사용자 요청 -- Pending·ConfirmPending 에 취소 버튼): 초점 잡을
 // 취소한다(잡 카드의 「취소」와 같은 API). 단건만 -- 배치 자식은 배너가 배치 안내를 한다(잡 카드에는 「취소」가 있다).
 export type NextAction = "confirm" | "showPreview" | "liveLog" | "failLog" | "newJob" | "cancelRequest" | "cancelJob";
@@ -30,12 +31,12 @@ export interface Outcome {
     expiry: boolean;          // 단건 ConfirmPending: 유효기간 줄(지금 시각이 필요해 컴포넌트가 그린다)
     actions: NextAction[];
   } | null;
-  // 「작업 컨펌」 버튼(ConfirmDialog)을 누가 갖나: 비배치 ConfirmPending 잡이 하나라도 있으면 **늘 각 잡의 관문 줄**
-  // (잡마다 정확히 하나), 배치 자식이거나 컨펌 대기 잡이 없으면 아무도(서버 409 batch_child_confirm_via_batch -- 배치
-  // 확인 1회가 자식 전부를 대표한다). 배너는 컨펌 창을 갖지 않는다(리뷰 N5): 예전엔 초점(다른 잡의 상태)에 따라 창이
-  // 배너↔관문 줄로 옮겨 다녀, 폴링으로 다른 잡이 실패하면 열어 둔 컨펌 창이 사라졌다. 단건 초점이면 배너는 그 관문
-  // 줄로 데려가는 「컨펌하러 가기」(NextAction "confirm")만 둔다.
-  confirmOwner: "gate" | "none";
+  // 「컨펌하기」 버튼을 누가 갖나(2026-12-09): 배너가 초점 잡의 「컨펌하기」(NextAction "confirm")를 보이면 "banner" -- 관문 줄엔
+  // 버튼이 없다(한 화면에 컨펌 버튼 하나). 비배치 컨펌 대기 잡이 있는데 배너가 갖지 못하면(초점이 실패 잡이거나 컨펌 대기가 둘
+  // 이상) "gate" -- 그 잡들의 관문 줄마다 하나. 배치 자식이거나 컨펌 대기 잡이 없으면 "none"(서버 409
+  // batch_child_confirm_via_batch -- 배치 확인 1회가 자식 전부를 대표한다). 소유가 배너↔관문 줄로 옮겨 가도 열린 창은
+  // 사라지지 않는다 -- 창은 버튼이 아니라 요청 상세의 한 자리(confirmHost)에 산다(리뷰 N5 의 처방을 바꾼 것).
+  confirmOwner: "banner" | "gate" | "none";
   liveTarget: NavTarget | null;
   failTarget: NavTarget | null;
 }
@@ -169,6 +170,16 @@ function execFailureText(job: DataJob, m: JobStagesModel, op: string): string {
 // 못해…」라고 하면 한 화면이 실패와 로딩을 동시에 말한다(리뷰 3차) -- 중립 문구로 바꾼다.
 export function deriveOutcome(req: RequestDetail, jobs: DataJob[] | null, models: JobStagesModel[],
                               opts: { jobsLoading?: boolean } = {}): Outcome {
+  const out = outcomeBody(req, jobs, models, opts);
+  // 컨펌 버튼 소유는 갈래마다 정하지 않고 결과에서 한 번에 가른다 -- 배너가 「컨펌하기」를 보이는지가 기준이라 둘이 어긋날 수 없다.
+  const pending = req.batch_id || jobs === null ? 0 : jobs.filter((j) => j.state === "ConfirmPending").length;
+  const confirmOwner: Outcome["confirmOwner"] = out.next?.actions.includes("confirm") ? "banner"
+    : pending > 0 ? "gate" : "none";
+  return { ...out, confirmOwner };
+}
+
+function outcomeBody(req: RequestDetail, jobs: DataJob[] | null, models: JobStagesModel[],
+                     opts: { jobsLoading?: boolean }): Outcome {
   const base = { focus: null, next: null, confirmOwner: "none" as const, liveTarget: null, failTarget: null, subtitle: null };
   // 잡 모름(잡 조회 실패·재조회 중): 요청 상태만으로 말하고 단계 이야기는 하지 않는다.
   if (jobs === null) {
@@ -219,11 +230,10 @@ export function deriveOutcome(req: RequestDetail, jobs: DataJob[] | null, models
     : "미리보기가 끝나면 컨펌을 요청합니다 — 이 화면은 자동으로 갱신됩니다.";
   const execText = "실행이 끝나면 결과가 여기에 표시됩니다 — 이 화면은 자동으로 갱신됩니다.";
   const withLive = (acts: NextAction[]) => (liveTarget ? ["liveLog" as const, ...acts] : acts);
-  // 「작업 컨펌」 소유는 초점 잡의 갈래와 무관하다(리뷰 V2·N5) -- 실패 > 컨펌 대기 순이라 실패 잡이 초점이어도 컨펌을
-  // 기다리는 잡은 자기 관문 줄에서 컨펌할 수 있어야 하고, 초점이 바뀌어도 그 버튼(과 열린 창)이 옮겨 가면 안 된다.
+  // 비배치 컨펌 대기 수 -- 실패 > 컨펌 대기 순이라 실패 잡이 초점이어도 컨펌을 기다리는 잡이 있으면 배너가 그 일을 말한다
+  // (리뷰 V2). 버튼 소유(confirmOwner)는 deriveOutcome 이 이 결과를 보고 정한다.
   const pendingConfirm = req.batch_id ? 0 : jobs.filter((j) => j.state === "ConfirmPending").length;
-  const confirmOwner: Outcome["confirmOwner"] = pendingConfirm === 0 ? "none" : "gate";
-  const o = { ...base, focus: fi, liveTarget, failTarget, confirmOwner };
+  const o = { ...base, focus: fi, liveTarget, failTarget };
 
   if (!m.known) {
     return { ...o, tone: "neutral", icon: "help", title: `알 수 없는 상태입니다${tail}` };
@@ -256,9 +266,9 @@ export function deriveOutcome(req: RequestDetail, jobs: DataJob[] | null, models
       }
       if (sameCat >= 2) {
         return { ...o, tone: "action", icon: "bell", title: `컨펌을 기다리는 작업이 ${sameCat}개 있습니다`,
-          next: next("각 작업의 「작업 컨펌」 줄에서 진행하세요.", []) };
+          next: next("각 작업의 「작업 컨펌」 줄에 있는 「컨펌하기」로 진행하세요.", []) };
       }
-      // "confirm" = 「컨펌하러 가기」(관문 줄의 「작업 컨펌」으로 이동). 창은 관문 줄에만 있다(confirmOwner 참고).
+      // "confirm" = 「컨펌하기」(이 잡의 컨펌 창을 바로 연다). 이때 관문 줄엔 버튼이 없다(confirmOwner "banner").
       // 미리보기가 이미 아는 위험(삭제 예정·타입 교체 실패 예고 등, 괴리 [6])이 있으면 그 수를 먼저 말한다 -- 문장 자체는
       // 미리보기 결과·컨펌 창에 있다(같은 previewWarnings).
       const ps = readSummary(job.preview_summary);
@@ -301,8 +311,8 @@ export function deriveOutcome(req: RequestDetail, jobs: DataJob[] | null, models
   const verb = VERB[job.state] ?? "실패했습니다";
   const failLog: NextAction[] = failTarget ? ["failLog"] : [];
   // 실패 잡이 초점을 가져가도 다른 잡이 컨펌을 기다리면 그 일을 배너에서 놓치지 않게 덧붙인다(버튼은 각 관문 줄).
-  const others = confirmOwner === "gate" && job.state !== "ConfirmPending"
-    ? ` 다른 작업 ${pendingConfirm}개가 컨펌을 기다립니다 — 각 작업의 「작업 컨펌」 줄에서 진행하세요.` : "";
+  const others = pendingConfirm > 0 && job.state !== "ConfirmPending"
+    ? ` 다른 작업 ${pendingConfirm}개가 컨펌을 기다립니다 — 각 작업의 「작업 컨펌」 줄에 있는 「컨펌하기」로 진행하세요.` : "";
   const bad = (title: string, text: string, actions: NextAction[]): Outcome =>
     ({ ...o, tone: "bad", icon: "x", title: `${title}${tail}`, subtitle: ended, next: next(`${text}${others}`, actions) });
   // 관문 문구는 파드 로그가 아니라 사유와 진단 이벤트를 가리킨다 -- 그 단계 파드는 돌지 않았고(_fail_closed 는 박제하지

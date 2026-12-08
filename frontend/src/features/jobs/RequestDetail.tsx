@@ -14,6 +14,7 @@ import { kstStamp } from "../../lib/datetime";
 import { useStorageRoots } from "../storages/useUserStorages";
 import type { DataJob, RequestDetail as RequestDetailData } from "../../lib/types";
 import { StageNavProvider } from "./stageNav";
+import { ConfirmHostProvider } from "./confirmHost";
 import { OutcomeCard } from "./OutcomeCard";
 import { deriveRequestSpec } from "./requestSpec";
 import { RequestSpecCard, RootBadge } from "./RequestSpecCard";
@@ -256,6 +257,8 @@ export function RequestDetail() {
 
   return (
     <StageNavProvider>
+      {/* 컨펌 창 한 자리(2026-12-09): 배너·관문 줄의 「컨펌하기」는 잡 id 를 맡기기만 하고 창은 여기 하나다(confirmHost). */}
+      <ConfirmHostProvider jobs={jobList} batchChild={batchChild} resultOwner={spec.ownership}>
       <section className="max-w-6xl space-y-5">
         <div className="flex flex-wrap items-start gap-x-4 gap-y-1">
           <div className="min-w-0 flex-1">
@@ -341,14 +344,14 @@ export function RequestDetail() {
             jobList.map((j, i) => (
               <JobCard key={j.job_id} job={j} model={models[i]} cancel={cancel}
                        events={data.events} jobCount={jobList.length} refIso={data.created_at}
-                       batchChild={batchChild} confirmOnGate={outcome.confirmOwner === "gate"}
-                       resultOwner={spec.ownership} />
+                       batchChild={batchChild} confirmOnGate={outcome.confirmOwner === "gate"} />
             ))
           )}
         </section>
         <ActivitySection req={data} />
         <p className="sr-only" role="status" aria-live="polite">{announce}</p>
       </section>
+      </ConfirmHostProvider>
     </StageNavProvider>
   );
 }

@@ -2546,7 +2546,7 @@ curl -sS --resolve <FQDN>:443:<VIP-A> https://<FQDN>/api/auth/sso-info   # {"ena
 | 1 | 로그인 화면 → 가입. 아이디 = 맵핑 ID | 인증번호가 **메일로** 온다(화면에 나오면 stub — §6-2 로 돌아간다). 가입 완료 안내 메일 |
 | 2 | 작업 → 단일 작업 | 연산은 sync·rm 만 보인다(scan 없음). PV 고르기에 시험 namespace 의 PVC 만 보인다 |
 | 3 | sync: 소스 PVC(하위 경로) → 목적지 PVC(하위 경로) 제출 | 요청이 계획되고 미리보기가 돈다 → 잡 상태 `ConfirmPending` |
-| 4 | 미리보기 내용을 보고 **본인이** 「작업 컨펌」 | `Executing` → `Succeeded` |
+| 4 | 미리보기 내용을 보고 **본인이** 컨펌 — 요청 상세 맨 위 「컨펌하기」 → 창의 「컨펌」 | `Executing` → `Succeeded` |
 | 5 | 결과 소유 확인 — 목적지 스토리지를 마운트한 워커에서 `stat -c '%u:%g %n' <목적지 PV 경로>/<하위 경로>` | 목적지 스토리지의 「기본 소유 uid:gid」(§6-4) |
 | 6 | rm: 목적지 PVC 의 하위 경로 → 컨펌 | 성공, 그 경로가 지워진다 |
 | 7 | rm: 하위 경로를 비워 PV 전체 | 422 `pv_root_rm_forbidden` |

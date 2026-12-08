@@ -317,22 +317,39 @@ test("초점 잡 우선순위: 실패 > 컨펌 대기 > 진행 > 취소 > 만료
   expect(outcome({ state: "Failed" }, [ok, bad, { ...bad, job_id: "f" }]).title).toBe("실행 단계에서 실패했습니다 (작업 3개 중 2개)");
 });
 
-test("「작업 컨펌」 소유: 비배치 컨펌 대기가 있으면 늘 관문 줄(단건도 -- 배너는 「컨펌하러 가기」만), 배치 자식은 아무도", () => {
+test("「컨펌하기」 소유: 단건 컨펌 대기는 배너(관문 줄엔 없음), 컨펌 대기가 둘 이상이면 각 관문 줄, 배치 자식은 아무도", () => {
   const cp = job({ state: "ConfirmPending" });
   const single = outcome({ state: "Planned" }, [cp]);
-  // 리뷰 N5: 단건이 초점이어도 창은 관문 줄에 있다(초점이 바뀌어도 열린 창이 옮겨 가지 않게). "confirm" 은 이동 버튼이다.
-  expect(single.confirmOwner).toBe("gate");
+  // 2026-12-09 사용자 요청: 배너 「컨펌하기」가 창을 바로 연다(옛 「컨펌하러 가기」 → 관문 줄 「작업 컨펌」 두 단계를 하나로).
+  // 창은 버튼이 아니라 요청 상세의 한 자리(confirmHost)라 소유가 바뀌어도 열린 창은 그대로다(리뷰 N5 -- 화면 시험이 본다).
+  expect(single.confirmOwner).toBe("banner");
   // 2026-10-12 사용자 요청: 컨펌 대기에도 취소 -- 「컨펌하지 않고 취소」(cancelJob, 배치 자식은 아래처럼 없음)
   expect(single.next?.actions).toEqual(["confirm", "showPreview", "cancelJob"]);
   expect(single.next?.expiry).toBe(true);
   const many = outcome({ state: "Planned" }, [cp, { ...cp, job_id: "j2" }]);
   expect(many.confirmOwner).toBe("gate");
   expect(many.title).toBe("컨펌을 기다리는 작업이 2개 있습니다");
+  expect(many.next?.text).toBe("각 작업의 「작업 컨펌」 줄에 있는 「컨펌하기」로 진행하세요.");
   expect(many.next?.actions).toEqual([]);
   const batch = outcome({ state: "Planned", batch_id: "b77" }, [cp]);
   expect(batch.confirmOwner).toBe("none");
   expect(batch.next?.batchNotice).toBe(true);
   expect(batch.next?.actions).toEqual(["showPreview"]);
+});
+
+test("「컨펌하기」 소유는 배너의 행동과 늘 같다 -- 배너가 「컨펌하기」를 보이면 banner, 아니면 컨펌 대기가 있을 때 gate", () => {
+  // 컨펌 대기 + 진행 중 잡: 초점은 컨펌 대기(실패 > 컨펌 대기 > 진행) → 배너가 갖는다(관문 줄 버튼 0 -- 화면의 컨펌 버튼 하나).
+  const cp = job({ job_id: "b", state: "ConfirmPending" });
+  const live = job({ job_id: "c", state: "Preflight", phase_refs: { preflight: "p" } });
+  const o = outcome({ state: "Planned" }, [live, cp]);
+  expect(o.focus).toBe(1);
+  expect(o.next?.actions[0]).toBe("confirm");
+  expect(o.confirmOwner).toBe("banner");
+  // 컨펌 대기 없음: 아무도
+  expect(outcome({ state: "Planned" }, [live]).confirmOwner).toBe("none");
+  expect(outcome({ state: "Succeeded" }, [job({ state: "Succeeded" })]).confirmOwner).toBe("none");
+  // 잡 모름(조회 실패): 아무도
+  expect(outcome({ state: "Planned" }, null).confirmOwner).toBe("none");
 });
 
 test("잡 Pending 배너: 단건은 「작업 취소」(cancelJob), 배치 자식은 없음(2026-10-12 사용자 요청)", () => {
@@ -344,7 +361,7 @@ test("잡 Pending 배너: 단건은 「작업 취소」(cancelJob), 배치 자�
     .not.toContain("cancelJob");
 });
 
-test("V2 「작업 컨펌」 소유는 초점이 아니라 비배치 ConfirmPending 수로 -- 실패 잡이 초점이어도 관문 줄이 갖는다", () => {
+test("V2 실패 잡이 초점이면 배너는 「컨펌하기」를 갖지 못해 컨펌 대기 잡의 관문 줄이 갖는다", () => {
   const rej = job({ job_id: "a", state: "Rejected", reason_code: "destination_not_writable", phase_refs: { preflight: "p" },
     transitions: [t(null, "Pending", 0), t("Pending", "Preflight", 1), t("Preflight", "Rejected", 3)] });
   const cp = job({ job_id: "b", state: "ConfirmPending" });
@@ -352,7 +369,7 @@ test("V2 「작업 컨펌」 소유는 초점이 아니라 비배치 ConfirmPend
   expect(o.focus).toBe(0);
   expect(o.confirmOwner).toBe("gate");
   expect(o.next?.actions).not.toContain("confirm");
-  expect(o.next?.text).toContain("다른 작업 1개가 컨펌을 기다립니다");
+  expect(o.next?.text).toContain("다른 작업 1개가 컨펌을 기다립니다 — 각 작업의 「작업 컨펌」 줄에 있는 「컨펌하기」로 진행하세요.");
   expect(outcome({ state: "Planned", batch_id: "b77" }, [rej, cp]).confirmOwner).toBe("none");
   const failed = job({ job_id: "c", state: "Failed", reason_code: "execution_failed:x", phase_refs: { execution: "v" } });
   expect(outcome({ state: "Planned" }, [failed, cp, { ...cp, job_id: "d" }]).confirmOwner).toBe("gate");

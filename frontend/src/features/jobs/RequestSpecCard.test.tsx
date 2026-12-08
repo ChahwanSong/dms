@@ -429,7 +429,7 @@ test("결과 소유 storage: 「목적지 소유」 = 목적지 스토리지 기
   renderAt();
   const region = await specRegion();
   expect(cell(region, "목적지 소유").textContent).toBe("목적지 스토리지 기본 소유자 1500:1500");
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   expect(await screen.findByText("sync 작업 컨펌")).toBeInTheDocument();
   const line = screen.getByText("결과 소유:", { exact: false, selector: "p" });
   expect(line.textContent).toBe("결과 소유: 목적지 스토리지 기본 소유자 1500:1500");
@@ -441,7 +441,7 @@ test("결과 소유 pv_root(운영자 지정): 잰 PV 루트 소유자 + 「운�
   const view = renderAt();
   const region = await specRegion();
   expect(cell(region, "목적지 소유").textContent).toBe("목적지 PV 소유자 1000:100(PV 루트 기준 — 운영자 지정)");
-  await userEvent.click(screen.getByRole("button", { name: "작업 컨펌" }));
+  await userEvent.click(screen.getByRole("button", { name: "컨펌하기" }));
   expect((await screen.findByText("결과 소유:", { exact: false, selector: "p" })).textContent)
     .toBe("결과 소유: 목적지 PV 소유자 1000:100(PV 루트 기준 — 운영자 지정)");
   view.unmount();

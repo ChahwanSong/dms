@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useMemo, useState, type ReactNo
 
 // 요청 상세의 출력 선택 상태(2026-10-08 재설계). 잡마다, **단계 구획마다 하나씩** 열린 출력을 기억한다 -- 미리보기
 // stdout 과 실행 stdout 을 나란히 펼쳐 비교할 수 있어야 해서(구획 분리의 핵심) 잡 전체에 선택 하나가 아니다.
-// 배너(OutcomeCard)의 「실패 지점 로그 보기」·「진행 중인 로그 보기」·「미리보기 결과 보기」·「컨펌하러 가기」가 잡 카드
+// 배너(OutcomeCard)의 「실패 지점 로그 보기」·「진행 중인 로그 보기」·「미리보기 결과 보기」가 잡 카드
 // 안의 선택·포커스를 움직여야 해서 상태를 페이지(Provider)로 올렸다. Provider 가 없으면(JobStages 단독 테스트) 컴포넌트 지역 상태로
 // 떨어진다.
 //
@@ -11,8 +11,9 @@ import { createContext, useCallback, useContext, useMemo, useState, type ReactNo
 // auto: 자동 열림이 마지막으로 연 것(구획·키). 손대지 않은 동안 모델이 자동 열림을 거두거나 바꾸면 이것만 닫거나
 // 바꾼다(syncAuto, 리뷰 3차).
 export type NavSlot = "pre" | "exec" | "other";
-// confirm = 그 잡 관문 줄의 「작업 컨펌」 버튼(배너 「컨펌하러 가기」가 스크롤·포커스한다 -- 컨펌 창은 관문 줄에만 있다).
-export type RevealTarget = NavSlot | "previewResult" | "confirm";
+// (옛 "confirm" -- 배너 「컨펌하러 가기」가 관문 줄 버튼으로 스크롤하던 목적지 -- 는 2026-12-09 에 지웠다: 배너 「컨펌하기」가 창을
+// 바로 연다, confirmHost.)
+export type RevealTarget = NavSlot | "previewResult";
 const isSlot = (t: RevealTarget): t is NavSlot => t === "pre" || t === "exec" || t === "other";
 export interface AutoPick { slot: NavSlot; key: string }
 export interface NavState {

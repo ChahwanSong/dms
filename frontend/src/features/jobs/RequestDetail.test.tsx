@@ -492,7 +492,7 @@ test("잡 Pending 단건: 배너 「작업 취소」, 실패 문구는 배너에
   expect(within(j1card).queryByText(MSG)).toBeNull();
 });
 
-test("배치 자식 컨펌 대기: 카드 「취소」는 있고 「작업 컨펌」·배너 취소는 없다", async () => {
+test("배치 자식 컨펌 대기: 카드 「취소」는 있고 「컨펌하기」·배너 취소는 없다", async () => {
   server.use(
     http.get("/api/user/requests/r1", () => HttpResponse.json({ ...REQUEST, state: "Planned", batch_id: "b77" })),
     http.get("/api/user/requests/r1/jobs", () => HttpResponse.json([{ ...JOBS[0], state: "ConfirmPending", reason_code: null,
@@ -501,7 +501,7 @@ test("배치 자식 컨펌 대기: 카드 「취소」는 있고 「작업 컨�
   renderAt();
   const j1card = (await screen.findByText("j1")).closest(".bg-surface") as HTMLElement;
   expect(within(j1card).getByRole("button", { name: "취소" })).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "작업 컨펌" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^(컨펌하기|작업 컨펌)$/ })).toBeNull();
   expect(screen.queryByRole("button", { name: "컨펌하지 않고 취소" })).toBeNull();
 });
 
@@ -687,7 +687,7 @@ test("배치 자식의 ConfirmPending 잡: 컨펌 버튼 대신 배치 상세의
   expect(link.closest("p")).toHaveTextContent("배치 항목입니다 — 실행 확인은 항목별이 아니라 배치 상세에서 배치 단위로 합니다.");
   expect(link.closest("p")).toHaveTextContent("이미 확인된 배치면 동시 실행 상한만큼씩 차례로 실행됩니다.");
   // 실행을 시작하는 버튼이 없어야 한다(단계 설명 버튼 「… 설명」은 실행 버튼이 아니다 -- 2026-10-12).
-  expect(screen.queryByRole("button", { name: /^(작업 컨펌|컨펌하러 가기|배치 확인|실행 확인)$/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^(컨펌하기|작업 컨펌|컨펌하러 가기|배치 확인|실행 확인)$/ })).toBeNull();
   expect(screen.getByRole("button", { name: "작업 컨펌 단계 설명" })).toHaveAccessibleDescription(/배치 확인/);
 });
 
@@ -743,7 +743,7 @@ test("단건(배치 아님) ConfirmPending 잡은 종전대로 컨펌할 수 있
   renderAt();
   await screen.findByText("j9");
   expect(screen.queryByRole("link", { name: "배치 상세" })).toBeNull();
-  expect(screen.getAllByRole("button").length).toBeGreaterThan(0);   // ConfirmDialog 트리거가 있다
+  expect(screen.getByRole("button", { name: "컨펌하기" })).toBeInTheDocument();   // 컨펌 창을 여는 버튼(2026-12-09 배너)
 });
 
 // ---- 보조 그룹(gid) 행은 없다(2026-10-26 LDAP 정리): 옛 스냅숏(worker_pool.identity)의 supplementary 키는 읽지 않는다 ----

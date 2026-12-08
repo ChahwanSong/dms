@@ -15,6 +15,7 @@ import { batchJobsPath } from "./useJobs";
 import type { useCancelJob, useCancelRequest } from "./useJobs";
 import { Elapsed } from "./JobStages";
 import { useStageNav } from "./stageNav";
+import { ConfirmButton } from "./confirmHost";
 import { msText } from "./format";
 import type { JobStagesModel } from "./stageModel";
 import { deriveKpi, deriveOutcome, type KpiTile, type OutcomeIcon, type Tone } from "./requestOutcome";
@@ -144,13 +145,11 @@ export function OutcomeCard({ req, jobs, models, cancelRequest, cancelJob, jobsL
                 const variant = a === primary ? "primary" : "ghost";
                 switch (a) {
                   case "confirm":
-                    // 컨펌 창(ConfirmDialog, 트리거 「작업 컨펌」)은 **늘 그 잡의 관문 줄**에 있다 -- 컨펌 대기 잡마다 그
-                    // 이름의 버튼은 정확히 하나다(requestOutcome.confirmOwner). 배너는 그리로 스크롤·포커스만 한다(리뷰 N5:
-                    // 창을 배너에 두면 폴링으로 다른 잡이 실패해 초점이 바뀔 때 열어 둔 창이 통째로 사라졌다). 이름이
-                    // 「작업 컨펌」과 달라야 한다(정확 일치 단언·e2e 가 그 버튼을 하나로 센다).
-                    return focus ? (
-                      <Button key={a} variant={variant} onClick={() => nav.requestReveal("confirm")}>컨펌하러 가기</Button>
-                    ) : null;
+                    // 「컨펌하기」(2026-12-09 사용자 요청 -- 예전 「컨펌하러 가기」는 관문 줄로 스크롤만 해 한 번 더 눌러야
+                    // 했다): 초점 잡의 컨펌 창을 바로 연다. 이때 관문 줄엔 버튼이 없어(requestOutcome.confirmOwner "banner")
+                    // 화면의 컨펌 버튼은 이것 하나다. 창은 이 버튼이 아니라 요청 상세의 한 자리(confirmHost)에 살아, 폴링으로
+                    // 초점이 바뀌어 이 버튼이 사라져도 열어 둔 창은 그대로다(리뷰 N5).
+                    return focus ? <ConfirmButton key={a} jobId={focus.job_id} variant={variant} /> : null;
                   case "showPreview":
                     return <Button key={a} variant={variant} onClick={() => nav.requestReveal("previewResult")}>미리보기 결과 보기</Button>;
                   case "liveLog":

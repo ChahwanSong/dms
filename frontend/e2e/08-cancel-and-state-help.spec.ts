@@ -40,6 +40,27 @@ test.describe("E9 — 컨펌 대기 취소 · 상태 설명", () => {
     await expect(page.getByRole("button", { name: "컨펌하지 않고 취소" })).toHaveCount(0);
   });
 
+  test("컨펌 대기 rm 의 컨펌 버튼은 배너 「컨펌하기」 하나 — 누르면 창이 바로 열리고 「컨펌」으로 실행된다(2026-12-09)", async ({ page }) => {
+    // 사용자 요청 「「컨펌하러 가기」가 왜 필요한지 모르겠다, 맨 위에 「컨펌하기」 하나면 된다」: 예전엔 배너 「컨펌하러 가기」(관문 줄로
+    // 스크롤) → 관문 줄 「작업 컨펌」 → 창 「컨펌」 세 번이었다. e2e 컨트롤러는 가짜 drm 을 **실제로** 돌린다(실행 = rm -rf,
+    // DMS_E2E_RM_ROOT 안만) -- 이 대상 경로는 만들지 않아 지울 것이 없고(Removed 0, rc 0) 실행은 Succeeded 로 끝난다.
+    const rid = await submitRm(page, `e9-confirm-${Date.now().toString(36)}`);
+    await expect.poll(() => jobState(page, rid), { timeout: 60_000, intervals: [500] }).toBe("ConfirmPending");
+    await page.goto(`/jobs/${rid}`);
+    const confirm = page.getByRole("button", { name: "컨펌하기", exact: true });
+    await expect(confirm).toHaveCount(1);
+    await expect(page.getByRole("button", { name: /^(컨펌하러 가기|작업 컨펌)$/ })).toHaveCount(0);
+    // 관문 줄은 상태만 말한다(버튼 없음)
+    await expect(page.getByText(/^작업 컨펌 · 컨펌 대기/)).toBeVisible();
+    await confirm.click();
+    const dialog = page.getByRole("dialog", { name: "rm 작업 컨펌" });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "컨펌", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(() => jobState(page, rid), { timeout: 60_000, intervals: [500] }).toBe("Succeeded");
+    await expect(page.getByRole("button", { name: "컨펌하기", exact: true })).toHaveCount(0);
+  });
+
   test("상태 배지·단계 설명 툴팁: 포커스·마우스로 열리고 Esc 로 닫힌다, 열린 채로 1280·375 레이아웃 불변식", async ({ page }) => {
     const rid = await submitRm(page, `e9-help-${Date.now().toString(36)}`);
     await expect.poll(() => jobState(page, rid), { timeout: 60_000, intervals: [500] }).toBe("ConfirmPending");

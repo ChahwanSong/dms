@@ -12,7 +12,7 @@ import { Skeleton } from "../../components/ui/Skeleton";
 import type { DataJob, DiagEvent } from "../../lib/types";
 import { useArtifacts } from "./useArtifacts";
 import { useStageNav, type NavSlot } from "./stageNav";
-import { ConfirmDialog } from "./ConfirmDialog";
+import { ConfirmButton } from "./confirmHost";
 import { OutputViewer, outputIcon } from "./OutputViewer";
 import { ExecutionResult, PreviewResult } from "./StageResults";
 import { JobProgress } from "./JobProgress";
@@ -371,12 +371,11 @@ function StageSection({ n, stage, model, op, children, titleId, refIso }: {
 }
 
 // 컨펌 관문 줄(sync·rm). 사람이 기다린 시간은 여기서만 말한다(기계 소요에 섞지 않는다).
-// 컨펌 창(ConfirmDialog)은 컨펌 대기 중인 비배치 잡의 **이 줄에만** 있다(리뷰 N5) -- 다른 잡의 상태(배너 초점)가 바뀌어도
-// 자리가 옮겨 가지 않아 열어 둔 창이 폴링 중에 사라지지 않는다. 배너 「컨펌하러 가기」는 id 로 이 줄을 찾아
-// data-confirm-trigger 안의 버튼에 포커스한다.
-function GateRow({ job, model, refIso, batchChild, showConfirm, rowId, resultOwner }: {
-  job: DataJob; model: JobStagesModel; refIso?: string | null; batchChild: boolean; showConfirm: boolean; rowId: string;
-  resultOwner?: string | null;
+// 「컨펌하기」는 배너가 갖지 못할 때만 이 줄에 있다(showConfirm = requestOutcome.confirmOwner "gate" -- 초점이 다른 잡이거나 컨펌
+// 대기가 둘 이상, 2026-12-09). 단건 컨펌 대기는 배너 「컨펌하기」 하나뿐이고 이 줄은 상태(유효기간)만 말한다. 버튼은 창을 열기만
+// 하고 창은 요청 상세의 한 자리(confirmHost)에 산다 -- 소유가 배너↔이 줄로 옮겨 가도 열린 창은 그대로다(리뷰 N5).
+function GateRow({ job, model, refIso, batchChild, showConfirm }: {
+  job: DataJob; model: JobStagesModel; refIso?: string | null; batchChild: boolean; showConfirm: boolean;
 }) {
   const gate = model.gate!;
   const now = useNow(30_000, gate.status === "awaiting");
@@ -416,24 +415,21 @@ function GateRow({ job, model, refIso, batchChild, showConfirm, rowId, resultOwn
     default: text = `작업 컨펌 · ${STATUS_LABEL[gate.status]}`;
   }
   return (
-    <div id={rowId} className="ml-3 flex scroll-mt-4 flex-wrap items-start gap-2 border-l-2 border-dotted border-line py-2 pl-4 text-sm">
+    <div className="ml-3 flex flex-wrap items-start gap-2 border-l-2 border-dotted border-line py-2 pl-4 text-sm">
       <StatusIcon status={gate.status} className="mt-0.5 h-4 w-4" />
       <span className="sr-only">{`작업 컨펌: ${STATUS_LABEL[gate.status]}`}</span>
       <span className={`min-w-0 flex-1 break-keep ${gate.status === "awaiting" ? "font-medium text-attn" : "text-ink/70"}`}>{text}</span>
       <HelpTip label="작업 컨펌 단계 설명" head="작업 컨펌" help={stageHelp("gate", model.flow, { batchChild })} />
       {showConfirm && gate.status === "awaiting" && (
-        <span data-confirm-trigger className="shrink-0"><ConfirmDialog job={job} resultOwner={resultOwner} /></span>
+        <span className="shrink-0"><ConfirmButton jobId={job.job_id} /></span>
       )}
     </div>
   );
 }
 
-export function JobStages({ job, events, jobCount = 1, refIso, batchChild = false,
-                            confirmOnGate = false, resultOwner = null }: {
+export function JobStages({ job, events, jobCount = 1, refIso, batchChild = false, confirmOnGate = false }: {
   job: DataJob; events?: unknown; jobCount?: number; refIso?: string | null;
   batchChild?: boolean; confirmOnGate?: boolean;
-  /** sync 결과 소유 한 줄(요청 상세 「목적지 소유」와 같은 값 -- requestSpec.ownership). 컨펌 창이 그대로 보인다. null = 모름(생략). */
-  resultOwner?: string | null;
 }) {
   // 이벤트는 단계 행 주석(annotationsFor)이 읽는다.
   const model = useMemo(() => deriveJobStages(job), [job]);
@@ -450,7 +446,6 @@ export function JobStages({ job, events, jobCount = 1, refIso, batchChild = fals
   };
   const viewerId = (slot: NavSlot) => `viewer-${job.job_id}-${slot}`;
   const previewHeadingId = `preview-result-${job.job_id}`;
-  const gateRowId = `gate-${job.job_id}`;
 
   // 자동 열림(종단 실패의 실패 단계 로그 1건). 사용자가 한 번이라도 고르거나 닫았으면 덮어쓰지 않는다. 손대지 않은 동안은
   // 모델을 따른다(리뷰 3차): 모델이 판정을 고쳐 자동 열림을 거두거나 바꾸면 자동으로 연 뷰어도 닫거나 바꾼다
@@ -462,22 +457,20 @@ export function JobStages({ job, events, jobCount = 1, refIso, batchChild = fals
   }, [auto?.stage, auto?.key, touched, syncAuto]);
 
   // 배너 CTA(「실패 지점 로그 보기」 등)의 이동 요청: 선택이 그려진 다음 프레임에 뷰어로 스크롤 + 포커스.
-  // 「컨펌하러 가기」는 관문 줄로 스크롤하고 그 줄의 「작업 컨펌」 버튼에 포커스한다(줄 자체는 포커스 대상이 아니다).
   const lastReveal = useRef(0);
   const reveal = nav.reveal;
   useEffect(() => {
     if (!reveal || reveal.token === lastReveal.current) return;
     lastReveal.current = reveal.token;
     const target = reveal.target;
-    const id = target === "previewResult" ? previewHeadingId : target === "confirm" ? gateRowId : viewerId(target);
+    const id = target === "previewResult" ? previewHeadingId : viewerId(target);
     const reduced = typeof window.matchMedia === "function"
       && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const raf = requestAnimationFrame(() => {
       const el = document.getElementById(id);
       if (!el) return;
-      el.scrollIntoView?.({ block: target === "confirm" ? "center" : "start", behavior: reduced ? "auto" : "smooth" });
-      const focusEl = target === "confirm" ? el.querySelector<HTMLElement>("[data-confirm-trigger] button") : el;
-      focusEl?.focus({ preventScroll: true });
+      el.scrollIntoView?.({ block: "start", behavior: reduced ? "auto" : "smooth" });
+      el.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
   }, [reveal?.token]);
@@ -561,7 +554,7 @@ export function JobStages({ job, events, jobCount = 1, refIso, batchChild = fals
       </StageSection>
       {model.flow === "previewed" && model.gate ? (
         <GateRow job={job} model={model} refIso={refIso} batchChild={batchChild}
-                 showConfirm={confirmOnGate && !batchChild} rowId={gateRowId} resultOwner={resultOwner} />
+                 showConfirm={confirmOnGate && !batchChild} />
       ) : (
         <div className="ml-3 border-l-2 border-dotted border-line py-2 pl-4 text-xs text-ink/70">
           미리보기·컨펌 없이 바로 실행됩니다
