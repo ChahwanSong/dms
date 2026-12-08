@@ -144,14 +144,16 @@ class BatchSchedulesRepository:
 
     def list(self, schedule_id=None) -> "list[dict]":
         """스케줄 행 + 배치 요약(batch: {batch_id, name, operation, status, item_count, requester_id, auto_confirm,
-        auto_confirm_by, options, storage, source_storage, destination_storage} | None -- 배치 행이 없으면 None). 첫 항목은
+        auto_confirm_by, skip_preview, skip_preview_by, options, storage, source_storage, destination_storage} | None -- 배치 행이
+        없으면 None; skip_preview·skip_preview_by = 미리보기 생략, 2026-12-08 -- 스케줄 화면의 「생략」 칩·동의 문구). 첫 항목은
         ORDER BY seq LIMIT 1(단건 삭제로 seq 에 구멍이 있어도). 대상 스토리지는 배치 목록 열과 같은 판정
         (batches._storage_fields). 순서: 만든 순 최신 먼저."""
         where, params = ("WHERE s.schedule_id = :s", {"s": schedule_id}) if schedule_id is not None else ("", {})
         rows = self._db.query(
             f"""SELECT s.*, b.batch_id AS b_batch_id, b.name AS b_name, b.operation AS b_operation,
                        b.status AS b_status, b.item_count AS b_item_count, b.requester_id AS b_requester_id,
-                       b.auto_confirm_by AS b_auto_confirm_by, b.options AS b_options,
+                       b.auto_confirm_by AS b_auto_confirm_by, b.skip_preview_by AS b_skip_preview_by,
+                       b.options AS b_options,
                        (SELECT bi.payload FROM batch_items bi WHERE bi.batch_id = s.batch_id
                          ORDER BY bi.seq LIMIT 1) AS b_first_payload
                   FROM batch_schedules s LEFT JOIN batches b ON b.batch_id = s.batch_id
@@ -167,6 +169,7 @@ class BatchSchedulesRepository:
                 options = _load_json_or_none(b["options"])
                 name = b["name"]
                 acb = b["auto_confirm_by"]
+                spb = b["skip_preview_by"]
                 row["batch"] = {
                     "batch_id": b["batch_id"],
                     "name": name if isinstance(name, str) and name.strip() != "" else None,
@@ -175,6 +178,8 @@ class BatchSchedulesRepository:
                     "requester_id": b["requester_id"],
                     "auto_confirm": acb is not None,
                     "auto_confirm_by": acb if isinstance(acb, str) else None,
+                    "skip_preview": spb is not None,
+                    "skip_preview_by": spb if isinstance(spb, str) else None,
                     "options": options if isinstance(options, dict) else None,
                     **_storage_fields(b["first_payload"]),
                 }

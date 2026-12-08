@@ -9,7 +9,7 @@ from .observability import ObservabilityRepository
 from .text_search import contains_pattern
 
 _JSON_COLUMNS = ("options", "worker_pool", "precondition", "result_summary",
-                 "preview_summary", "volcano_job_ref", "phase_refs")
+                 "preview_summary", "volcano_job_ref", "phase_refs", "skip_preview_grant")
 
 # set_job_state는 stepper.py(actor="stepper")와 batch_orchestrator.py
 # (actor="batch-orchestrator") 말고도 API 라우트(actor=identity.actor, 즉 실제
@@ -31,7 +31,8 @@ _ROW_COLUMNS_SANS_DIAG = (
     "reason_code, preview_fingerprint, preview_expires_at, preview_summary, volcano_job_ref, "
     "artifact_uri, result_summary, files_count, bytes_count, worker_pool, "
     "precondition, confirmed_fingerprint, phase_refs, submit_wait_seconds, "
-    "exec_submitted_at, sched_wait_seconds, pods_gc_at, artifacts_expired_at, created_at, updated_at")
+    "exec_submitted_at, sched_wait_seconds, pods_gc_at, artifacts_expired_at, skip_preview_grant, "
+    "created_at, updated_at")
 
 
 # 사용량 분석의 IN 목록 한 문장 상한(recent_scans_for_targets·jobs_by_ids) -- scan_digests._CHUNK 와 같은 값. 라우트도

@@ -5,13 +5,15 @@ from pydantic import BaseModel, StrictBool
 from ..batch_csv import MAX_CSV_BYTES, export_items_csv, parse_items_csv, template_csv
 from ..batch_item_search import matching_heads
 from ..batch_orchestrator import auto_confirm_hold, direct_tool_counts, preview_files
+from ..batch_scheduler import is_destructive
 from ..batch_cancel import mark_cancel_reached, record_item_terminal, settle_child
 from ..domain import (DataJobState, DomainValidationError, Operation, auto_confirmable, build_data_payload,
-                      confirm_gated, validate_batch, validate_batch_controls,
+                      confirm_gated, skip_previewable, validate_batch, validate_batch_controls,
                       validate_batch_options, validate_owner_username)
 from ..execution import ExecutionError
 from ..privileged import privileged_names
 from ..repositories.batches import DELETING
+from ..skip_preview import skip_preview_hold
 from .auth import Identity, audit_actor, require_admin, require_session_admin
 from .cancel import terminate_job
 from .routes_requests import reject_when_maintenance
@@ -73,6 +75,13 @@ class BatchBody(BaseModel):
     # 켜는 순간으로 당겨 받는다 -- 켜면 그 뒤 모든 회차의 삭제를 사람이 다시 보지 않기 때문이다. sync·끈 생성은 이 키를 보지
     # 않는다(실어도 무시).
     acknowledge_irreversible: StrictBool | None = None
+    # 미리보기 생략(2026-12-08 -- skip_preview 모듈): true 면 sync·rm 자식이 사전 점검 뒤 미리보기·확인 없이 실행된다. **명시
+    # true 만**(StrictBool -- "yes"·1 은 422). 자동 확인의 상위 단계라 auto_confirm 도 true 여야 한다(422
+    # batch_skip_preview_requires_auto_confirm). 검사는 _check_skip_preview_enable.
+    skip_preview: StrictBool = False
+    # 파괴적 배치(rm·delete 를 켠 sync -- batch_scheduler.is_destructive)에서 생략을 켤 때의 「미리보기 없이 되돌릴 수 없음」 동의
+    # -- 명시 true 만(없으면 422 batch_skip_preview_ack_required, 감사 행 skip_preview_on 에 남는다). 비파괴 sync·끈 생성은 보지 않는다.
+    acknowledge_skip_preview: StrictBool | None = None
 
 
 def _check_auto_confirm_enable(operation: str, acknowledge_irreversible: bool | None) -> None:
@@ -97,6 +106,39 @@ def _auto_confirm_audit(operation: str) -> dict | None:
     """켤 때 감사 행 after 에 덧붙일 사실 -- rm 은 「되돌릴 수 없음」 동의(_check_auto_confirm_enable 이 방금 True 를
     확인했다). sync 는 덧붙일 것이 없다."""
     return {"acknowledged_irreversible": True} if operation == Operation.RM.value else None
+
+
+def _check_skip_preview_enable(operation: str, options, *, auto_on: bool, ack_irreversible: bool | None,
+                               ack_skip_preview: bool | None, auto_owner_changes: bool) -> dict:
+    """미리보기 생략을 **켜는** 요청(생성 skip_preview true, 실행 설정 변경의 꺼짐 → 켜짐)의 검사 -- 켜는 두 라우트가 이 함수
+    하나를 쓴다(_check_auto_confirm_enable 과 같은 관례). 순서(첫 해당이 사유):
+      1) 결과로 자동 실행이 꺼져 있으면(auto_on 이 True 아님) 422 batch_skip_preview_requires_auto_confirm -- 생략은 자동 확인의
+         상위 단계다(물러설 아래 단계가 같은 사람의 자동 확인이어야 한다 -- skip_preview 모듈).
+      2) 연산이 생략 집합(domain.skip_previewable) 밖이면 422 skip_preview_sync_rm_only. (생성의 scan 은 이 앞에서
+         _check_auto_confirm_enable 이 auto_confirm_sync_only 를 낸다 -- 자동 실행 규칙이 먼저다.)
+      3) rm 이고 이 요청으로 auto_confirm_by 가 이 사람으로 바뀌는데(auto_owner_changes -- 새로 켜기·다른 사람에게서 넘겨받기;
+         생성은 늘 참) 「되돌릴 수 없음」 동의가 없으면 422 batch_rm_auto_confirm_ack_required -- 자동 실행 소유가 바뀌는 순간의
+         동의는 자동 확인을 켤 때와 같다. 이미 이 사람이 켠 자동 실행이면 그때 동의했다.
+      4) 파괴적 배치(batch_scheduler.is_destructive -- rm, delete 를 켠 sync)인데 「미리보기 없이」 동의가 없으면 422
+         batch_skip_preview_ack_required. 비파괴 sync 는 동의를 받지 않는다(같은 배치의 자동 확인도 동의가 없다 -- 경고 문구만).
+    반환 = 감사 행 after 에 덧붙일 「이 요청이 실제로 받은 동의」({"acknowledged_irreversible": True}(3 을 지났을 때),
+    {"acknowledged_skip_preview": True}(4 를 지났을 때)) -- 동의는 DB 열이 아니라 감사 행에만 남는다(자동 확인과 같은 원칙: 켠 사람
+    칸을 쓸 수 있는 손은 동의 칸도 쓸 수 있어 방어는 자격 재확인이고 동의 칸은 기록이다). 서버가 보는 이유도 같다: 그 체크는 새
+    포탈에만 있다."""
+    if auto_on is not True:
+        raise HTTPException(status_code=422, detail="batch_skip_preview_requires_auto_confirm")
+    if not skip_previewable(operation):
+        raise HTTPException(status_code=422, detail="skip_preview_sync_rm_only")
+    extra = {}
+    if operation == Operation.RM.value and auto_owner_changes:
+        if ack_irreversible is not True:
+            raise HTTPException(status_code=422, detail="batch_rm_auto_confirm_ack_required")
+        extra["acknowledged_irreversible"] = True
+    if is_destructive(operation, options):
+        if ack_skip_preview is not True:
+            raise HTTPException(status_code=422, detail="batch_skip_preview_ack_required")
+        extra["acknowledged_skip_preview"] = True
+    return extra
 
 
 def _require_batch_privilege(request: Request, identity: Identity) -> None:
@@ -143,6 +185,17 @@ def create_batch(body: BatchBody, request: Request, identity: Identity = Depends
         raise HTTPException(status_code=422, detail=getattr(e, "reason_code", "invalid_batch"))
     if body.auto_confirm:
         _check_auto_confirm_enable(body.operation, body.acknowledge_irreversible)
+    skip_audit = None
+    if body.skip_preview:
+        # 생성은 자동 실행 소유가 늘 이 사람으로 생긴다(auto_owner_changes True) -- rm 이면 위 검사가 이미 동의를 봤다.
+        acks = _check_skip_preview_enable(body.operation, body.options, auto_on=body.auto_confirm,
+                                          ack_irreversible=body.acknowledge_irreversible,
+                                          ack_skip_preview=body.acknowledge_skip_preview, auto_owner_changes=True)
+        skip_audit = {"destructive": is_destructive(body.operation, body.options)}
+        if acks.get("acknowledged_skip_preview") is True:
+            skip_audit["acknowledged_skip_preview"] = True
+    # 생략 배치도 생성 상태는 바꾸지 않는다(sync·rm 은 Previewing) -- orchestrator 가 생략이 유효하면 동의 절 CAS + 감사
+    # (batch/skip_preview_run)로 Running 으로 넘긴다.
     status = "Previewing" if confirm_gated(body.operation) else "Running"
     bid = request.app.state.repos.batches.create(
         operation=body.operation, requester_id=identity.actor, actor=identity.actor,
@@ -156,7 +209,9 @@ def create_batch(body: BatchBody, request: Request, identity: Identity = Depends
         # 자동 확인은 켠 사람으로 남긴다 -- 확인 직전 그 사람의 자격을 다시 본다(batch_orchestrator.auto_confirm_hold).
         # 이 줄에 오기 전에 특권 3중 게이트(세션 포함)를 통과했다. 켰으면 같은 트랜잭션에 감사 행(auto_confirm_on, rm 은 동의).
         auto_confirm_by=identity.actor if body.auto_confirm else None,
-        auto_confirm_audit=_auto_confirm_audit(body.operation) if body.auto_confirm else None)
+        auto_confirm_audit=_auto_confirm_audit(body.operation) if body.auto_confirm else None,
+        # 미리보기 생략은 자동 확인과 **같은 사람**으로 남긴다(불변식 -- skip_preview 모듈). 같은 트랜잭션에 감사 행 skip_preview_on.
+        skip_preview_by=identity.actor if body.skip_preview else None, skip_preview_audit=skip_audit)
     return {"batch_id": bid, "status": status}
 
 
@@ -292,6 +347,13 @@ class BatchExecutionBody(BaseModel):
     # rm 배치의 꺼짐 → 켜짐에만 필요한 「되돌릴 수 없음」 동의(BatchBody 와 같은 계약 -- 명시 true 만). 끄기·이미 켜짐·sync 는
     # 보지 않는다.
     acknowledge_irreversible: StrictBool | None = None
+    # 미리보기 생략 켜기·끄기(2026-12-08). null 은 뜻이 없어 422(auto_confirm 과 같다). 켜기는 결과 자동 실행이 켜져 있어야 하고
+    # (본문 auto_confirm: true 또는 지금 켜짐 ∧ 본문이 끄지 않음), 켤 때 auto_confirm_by 도 이 관리자로 다시 쓴다(불변식 「같은 사람」
+    # -- 다른 사람의 자동 실행을 넘겨받으면 rm 은 acknowledge_irreversible 도 필요). 이미 켜져 있으면 변경 없음.
+    skip_preview: StrictBool | None = None
+    # 파괴적 배치(rm·delete sync)에서 생략을 켜거나, 생략이 켜진 채 옵션 변경이 배치를 파괴적으로 만들 때(sync delete
+    # false → true)의 「미리보기 없이 되돌릴 수 없음」 동의 -- BatchBody 와 같은 계약(명시 true 만).
+    acknowledge_skip_preview: StrictBool | None = None
 
 
 @router.patch("/api/admin/batches/{batch_id}/execution")
@@ -307,7 +369,10 @@ def patch_batch_execution(batch_id: str, body: BatchExecutionBody, request: Requ
     바꾸는 것이 동선이다. 바꿀 수 없는 것: 실행 신원(owner_username)·연산·항목(항목은 항목 편집 라우트 몫).
     자동 확인(auto_confirm -- sync 2026-10-11, rm 2026-10-21)도 여기서 켜고 끈다 -- 켜기는 이 특권 게이트를 통과한 관리자만
     (켠 사람으로 남는다, rm 은 「되돌릴 수 없음」 동의까지 -- 감사 행 after 에 남는다), 진행 중에 끄기만은
-    :auto-confirm-off(어느 상태에서나).
+    :auto-confirm-off(어느 상태에서나). 미리보기 생략(skip_preview, 2026-12-08)도 여기서 켜고 끈다(_skip_preview_change -- 켤 때
+    auto_confirm_by 도 이 관리자로 다시 쓰고, auto_confirm: false 는 생략까지 끄고, 생략이 켜진 채 옵션이 배치를 파괴적으로 만들면
+    acknowledge_skip_preview 가 필요하다). 감사 after 의 audit_extra 는 이 요청이 실제로 받은 동의만 싣는다. 진행 중 끄기는
+    :skip-preview-off.
 
     특권: 생성과 같은 3중 게이트(_require_batch_privilege). 검증: 생성과 같은 규칙(validate_batch_controls +
     validate_batch_options -- rm 은 recursive 동의까지) -- 옛 규칙의 옵션(이름 chown 등)이 남은 배치도 여기서 고치면
@@ -332,6 +397,8 @@ def patch_batch_execution(batch_id: str, body: BatchExecutionBody, request: Requ
         turning_on = sent["auto_confirm"] is True and b["auto_confirm"] is not True
         if turning_on:
             _check_auto_confirm_enable(b["operation"], body.acknowledge_irreversible)
+    if "skip_preview" in sent and sent["skip_preview"] is None:
+        raise HTTPException(status_code=422, detail="invalid_option")
     merged = {k: (sent[k] if k in sent else b[k]) for k in _EXECUTION_SETTINGS}
     try:
         # 보내지 않은 키도 DB 값으로 다시 검증한다(DB 가 신뢰 경계) -- 결과로 남을 설정 전체가 지금 규칙에 맞아야 한다.
@@ -345,12 +412,52 @@ def patch_batch_execution(batch_id: str, body: BatchExecutionBody, request: Requ
     if "auto_confirm" in sent and sent["auto_confirm"] != b["auto_confirm"]:
         # 켜면 켠 사람(특권 게이트를 통과한 이 세션 관리자 -- 확인 직전 이 사람의 자격을 다시 본다), 끄면 NULL.
         changed["auto_confirm_by"] = identity.actor if sent["auto_confirm"] else None
+    audit_extra = dict(_auto_confirm_audit(b["operation"]) or {}) if turning_on else {}
+    audit_extra.update(_skip_preview_change(b, sent, body, merged_options=merged["options"], actor=identity.actor,
+                                            changed=changed))
     if changed and not repo.update_execution_settings(
             batch_id, changed, before={k: b[k] for k in changed}, actor=identity.actor,
-            audit_extra=_auto_confirm_audit(b["operation"]) if turning_on else None):
+            audit_extra=audit_extra or None):
         # 위에서 종단을 봤는데 가드가 0 행 = 그 사이 재실행이 시작됐다(또는 동시 삭제의 극소 창).
         raise HTTPException(status_code=409, detail="batch_settings_locked")
     return repo.get(batch_id)
+
+
+def _skip_preview_change(b, sent, body, *, merged_options, actor, changed) -> dict:
+    """실행 설정 변경(patch_batch_execution)의 미리보기 생략 몫 -- changed 에 열 값(skip_preview_by·auto_confirm_by)을 더하고,
+    감사 after 에 덧붙일 「이 요청이 실제로 받은 동의」를 돌려준다. 규칙(설계 2026-12-08 §2-3):
+      - 본문 skip_preview: true 인데 결과 자동 실행이 꺼짐(본문 auto_confirm: false 포함) → 422 batch_skip_preview_requires_auto_confirm
+        (이미 켜진 생략에 auto_confirm: false 와 함께 true 를 실어도 같다 -- 모순된 본문).
+      - 꺼짐 → 켜짐: _check_skip_preview_enable(결과 옵션). skip_preview_by = auto_confirm_by = 이 관리자(소유를 다시 가져와 불변식
+        「같은 사람」을 지킨다). auto_confirm_by 가 이 요청으로 이 관리자로 바뀌면(새로 켜기·넘겨받기) rm 은 「되돌릴 수 없음」 동의도.
+      - 켜짐 → 꺼짐(본문 skip_preview: false, 또는 auto_confirm: false 가 자동 실행을 끔): skip_preview_by = NULL.
+      - 켜진 채 유지인데 옵션 변경이 배치를 파괴적으로 만듦(sync delete false → true): acknowledge_skip_preview 가 있어야 한다(422
+        batch_skip_preview_ack_required) -- 비파괴 sync 로 켠(동의 없는) 생략이 그대로 root 미러 삭제를 미리보기 없이 돌리지 않게.
+      - 이미 켜진 생략에 true 를 다시 보냄: 변경 없음(파괴적 전환이 없으면 동의를 보지 않는다)."""
+    auto_result = sent["auto_confirm"] if "auto_confirm" in sent else b["auto_confirm"]
+    skip_now = b.get("skip_preview_by") is not None
+    want = sent.get("skip_preview")
+    if want is True and auto_result is not True:
+        raise HTTPException(status_code=422, detail="batch_skip_preview_requires_auto_confirm")
+    op = b["operation"]
+    if want is True and not skip_now:
+        owner_changes = b.get("auto_confirm_by") != actor
+        extra = _check_skip_preview_enable(op, merged_options, auto_on=auto_result,
+                                           ack_irreversible=body.acknowledge_irreversible,
+                                           ack_skip_preview=body.acknowledge_skip_preview,
+                                           auto_owner_changes=owner_changes)
+        changed["skip_preview_by"] = actor
+        if owner_changes:
+            changed["auto_confirm_by"] = actor
+        return extra
+    if skip_now and (want is False or auto_result is not True):
+        changed["skip_preview_by"] = None
+        return {}
+    if skip_now and not is_destructive(op, b["options"]) and is_destructive(op, merged_options):
+        if body.acknowledge_skip_preview is not True:
+            raise HTTPException(status_code=422, detail="batch_skip_preview_ack_required")
+        return {"acknowledged_skip_preview": True}
+    return {}
 
 
 @router.delete("/api/admin/batches/{batch_id}")
@@ -417,6 +524,19 @@ def _auto_confirm_hold_for(request, b):
             if b["auto_confirm"] and b["status"] in _PREVIEW_STATES else None)
 
 
+# 미리보기 생략 보류를 계산하는 배치 상태(2026-12-08): 자동 확인과 달리 Running 도 -- 생략 배치는 Running 에서 Queued 를 바로
+# 만들고 자식마다 승인을 받으므로, 브레이크 직후·자격 상실 때 「남은 항목은 미리보기를 거친다」를 화면이 말해야 한다.
+_SKIP_HOLD_STATES = ("Previewing", "PreviewReady", "Running")
+
+
+def _skip_preview_hold_for(request, b):
+    """미리보기 생략이 켜진 진행 중 배치가 지금 생략하면 보류될 사유(없으면 null) -- orchestrator·stepper 와 같은 술어
+    (skip_preview.skip_preview_hold). 꺼졌거나 끝난 배치는 null(판정할 것이 없다). 켜졌을 때만 부르므로 「꺼짐」
+    (skip_preview_off)은 여기서 나오지 않는다."""
+    return (skip_preview_hold(request.app.state.repos, request.app.state.settings, b)
+            if b["skip_preview"] and b["status"] in _SKIP_HOLD_STATES else None)
+
+
 @router.get("/api/admin/batches/{batch_id}")
 def get_batch(batch_id: str, request: Request,
               view: "str | None" = Query(None, pattern=_DETAIL_VIEW),
@@ -427,14 +547,14 @@ def get_batch(batch_id: str, request: Request,
               identity: Identity = Depends(require_admin)):
     """배치 상세. view 로 무게를 고른다(2026-11-16 사용자 보고 「항목이 수백 개를 넘으면 느려지고 응답 없음」 -- 전 항목 상세 조인
     (항목당 잡 서브쿼리 5개)을 2.5초마다 받아 전 행을 다시 그리던 것이 원인이었다):
-      없음·all  배치 행 + items(전 항목 상세 조인) + auto_confirm_hold -- 지금 그대로. view 없음을 바꾸지 않는 이유: 롤링 중
+      없음·all  배치 행 + items(전 항목 상세 조인) + auto_confirm_hold + skip_preview_hold -- 지금 그대로. view 없음을 바꾸지 않는 이유: 롤링 중
                 옛 포탈 탭이 항목 없는 응답을 받으면 확인 창이 「0 / 전체 0」으로 열리고 그 확인을 서버가 받는다(회차·동의가
                 맞으니) -- root 삭제의 맹목 승인이다. all 은 새 포탈의 확인 창 전용 1회 조회(같은 코드 경로) -- 확인 창의
                 집계·rm 삭제 대상 목록은 쪽이 아니라 전체여야 한다(감사 행 preview_files 와 같은 집합).
                 배치 행을 **먼저** 읽고 항목을 읽는다: 확인 창이 고정하는 회차(preview_round)가 보여 준 항목보다 오래되지 않게
                 -- 회차 뒤에 항목이 바뀌면(추가·재실행 → Previewing 복귀, 다음 PreviewReady 에서 회차 +1) :confirm 의 상태·
                 회차 CAS 가 거부한다. 반대 순서면 옛 항목에 새 회차가 붙어 본 적 없는 항목이 확인에 묻힌다.
-      summary   배치 행 + auto_confirm_hold + item_overview(item_total·status_counts·first_payload·스토리지 세 키) +
+      summary   배치 행 + auto_confirm_hold + skip_preview_hold + item_overview(item_total·status_counts·first_payload·스토리지 세 키) +
                 executing_count + direct_tools -- items 없음(2.5초 폴링의 머리). executing_count 는 확인 게이트 배치가
                 미리보기 단계(Previewing·PreviewReady)일 때만 세고 그 밖은 null(배너가 없다 -- null 은 「말할 것 없음」,
                 0 은 정상값). direct_tools 는 options.direct 가 명시 true 일 때만 {tools_known, nsync, undecided}, 아니면
@@ -450,6 +570,9 @@ def get_batch(batch_id: str, request: Request,
       payloads  {items: [{seq, payload, status}]} 전 항목(상세 조인 없음) -- 「현재 항목 CSV」·rm 항목 추가의 겹침 즉답이 창을
                 열 때 1회. 행 payload 라 list_items 그대로 읽는다(깨진 JSON 이면 view 없음과 같이 실패 -- CSV 왕복에 None 을
                 섞지 않는다).
+    skip_preview_hold(2026-12-08, 없음·all·summary): 미리보기 생략이 켜진 배치가 Previewing·PreviewReady·Running 이면 지금 생략하면
+    보류될 사유(skip_preview.skip_preview_hold -- null = 곧 생략), 그 밖(꺼짐·종단)은 null. 배치 행의 skip_preview(bool)·
+    skip_preview_by 는 _hydrate 가 싣는다.
     모두 읽기라 require_admin 이고 유지보수 중에도 받는다(다른 관리 GET 과 같다)."""
     repos = request.app.state.repos
     repo = repos.batches
@@ -475,6 +598,7 @@ def get_batch(batch_id: str, request: Request,
                           for it in repo.list_items(batch_id)]}
     if view == "summary":
         b["auto_confirm_hold"] = _auto_confirm_hold_for(request, b)
+        b["skip_preview_hold"] = _skip_preview_hold_for(request, b)
         b.update(repo.item_overview(batch_id))
         b["executing_count"] = (repo.count_executing_items(batch_id)
                                 if confirm_gated(b["operation"]) and b["status"] in _PREVIEW_STATES else None)
@@ -486,6 +610,7 @@ def get_batch(batch_id: str, request: Request,
     # list_items 와 분리돼 있다(repo docstring 참고).
     b["items"] = repo.list_items_detail(batch_id)
     b["auto_confirm_hold"] = _auto_confirm_hold_for(request, b)
+    b["skip_preview_hold"] = _skip_preview_hold_for(request, b)
     return b
 
 
@@ -496,11 +621,32 @@ def disable_batch_auto_confirm(batch_id: str, request: Request,
     진행 중에 쓸 수 있어야 한다(켜기는 생성·실행 설정 변경 -- 특권 게이트·종단 한정). 실행을 줄이기만 하는 라우트라
     require_admin 그대로다(항목 삭제·취소와 같은 블록 주석의 규칙). 유지보수 중에도 받는다 -- 취소처럼 멈추는 쪽의
     동작이다. 이미 꺼져 있으면 아무것도 쓰지 않고 지금 배치를 돌려준다(멱등). 이미 확인된 회차(Running)는 되돌리지
-    않는다 -- 다음 확인(항목 추가·재실행 뒤)부터 사람이 한다."""
+    않는다 -- 다음 확인(항목 추가·재실행 뒤)부터 사람이 한다. 미리보기 생략(2026-12-08)도 함께 끈다(생략은 자동 확인의 상위
+    단계 -- 결과는 「직접 확인」; 감사 before·after 에 skip_preview_by 는 켜져 있었을 때만 -- BatchesRepository.disable_auto_confirm)."""
     repo = request.app.state.repos.batches
     if repo.get(batch_id) is None:
         raise HTTPException(status_code=404, detail="batch_not_found")
     repo.disable_auto_confirm(batch_id, actor=identity.actor)
+    b = repo.get(batch_id)
+    if b is None:
+        raise HTTPException(status_code=404, detail="batch_not_found")
+    return b
+
+
+@router.post("/api/admin/batches/{batch_id}:skip-preview-off")
+def disable_batch_skip_preview(batch_id: str, request: Request,
+                               identity: Identity = Depends(require_admin)):
+    """미리보기 생략 끄기(2026-12-08) -- 어느 상태에서나. 결과는 「미리보기 후 자동 실행」이다(자동 확인은 그대로 -- 모두 끄려면
+    :auto-confirm-off). :auto-confirm-off 와 같은 브레이크 계약: 실행을 줄이기만 하므로 require_admin(공유 토큰 허용)이고 유지보수
+    중에도 받으며 멱등이다(이미 꺼져 있으면 쓰지 않는다). 켜기는 생성·실행 설정 변경(특권 3중 게이트·종단 한정)뿐이다.
+    끈 뒤: 이미 Executing 인 자식은 끝까지 돈다. Preflight 를 마치는 자식은 stepper 의 원자 승인(batches FOR SHARE 아래 CAS)이 0 행이라
+    미리보기로 물러서고, Queued 항목은 orchestrator 가 Previewing 으로 되돌려 미리보기 → 자동 확인 경로로 보낸다. 자동 확인 없이
+    생략 칸만 남은 행(변조·옛 행 -- 보류 skip_preview_without_auto_confirm)도 이 라우트가 지운다. 감사 batch/skip_preview_off
+    (actor = audit_actor -- 공유 토큰이면 출처 표시)."""
+    repo = request.app.state.repos.batches
+    if repo.get(batch_id) is None:
+        raise HTTPException(status_code=404, detail="batch_not_found")
+    repo.disable_skip_preview(batch_id, actor=audit_actor(identity))
     b = repo.get(batch_id)
     if b is None:
         raise HTTPException(status_code=404, detail="batch_not_found")
@@ -533,7 +679,8 @@ def disable_batch_auto_confirm(batch_id: str, request: Request,
 
 _TERMINAL_BATCH = ("Completed", "Cancelled")
 # patch_batch_execution 이 바꿀 수 있는 키 = repositories.batches._SETTINGS_COLUMNS 의 거울(repo 가 밖의 키를 거부).
-# 예외 하나: 본문 auto_confirm(bool)은 열 auto_confirm_by(켠 사람 | NULL)로 바꿔 넘긴다 -- 그래서 여기 없다.
+# 예외 둘: 본문 auto_confirm·skip_preview(bool)은 열 auto_confirm_by·skip_preview_by(켠 사람 | NULL)로 바꿔 넘긴다 -- 그래서
+# 여기 없다(_skip_preview_change).
 _EXECUTION_SETTINGS = ("max_concurrency", "priority", "node_count", "procs_per_node", "options")
 # repositories.batches._ACTIVE 의 거울: orchestrator 가 실제로 굴리는 상태
 # (list_active). PreviewReady 는 여기 없다 — 확인 대기는 루프 밖이다.

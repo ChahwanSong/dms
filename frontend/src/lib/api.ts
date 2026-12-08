@@ -264,6 +264,12 @@ export const REASON_MESSAGES: Record<string, string> = {
   auto_confirm_not_privileged: "자동 실행을 켠 관리자가 지금 특권 실행 목록에 없어 자동 실행이 보류됐습니다 — 미리보기를 보고 「배치 확인」을 눌러 주세요",
   auto_confirm_not_admin: "자동 실행을 켠 계정이 지금 관리자가 아니거나 비활성이라 자동 실행이 보류됐습니다 — 미리보기를 보고 「배치 확인」을 눌러 주세요",
   auto_confirm_privileged_disabled: "이 사이트의 특권(root) 실행이 꺼져 있어 자동 실행이 보류됐습니다 — 배치는 root 로 실행되므로 특권 실행을 다시 켜기 전에는 「배치 확인」을 눌러도 항목이 실행되지 않을 수 있습니다",
+  // 배치 미리보기 생략(2026-12-08 — skip_preview·routes_batches): 켜기 거부와 보류 사유. 보류 중에는 위 auto_confirm_* 사유도 재사용한다.
+  batch_skip_preview_requires_auto_confirm: "미리보기 없이 실행은 「미리보기 후 자동 실행」을 켠 배치에서만 쓸 수 있습니다 — 자동 실행도 함께 켜세요",
+  skip_preview_sync_rm_only: "미리보기 없이 실행은 sync·rm 배치만 지원합니다 — scan 은 원래 미리보기가 없습니다",
+  batch_skip_preview_ack_required: "미리보기 없이 삭제(rm·미러 삭제)하려면 「미리보기·확인 없이 되돌릴 수 없음」 동의가 필요합니다 — 화면을 새로고침한 뒤 경고를 읽고 동의 체크를 켜세요",
+  skip_preview_without_auto_confirm: "미리보기 생략과 자동 실행을 켠 사람이 맞지 않아 미리보기를 거칩니다 — 「미리보기 생략 끄기」 뒤 실행 설정에서 다시 켜 주세요",
+  skip_preview_off: "미리보기 생략이 꺼져 있습니다",
   // 배치 스케줄러(2026-11-16 — batch_scheduler·routes_batch_schedules): 라우트 거부와 회차 결과(건너뜀·놓침·일시정지) 사유.
   // 이름·문구는 dms-ssc 라인과 같다(골라서 cherry-pick) — 요청자 자격만 k8s 문구(낮출 비 root 신원이 없어 자식이 거부된다).
   invalid_batch_schedule: "실행 주기 설정이 올바르지 않습니다 — 매일·매주(요일 1개 이상)·매월(1~31일)·N시간마다(1·2·3·4·6·8·12) 중 하나와 시각(KST)을 다시 고르세요",

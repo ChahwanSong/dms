@@ -112,6 +112,22 @@ def test_feature_flag_off_denied(db):
     assert r.json()["detail"] == "privileged_not_authorized"
 
 
+def test_skip_preview_batch_goes_through_the_same_privileged_gate(db):
+    # 미리보기 생략(2026-12-08)은 자동 확인과 같은 3중 게이트 뒤에서만 켠다 -- 게이트(403)가 생략 검증(422)보다 앞선다(공유
+    # 토큰이 본문 모양으로 무엇이 막히는지 떠보지 못하게). 통과하면 두 칸이 같은 사람이다.
+    client = _client_with(db, DMS_ALLOW_PRIVILEGED_REQUESTERS="true", DMS_PRIVILEGED_REQUESTERS="ops")
+    body = {"operation": "rm", "max_concurrency": 1, "options": {"recursive": True},
+            "items": [{"storage": "s1", "target": "old"}], "auto_confirm": True, "skip_preview": True}
+    r = client.post("/api/admin/batches", json=body, headers={"Authorization": "Bearer tok-shared"})
+    assert r.status_code == 403 and r.json()["detail"] == "privileged_not_authorized"
+    _admin_login(client)
+    r = client.post("/api/admin/batches", json={**body, "acknowledge_irreversible": True,
+                                                "acknowledge_skip_preview": True})
+    assert r.status_code == 202, r.text
+    b = client.app.state.repos.batches.get(r.json()["batch_id"])
+    assert (b["auto_confirm_by"], b["skip_preview_by"], b["auth_method"]) == ("ops", "ops", "session")
+
+
 def test_invalid_owner_username_rejected(db):
     # 형식 검증은 단건(_validated_payload 의 validate_owner_username)과 같은 도메인
     # 함수 재사용 -- 쓰레기 사용자명이 배치 행에 박제되지 않는다. 게이트(403)가

@@ -78,6 +78,21 @@ def auto_confirmable(operation) -> bool:
     return operation in AUTO_CONFIRMABLE_OPERATIONS
 
 
+# 미리보기 생략(2026-12-08 사용자 요청 「미리보기 후 자동 실행 … 미리보기도 skip 하는 기능」)을 켤 수 있는 연산 -- **명시
+# 집합**이고 자동 확인 집합의 부분집합이다(생략은 자동 실행의 상위 단계 -- tests/test_domain_batch.py 가 ⊆ 를 고정한다). 따로
+# 두는 이유: 나중에 「rm 은 생략 불가」 같은 결정이 생겨도 자동 확인 집합을 건드리지 않게. scan 은 원래 미리보기가 없고, 미지
+# 연산은 생략하지 않는다(fail-closed).
+SKIP_PREVIEW_OPERATIONS = frozenset({Operation.SYNC.value, Operation.RM.value})
+
+
+def skip_previewable(operation) -> bool:
+    """미리보기 생략을 켜고(생성·실행 설정 변경 422 skip_preview_sync_rm_only) 실제로 건너뛰는(skip_preview.skip_preview_hold
+    → orchestrator 의 Previewing→Running 넘김·Running 분기, stepper 승인 SQL 의 연산 IN 목록) 연산인가. 이 술어 하나를 모두가
+    쓴다 -- 두 벌이면 켜는 라우트와 건너뛰는 루프가 어긋난다. 단건 sync·rm 은 이 경로 밖이다(배치 자식만 -- 단건은 사람이
+    미리보기를 보고 컨펌한다)."""
+    return operation in SKIP_PREVIEW_OPERATIONS
+
+
 class Tool(StrEnum):
     DSCAN = "dscan"
     DSYNC = "dsync"

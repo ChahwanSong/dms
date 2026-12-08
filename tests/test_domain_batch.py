@@ -164,3 +164,11 @@ def test_confirm_gated_is_everything_but_scan():
     assert confirm_gated("sync") and confirm_gated("rm")
     assert not confirm_gated("scan")
     assert confirm_gated("bogus")                   # DB 변조 미지 연산은 확인 게이트 쪽(fail-closed)
+
+
+def test_skip_previewable_is_an_explicit_subset_of_auto_confirmable():
+    # 2026-12-08 미리보기 생략: 자동 확인의 상위 단계라 집합도 부분집합이다. scan·미지 연산은 생략하지 않는다(fail-closed).
+    from dms.domain import AUTO_CONFIRMABLE_OPERATIONS, SKIP_PREVIEW_OPERATIONS, skip_previewable
+    assert SKIP_PREVIEW_OPERATIONS <= AUTO_CONFIRMABLE_OPERATIONS
+    assert SKIP_PREVIEW_OPERATIONS == frozenset({"sync", "rm"})
+    assert [skip_previewable(op) for op in ("sync", "rm", "scan", "bogus", None)] == [True, True, False, False, False]

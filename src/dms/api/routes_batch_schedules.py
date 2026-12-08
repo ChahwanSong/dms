@@ -20,8 +20,8 @@
 응답 행 모양(목록·생성·수정·켜기·끄기 공통): 스케줄 열(schedule_id, batch_id, kind, spec, enabled(bool), next_run_at(UTC …Z |
 null), armed_by, created_by, created_at, updated_at, last_run_at, last_outcome, last_reason_code, paused_reason_code) +
 acknowledged_irreversible(bool -- 동의 지문이 있다) + destructive(bool | null -- 지금 배치 기준, 배치 행이 없으면 null) +
-batch(배치 요약 | null: batch_id, name, operation, status, item_count, requester_id, auto_confirm, auto_confirm_by, options,
-storage, source_storage, destination_storage) + **k8s 추가** child_count(재실행 이력 포함 자식 요청 수 -- capped 면 상한 + 1)·
+batch(배치 요약 | null: batch_id, name, operation, status, item_count, requester_id, auto_confirm, auto_confirm_by,
+skip_preview, skip_preview_by(미리보기 생략, 2026-12-08), options, storage, source_storage, destination_storage) + **k8s 추가** child_count(재실행 이력 포함 자식 요청 수 -- capped 면 상한 + 1)·
 child_count_capped·child_count_limit(배치 단위 삭제 상한 = 설정 DMS_BATCH_DELETE_MAX_CHILDREN, 기본 50000 -- 화면의 80% 경고 기준) +
 keep_rounds(회차 보존 수 DMS_BATCH_SCHEDULE_KEEP_ROUNDS -- 2026-11-16 사용자 결정: 스케줄이 있는 배치는 최근 K회차의 자식만 남고
 그보다 오래된 회차의 자식은 컨트롤러 batch-round-prune 루프가 정리한다) + pruned_at(UTC …Z | null)·pruned_total(int | null --

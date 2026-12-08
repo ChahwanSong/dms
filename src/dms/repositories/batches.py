@@ -20,8 +20,10 @@ _ITEM_TERMINAL = ("Succeeded", "Failed", "Rejected", "Cancelled")
 _NO_QUEUED_ITEM = "NOT EXISTS (SELECT 1 FROM batch_items WHERE batch_id = :b AND status = 'Queued')"
 # 종단 배치에서 바꿀 수 있는 실행 설정(update_execution_settings). owner_username·operation·items·auth_method 는
 # 밖이다 -- 실행 신원·특권 재료와 대상은 생성 시점 사실이다(항목은 항목 편집 라우트 몫). auto_confirm_by(sync·rm 자동
-# 확인을 켠 사람, NULL = 꺼짐)는 라우트가 본문 auto_confirm(bool)을 이 값으로 바꿔 넘긴다.
-_SETTINGS_COLUMNS = ("max_concurrency", "priority", "node_count", "procs_per_node", "options", "auto_confirm_by")
+# 확인을 켠 사람, NULL = 꺼짐)는 라우트가 본문 auto_confirm(bool)을 이 값으로 바꿔 넘긴다. skip_preview_by(미리보기 생략을 켠
+# 사람, 2026-12-08)도 같다(본문 skip_preview -- 켤 때는 auto_confirm_by 도 같은 사람으로 함께 쓴다).
+_SETTINGS_COLUMNS = ("max_concurrency", "priority", "node_count", "procs_per_node", "options", "auto_confirm_by",
+                     "skip_preview_by")
 # batch_id 로 배치에 딸린 행을 담는 테이블 중 **배치 삭제 경로**(BatchesRepository.delete, RequestPurgesRepository.
 # delete_batch, 2026-11-19 부터 RequestPurgesRepository.finish_batch_delete -- 아래)가 같은 트랜잭션에서 함께 지우는 것(2026-11-16
 # 배치 스케줄러). FK 가 0건이라 빠지면 지운 배치의 스케줄이 고아로 남아 컨트롤러가 batch_not_found 로 일시정지를 쓴다.
@@ -118,6 +120,8 @@ def _hydrate(row):
     row["options"] = load_json(row["options"])
     # 자동 확인 여부는 켠 사람이 있느냐다(NULL = 꺼짐 -- 구형 행·기본). 화면·API 는 bool 로 읽는다.
     row["auto_confirm"] = row.get("auto_confirm_by") is not None
+    # 미리보기 생략(2026-12-08)도 같은 규칙(켠 사람 NULL = 꺼짐). 유효한지(보류 여부)는 skip_preview.skip_preview_hold 가 따로 본다.
+    row["skip_preview"] = row.get("skip_preview_by") is not None
     # 확인 회차 NULL = 업그레이드 전 행·아직 확인 대기가 된 적 없는 배치 = 0회차(모름이 아니라 정의된 시작값이다 --
     # mark_preview_ready 와 confirm 의 SQL 도 COALESCE(preview_round, 0) 로 같은 규칙을 쓴다).
     if row.get("preview_round") is None:
@@ -136,7 +140,8 @@ class BatchesRepository:
     def create(self, *, operation, requester_id, actor, max_concurrency, options,
                note, items, status, priority=None, node_count=None,
                procs_per_node=None, owner_username=None, auth_method=None,
-               name=None, auto_confirm_by=None, auto_confirm_audit=None) -> str:
+               name=None, auto_confirm_by=None, auto_confirm_audit=None, skip_preview_by=None,
+               skip_preview_audit=None) -> str:
         # priority/node_count/procs_per_node NULL = 미지정(정책 기본) — null≠0
         # (0은 유효값이 아님).
         # owner_username NULL = 비특권 현행. auth_method 기본 None(모름) — 라우트가
@@ -145,6 +150,8 @@ class BatchesRepository:
         # name NULL = 이름 없음 — 라우트가 trim·빈값 접기를 끝낸 값만 넘긴다.
         # auto_confirm_by NULL = 자동 확인 꺼짐(기본) — 라우트가 특권 게이트를 통과한 sync·rm 배치에만 켠 사람을 넘긴다.
         # auto_confirm_audit: 켤 때 감사 행 after 에 덧붙일 사실(rm 의 {"acknowledged_irreversible": True}) — 켰을 때만 본다.
+        # skip_preview_by NULL = 미리보기 생략 꺼짐(기본) — 라우트가 auto_confirm_by 와 같은 사람으로만 넘긴다(불변식). 켰으면 같은
+        # 트랜잭션에 감사 행 skip_preview_on(after 에 skip_preview_audit -- destructive·파괴적이면 acknowledged_skip_preview).
         bid = uuid.uuid4().hex
         now = utc_now_iso()
         with self._db.transaction():
@@ -152,15 +159,15 @@ class BatchesRepository:
                 """INSERT INTO batches (batch_id, operation, requester_id, actor, status,
                        max_concurrency, options, note, item_count, succeeded_count,
                        failed_count, created_at, updated_at, priority, node_count,
-                       procs_per_node, owner_username, auth_method, name, auto_confirm_by)
+                       procs_per_node, owner_username, auth_method, name, auto_confirm_by, skip_preview_by)
                    VALUES (:id,:op,:req,:actor,:st,:mc,:opt,:note,:n,0,0,:now,:now,:pri,:nc,
-                       :ppn,:own,:auth,:name,:acb)""",
+                       :ppn,:own,:auth,:name,:acb,:spb)""",
                 {"id": bid, "op": operation, "req": requester_id, "actor": actor,
                  "st": status, "mc": max_concurrency, "opt": dump_json(options),
                  "note": note, "n": len(items), "now": now,
                  "pri": priority, "nc": node_count, "ppn": procs_per_node,
                  "own": owner_username, "auth": auth_method, "name": name,
-                 "acb": auto_confirm_by})
+                 "acb": auto_confirm_by, "spb": skip_preview_by})
             if auto_confirm_by is not None:
                 # 생성에서 켠 자동 확인도 감사 행으로 남긴다(2026-10-21, rm 자동 확인과 함께) -- 끄기(auto_confirm_off)와
                 # 종단 배치에서 켜기(execution_settings)는 이미 남는데 생성에서 켠 것만 배치 행 말고는 기록이 없었다. rm 은 켠
@@ -173,6 +180,16 @@ class BatchesRepository:
                     {"key": bid, "actor": actor, "b": dump_json({"auto_confirm_by": None}),
                      "a": dump_json({"auto_confirm_by": auto_confirm_by, "operation": operation,
                                      **(auto_confirm_audit or {})}), "at": now})
+            if skip_preview_by is not None:
+                # 미리보기 생략을 켠 사실(2026-12-08) -- 파괴적 배치면 「미리보기 없이 되돌릴 수 없음」 동의(acknowledged_skip_preview)가
+                # 여기 남는 유일한 자리다. 생략 넘김 감사 행(batch/skip_preview_run)의 skip_preview_by 가 이 행을 가리킨다.
+                self._db.execute(
+                    """INSERT INTO audit_log (mutation_class, operation, target_key, actor,
+                           before_state, after_state, at)
+                       VALUES ('batch', 'skip_preview_on', :key, :actor, :b, :a, :at)""",
+                    {"key": bid, "actor": actor, "b": dump_json({"skip_preview_by": None}),
+                     "a": dump_json({"skip_preview_by": skip_preview_by, "operation": operation,
+                                     **(skip_preview_audit or {})}), "at": now})
             for seq, item in enumerate(items):
                 self._db.execute(
                     """INSERT INTO batch_items (batch_id, seq, payload, status, request_id,
@@ -887,25 +904,68 @@ class BatchesRepository:
         끄기는 실행을 줄이기만 한다(다음 확인을 사람이 한다) -- 미리보기 중에 "결과를 보고 직접 확인하겠다" 는 운영자의
         브레이크라 진행 중에 쓸 수 있어야 한다. 켜기는 여기 없다: 생성·실행 설정 변경(특권 게이트, 종단 한정)뿐이다.
         켠 사람(before)을 같은 문장의 조건으로 쓴다 -- 읽은 뒤 그 사이 다른 쓰기가 바꿨으면 0 행이라 감사 행이 거짓
-        before 를 남기지 않는다. 이미 꺼져 있으면 False(쓰지 않는다 -- updated_at 만 튀는 것도 거짓 변경 기록)."""
+        before 를 남기지 않는다. 이미 꺼져 있으면 False(쓰지 않는다 -- updated_at 만 튀는 것도 거짓 변경 기록).
+
+        미리보기 생략(2026-12-08)도 같은 UPDATE 에서 끈다 -- 생략은 자동 확인의 상위 단계라(skip_preview 모듈) 자동 확인 없이 남은
+        생략은 뜻이 없다. 결과는 「직접 확인」이다. 감사 before·after 에는 **skip_preview_by 가 NULL 이 아니었을 때만** 그 키를
+        더한다: 생략이 꺼진 배치의 감사 모양은 이 기능 전과 바이트 단위로 같다(tests/test_batch_auto_confirm.py 의 골든). 읽은
+        skip_preview_by 도 같은 문장의 조건이다(그 사이 바뀌었으면 0 행 -- 거짓 before 를 남기지 않는다). auto_confirm_by 가 NULL 인데
+        skip_preview_by 만 남은 행(변조·옛 행)은 여기서 일찍 돌아간다 -- 그 칸은 disable_skip_preview(:skip-preview-off)가 지운다."""
         now = utc_now_iso()
         with self._db.transaction():
-            row = self._db.query_one("SELECT auto_confirm_by FROM batches WHERE batch_id = :b", {"b": batch_id})
+            row = self._db.query_one("SELECT auto_confirm_by, skip_preview_by FROM batches WHERE batch_id = :b",
+                                     {"b": batch_id})
             if row is None or row["auto_confirm_by"] is None:
                 return False
+            skip_was = row["skip_preview_by"]
+            params = {"now": now, "b": batch_id, "was": row["auto_confirm_by"]}
+            if skip_was is None:
+                skip_guard = " AND skip_preview_by IS NULL"
+            else:
+                skip_guard = " AND skip_preview_by = :skip_was"
+                params["skip_was"] = skip_was
             n = self._db.execute_count(
-                """UPDATE batches SET auto_confirm_by = NULL, updated_at = :now
-                      WHERE batch_id = :b AND auto_confirm_by = :was""",
-                {"now": now, "b": batch_id, "was": row["auto_confirm_by"]})
+                f"""UPDATE batches SET auto_confirm_by = NULL, skip_preview_by = NULL, updated_at = :now
+                      WHERE batch_id = :b AND auto_confirm_by = :was{skip_guard}""", params)
+            if n == 0:
+                return False
+            before = {"auto_confirm_by": row["auto_confirm_by"]}
+            after = {"auto_confirm_by": None}
+            if skip_was is not None:
+                before["skip_preview_by"] = skip_was
+                after["skip_preview_by"] = None
+            self._db.execute(
+                """INSERT INTO audit_log (mutation_class, operation, target_key, actor,
+                       before_state, after_state, at)
+                   VALUES ('batch', 'auto_confirm_off', :key, :actor, :b, :a, :at)""",
+                {"key": batch_id, "actor": actor, "b": dump_json(before), "a": dump_json(after), "at": now})
+        return True
+
+    def disable_skip_preview(self, batch_id, *, actor) -> bool:
+        """미리보기 생략 끄기(2026-12-08, :skip-preview-off) -- **어느 상태에서나**, 감사 행과 한 트랜잭션. 결과는 「미리보기 후
+        자동 실행」이다(auto_confirm_by 는 그대로 -- 모두 끄려면 :auto-confirm-off). 실행을 줄이기만 하므로 켜기와 달리 진행 중에도
+        받는다: 끈 뒤 Preflight 를 마치는 자식은 stepper 의 원자 승인(batches FOR SHARE 아래 CAS)이 0 행이라 미리보기로 물러서고,
+        Queued 항목은 orchestrator Running 분기가 Previewing 으로 되돌린다. 이미 Executing 인 자식은 끝까지 돈다(자동 확인 끄기와
+        같은 규칙). auto_confirm_by 가 NULL 인데 이 칸만 남은 행(변조·옛 행 -- 보류 skip_preview_without_auto_confirm)도 지운다.
+        읽은 값을 같은 문장의 조건으로 쓴다(그 사이 바뀌었으면 0 행 -- 감사 행이 거짓 before 를 남기지 않는다). 이미 꺼져 있으면
+        False(쓰지 않는다)."""
+        now = utc_now_iso()
+        with self._db.transaction():
+            row = self._db.query_one("SELECT skip_preview_by FROM batches WHERE batch_id = :b", {"b": batch_id})
+            if row is None or row["skip_preview_by"] is None:
+                return False
+            n = self._db.execute_count(
+                """UPDATE batches SET skip_preview_by = NULL, updated_at = :now
+                      WHERE batch_id = :b AND skip_preview_by = :was""",
+                {"now": now, "b": batch_id, "was": row["skip_preview_by"]})
             if n == 0:
                 return False
             self._db.execute(
                 """INSERT INTO audit_log (mutation_class, operation, target_key, actor,
                        before_state, after_state, at)
-                   VALUES ('batch', 'auto_confirm_off', :key, :actor, :b, :a, :at)""",
-                {"key": batch_id, "actor": actor,
-                 "b": dump_json({"auto_confirm_by": row["auto_confirm_by"]}),
-                 "a": dump_json({"auto_confirm_by": None}), "at": now})
+                   VALUES ('batch', 'skip_preview_off', :key, :actor, :b, :a, :at)""",
+                {"key": batch_id, "actor": actor, "b": dump_json({"skip_preview_by": row["skip_preview_by"]}),
+                 "a": dump_json({"skip_preview_by": None}), "at": now})
         return True
 
     def delete(self, batch_id, *, actor: str = "system") -> "bool | None":

@@ -118,7 +118,12 @@ def _apply_migrations(db: Database) -> None:
             -- NULL = 꺼짐(기본, 사람이 「배치 확인」).
             -- 켜져 있으면 PreviewReady 에서 orchestrator 가 사람 대신 같은 확인(회차 CAS + 도장 + 감사)을 한다 --
             -- 그 직전에 이 사람의 자격을 다시 본다(batch_orchestrator.auto_confirm_hold).
-            auto_confirm_by TEXT)""",
+            auto_confirm_by TEXT,
+            -- 미리보기 생략(2026-12-08 -- domain.skip_previewable, skip_preview 모듈): 켠 특권 세션 관리자 이름. NULL = 꺼짐
+            -- (기본·구형 행). 자동 확인의 상위 단계라 NULL 이 아니면 auto_confirm_by 와 같은 사람이어야 한다(불변식 --
+            -- 어긋난 행은 skip_preview_hold 가 skip_preview_without_auto_confirm 으로 보류한다). 켜져 있으면 sync·rm 자식이
+            -- 사전 점검(Preflight) 뒤 미리보기·확인 없이 실행 단계로 간다(stepper 의 원자 승인 -- data_jobs.skip_preview_grant).
+            skip_preview_by TEXT)""",
         "CREATE INDEX IF NOT EXISTS idx_batches_status ON batches (status, created_at)",
         """CREATE TABLE IF NOT EXISTS batch_items (
             batch_id TEXT NOT NULL,
@@ -327,6 +332,10 @@ def _apply_migrations(db: Database) -> None:
             -- 파일 정리를 맡긴 시각(정리 아웃박스 request_purges 의 kind expiry 행과 같은 트랜잭션에서 찍는다). NULL = 만료
             -- 전. 값이 있으면 열람 API 가 410 artifact_expired 를 준다 -- 행·전이·요약·지문은 남고 파일만 지운다.
             artifacts_expired_at TEXT,
+            -- 2026-12-08 미리보기 생략 승인(stepper 가 Preflight → Executing 에서 batches FOR SHARE 아래 한 문장 CAS 로 찍는다
+            -- -- DataJobsRepository.enter_execution_skipping_preview). JSON {batch_id, by, at, round_seq, env_listed}. NULL = 생략
+            -- 승인 없음(미리보기·확인을 거친 잡·단건·scan). confirmed_fingerprint(사람이 본 미리보기 지문)와 다른 칸이다.
+            skip_preview_grant TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL)""",
         "CREATE INDEX IF NOT EXISTS idx_data_jobs_state ON data_jobs (state, updated_at)",
@@ -998,6 +1007,8 @@ def _ensure_columns(db):
         ("data_jobs", "pods_gc_at", "TEXT"),
         # 2026-10-26 결과 파일 자동 만료 -- 이중 경로 규약(기배포 DB 는 CREATE 를 다시 안 탄다).
         ("data_jobs", "artifacts_expired_at", "TEXT"),
+        # 2026-12-08 미리보기 생략 승인 -- 이중 경로 규약. 기배포 행은 NULL = 승인 없음(종전 동작). 백필하지 않는다.
+        ("data_jobs", "skip_preview_grant", "TEXT"),
         ("request_purges", "kind", "TEXT"),
         # 2026-11-19 정리 아웃박스 레인(청크 삭제가 넣은 행 = 그 batch_id, 나머지 NULL -- due() 공평성) -- 이중 경로 규약.
         ("request_purges", "purge_group", "TEXT"),
@@ -1055,6 +1066,8 @@ def _ensure_columns(db):
         ("batches", "preview_round", "INTEGER"),
         # sync 배치 자동 확인(2026-10-11) -- 이중 경로 규약. 기배포 행은 NULL = 꺼짐(종전 동작: 사람이 확인).
         ("batches", "auto_confirm_by", "TEXT"),
+        # 배치 미리보기 생략(2026-12-08) -- 이중 경로 규약. 기배포 행은 NULL = 꺼짐(종전 동작: 미리보기를 거친다).
+        ("batches", "skip_preview_by", "TEXT"),
         # 스토리지 사용자 공개(2026-09-30, 0 = 관리자 전용) -- 이중 경로 규약. 기배포 행은
         # ALTER 로 NULL 이 되므로 migrate 가 _backfill_storage_user_enabled 로 1(종전 동작:
         # 활성 스토리지는 누구나)을 채운다. 코드도 NULL 을 1 로 읽는다(모름 ≠ 거부).
