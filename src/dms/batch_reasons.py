@@ -26,7 +26,9 @@ stderr 의 MPI 중단 흔적)만으로도 중단 수는 센다."""
 import json
 import re
 
-# 상태 순서 = 화면이 그리는 순서(실패 → 거부 → 취소). 실행되지 않은 종단 항목(batch_orchestrator._ITEM_NOT_RUN 과 같은 집합).
+# 상태 순서 = 화면이 그리는 순서(실패 → 거부 → 취소). 성공 밖의 종단 항목(batch_orchestrator._ITEM_NOT_RUN 과 같은 집합 -- 그 이름은
+# 확인 단계의 뜻이다. 여기 Failed 에는 도구가 돌다 멈춘 실행 실패(destination_full·tool_aborted -- 일부 반영됐을 수 있다)도 들어 있어
+# 「실행되지 않음」이라고 말하지 않는다).
 REASON_STATUSES = ("Failed", "Rejected", "Cancelled")
 # 상태마다 싣는 사유 그룹 상한 -- 사유 코드는 「접두:세부」(…_submit_failed:<오류문>)라 세부가 항목마다 다르면 그룹이 항목 수만큼
 # 생길 수 있다. 넘친 그룹은 groups_omitted 에 수만 남긴다(지우지 않고 말한다).
@@ -39,7 +41,9 @@ FAILED_DETAIL_CAP = 5000
 # 세부는 「:」 뒤)라 「-」 하나와 겹치지 않는다(변조 행이 「-」를 담으면 그 행은 이 표지로 찾을 수 없다 -- 화면 거르기만의 문제).
 REASON_NONE = "-"
 # 근거 사전(errnos·ops·tools·abort_ops)마다 싣는 키 상한. 정상 러너는 표본 ≤10·연산 이름 몇 가지라 닿지 않는다 -- 위조 표본이
-# 응답을 키 수천 개로 키우지 않게 많은 순 상위만 싣고 나머지는 OTHER 하나로 접는다(접힌 OTHER 는 잡 하나가 여러 번 들어갈 수 있다).
+# 응답을 키 수천 개로 키우지 않게 많은 순 상위만 싣고 나머지는 OTHER 하나로 접는다. OTHER 도 다른 키와 같은 「잡 수」다 -- 접힌 키를
+# 하나라도 가진 잡을 한 번 센다(잡 하나가 접힌 errno 여럿을 가져도 1번 -- 키별 수를 더하면 jobs_read 를 넘겨 포탈의 비율이 100% 를
+# 넘었다, 2026-12-09 리뷰).
 DETAIL_KEY_CAP = 30
 UNKNOWN = "unknown"
 OTHER = "other"
@@ -123,13 +127,20 @@ def _name(v, pattern):
     return v if isinstance(v, str) and pattern.fullmatch(v) else UNKNOWN
 
 
-def _fold(counter: dict) -> dict:
-    """많은 순 상위 DETAIL_KEY_CAP 개만, 나머지는 OTHER 하나로 합친다(위 상수 주석). 키 순서는 수 내림차순 → 키 순."""
+def _fold(counter: dict, job_keys=None) -> dict:
+    """많은 순 상위 DETAIL_KEY_CAP 개만, 나머지는 OTHER 하나로 합친다(위 상수 주석). 키 순서는 수 내림차순 → 키 순.
+
+    job_keys  잡마다 센 키 집합의 목록(errnos·ops -- 잡 하나가 키 여럿) -- 주면 OTHER = 접힌 키를 하나라도 가진 잡 수. None 이면
+              잡 하나가 키 하나뿐인 사전(tools·abort_ops)이라 접힌 키의 수를 더한 것이 곧 잡 수다."""
     ranked = sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
     if len(ranked) <= DETAIL_KEY_CAP:
         return dict(ranked)
     kept = dict(ranked[:DETAIL_KEY_CAP - 1])
-    kept[OTHER] = kept.get(OTHER, 0) + sum(n for _, n in ranked[DETAIL_KEY_CAP - 1:])
+    if job_keys is None:
+        kept[OTHER] = kept.get(OTHER, 0) + sum(n for _, n in ranked[DETAIL_KEY_CAP - 1:])
+    else:
+        # 글자 그대로 「other」인 키(연산·도구 이름 패턴이 허용한다)가 상위에 있으면 같은 칸에 합쳐지므로 그 잡도 한 번만 센다.
+        kept[OTHER] = sum(1 for keys in job_keys if any(k == OTHER or k not in kept for k in keys))
     return kept
 
 
@@ -150,13 +161,15 @@ def failed_detail(rows, *, jobs_total: int) -> dict:
       ops           실패 연산 별 잡 수(failure_samples[].op, 잡당 1번)
       tools         도구 별 잡 수(살핀 행 전부 -- data_jobs.tool 이 권위: list_items_detail 의 job_tool 과 같은 규칙)
       capped·cap    살피지 못한 잡이 있는가(jobs_total > jobs_scanned -- 상한에 닿았거나 잘린 범위에 잡 없는 항목이 있었다) · 상한
-    errnos·ops 의 비율 분모는 jobs_read 다(읽지 못한 잡의 errno 는 모름 -- 0 이 아니다)."""
+    errnos·ops 의 비율 분모는 jobs_read 다(읽지 못한 잡의 errno 는 모름 -- 0 이 아니다). 키마다 값은 jobs_read 를 넘지 않는다(접힌
+    OTHER 도 잡 단위 -- _fold)."""
     tools: dict = {}
     errnos: dict = {}
     ops: dict = {}
     abort_ops: dict = {}
     read = aborted = 0
     scanned = 0
+    errno_sets, op_sets = [], []     # 잡마다 센 키 집합 -- _fold 가 OTHER 를 잡 단위로 센다
     for row in rows:
         scanned += 1
         _bump(tools, _name(row.get("tool"), _TOOL_RE))
@@ -184,12 +197,18 @@ def failed_detail(rows, *, jobs_total: int) -> dict:
                 e = _errno(sample.get("errno"))
                 if e is not None:
                     job_errnos.add(e)
-        for e in job_errnos:
-            _bump(errnos, str(e))
+        job_errno_keys = {str(e) for e in job_errnos}
+        for e in job_errno_keys:
+            _bump(errnos, e)
         for op in job_ops:
             _bump(ops, op)
+        if job_errno_keys:
+            errno_sets.append(job_errno_keys)
+        if job_ops:
+            op_sets.append(job_ops)
     return {"jobs_total": jobs_total, "jobs_scanned": scanned, "jobs_read": read, "aborted": aborted,
-            "abort_ops": _fold(abort_ops), "errnos": _fold(errnos), "ops": _fold(ops), "tools": _fold(tools),
+            "abort_ops": _fold(abort_ops), "errnos": _fold(errnos, errno_sets), "ops": _fold(ops, op_sets),
+            "tools": _fold(tools),
             "capped": jobs_total > scanned, "cap": FAILED_DETAIL_CAP}
 
 

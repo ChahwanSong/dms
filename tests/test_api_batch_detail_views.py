@@ -348,6 +348,43 @@ def test_reasons_detail_keys_fold_past_the_cap(monkeypatch):
     assert d["errnos"] == {"1": 3, "2": 2, "other": 2}                                   # 상위 2 + 나머지 합
 
 
+def test_reasons_folded_other_counts_jobs_not_keys(monkeypatch):
+    # 접힌 other 도 「잡 수」다 -- 잡 하나가 접힌 errno·연산을 여럿 가져도 1번. 키별 수를 더하던 때는 other 가 jobs_read 를 넘어
+    # 포탈 비율이 150% 가 됐다(2026-12-09 리뷰: jobs_read 4 · other 6).
+    monkeypatch.setattr(batch_reasons, "DETAIL_KEY_CAP", 3)
+    many = lambda *es: [{"op": "op" + chr(96 + e), "errno": e} for e in es]  # noqa: E731 -- 연산 이름은 소문자만(_OP_RE)
+    rows = [{"seq": i, "tool": "dsync", "result_summary": json.dumps(_v2(failure_samples=s))}
+            for i, s in enumerate((many(1, 2), many(1, 2), many(1, 3, 4, 5), many(6, 7, 8)))]
+    d = batch_reasons.failed_detail(rows, jobs_total=4)
+    assert d["jobs_read"] == 4
+    assert d["errnos"] == {"1": 3, "2": 2, "other": 2}                                   # 접힌 3·4·5 를 가진 #2 와 6·7·8 의 #3
+    assert d["ops"] == {"opa": 3, "opb": 2, "other": 2}
+    assert all(n <= d["jobs_read"] for n in (*d["errnos"].values(), *d["ops"].values()))
+    # 글자 그대로 「other」인 연산 이름이 상위에 남아도 그 잡과 접힌 키를 가진 잡을 겹쳐 세지 않는다
+    rows = [{"seq": i, "tool": "dsync", "result_summary": json.dumps(_v2(failure_samples=[
+        {"op": o, "errno": None} for o in ops]))}
+        for i, ops in enumerate((["other", "a"], ["other", "zz"], ["other", "a"], ["b"], ["a"]))]
+    d = batch_reasons.failed_detail(rows, jobs_total=5)
+    assert d["ops"] == {"a": 3, "other": 4}             # other 키 #0·#1·#2 + 접힌 zz·b 의 #1·#3 -- #1 은 한 번(더하면 5)
+
+
+def test_reasons_never_read_the_preview_summary_as_failure_evidence(client):
+    # preview_summary 는 **성공한** 미리보기의 dry-run 사본이다(set_preview) -- 미리보기를 통과하고 실행 전(exec_preflight·제출)에
+    # 실패한 잡은 result_summary 가 없고 preview_summary 만 있다. 그것을 실패 근거로 세면 지어낸 근거다(batch_reasons docstring).
+    _admin(client)
+    repos = client.app.state.repos
+    bid = _scan_batch(repos, ["a", "b"])
+    jid = _fail_with_job(repos, bid, 0, raw=None, reason="execution_failed")
+    repos.data_jobs.set_preview(jid, fingerprint="f", expires_at="2999-01-01T00:00:00Z", artifact_uri=None,
+                                summary=_v2(dryrun=True, failure_samples=[{"op": "write", "errno": 28}],
+                                            abort={"op": "write", "errnos": [28], "site": "x"}))
+    _fail_with_job(repos, bid, 1, summary=_v2(failure_samples=[{"op": "read", "errno": 5}]))
+    d = _view(client, bid, view="reasons")["failed_detail"]
+    assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"]) == (2, 2, 1)             # #0 은 읽지 못함 = 모름
+    assert d["errnos"] == {"5": 1} and d["ops"] == {"read": 1}                           # dry-run 의 28·write 는 없다
+    assert d["aborted"] == 0 and d["abort_ops"] == {}
+
+
 def test_items_reason_filter_is_exact_and_dash_means_no_reason(client):
     _admin(client)
     repos = client.app.state.repos

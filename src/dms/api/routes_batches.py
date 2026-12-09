@@ -529,7 +529,9 @@ def export_batch_items_csv(batch_id: str, request: Request, identity: Identity =
 
 
 # 상세 조회 방식(2026-11-16 -- 큰 배치에서 폴링마다 전 항목 상세 조인·수 MB 비압축 응답을 내던 것을 쪼갰다). 밖의 값은 pydantic
-# pattern 422(http_422 일반 문구 -- 새 사유 코드 없음). 이름·모양은 dms-ssc 라인과 같다(골라서 cherry-pick).
+# pattern 422(http_422 일반 문구 -- 새 사유 코드 없음). 이름·모양은 dms-ssc 라인과 같다(골라서 cherry-pick) -- 단 view=reasons 와
+# view=items 의 reason 거르기·filters.reason 메아리(2026-12-09)는 dms-k8s 먼저다: dms-ssc 로 옮길 때 이 패턴 한 줄만 가져가면 reasons
+# 가 패턴만 통과한다 -- batch_reasons 모듈·BatchesRepository.reason_overview·list_item_heads 의 reason_code 와 함께 옮겨라.
 _DETAIL_VIEW = "^(summary|items|payloads|reasons|all)$"
 # view=items 한 쪽 크기: 기본은 화면의 쪽 크기, 1–500 으로 접는다(거부하지 않는다 -- 상한은 상세 조인 한 번의 크기다).
 _ITEM_PAGE_DEFAULT = 100

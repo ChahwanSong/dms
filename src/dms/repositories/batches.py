@@ -315,7 +315,12 @@ class BatchesRepository:
                             안쪽 LIMIT), 그 항목들의 최신 잡(list_items_detail 과 같은 「최신 잡 하나」 -- created_at DESC, job_id
                             DESC)의 result_summary·tool 을 잇는다. 자르기 전에 잇으면 PostgreSQL 이 실패 항목 전부(최대 50000)의 잡
                             서브쿼리를 돈 뒤에야 정렬·LIMIT 한다(PG 17 EXPLAIN 실측 -- 10초 폴링마다). 최신 잡 id 는 스칼라 서브쿼리로
-                            고르고 PK 로 잇는다(열마다 서브쿼리를 두 번 돌지 않는다 -- sqlite 엔 LATERAL 이 없다). 요청은 있는데 잡이
+                            고르고 그 id 로 data_jobs 를 잇는다(sqlite 엔 LATERAL 이 없다 -- 열마다 따로 서브쿼리를 쓰지 않으려는
+                            모양). 실제 조인 방식은 PG 플래너가 고른다(PG 16 EXPLAIN ANALYZE 실측, 2026-12-09 리뷰): data_jobs 가 크면
+                            (35만 행) data_jobs_pkey Nested Loop -- SubPlan 5000번, 27ms. 작으면(6.7만 행) Hash Join -- data_jobs 를
+                            통째로 Seq Scan 하고(summary 폭 때문에 work_mem 을 넘겨 temp 로 흘린다) SubPlan 은 바깥 행마다 두 번
+                            (loops 10000), 60ms. 「늘 PK 탐침」이라고 가정하지 마라 -- 어느 쪽이든 안쪽 LIMIT 이 바깥 행을 상한 개로
+                            묶어 비용이 그 안에 머문다(5만 항목 reason_overview 전체 0.2s). 요청은 있는데 잡이
                             없는 항목(드물다)이 잘린 범위에 있으면 그만큼 덜 읽는다 -- capped 는 「분모 ③ > 실제로 읽은 수」라 그대로 말한다
         한 트랜잭션으로 묶지 않는다(읽기 전용 폴링 -- 진행 중 배치는 질의 사이에 수가 한 틱 움직일 수 있고 다음 폴링이 맞춘다).
         응답에 경로 문자열은 없다(payload·failure_samples[].path 를 읽지 않는다)."""
