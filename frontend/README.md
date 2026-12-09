@@ -65,6 +65,15 @@ npm audit        # 아래 "알려진 advisory" 먼저 읽을 것
 - e2e 는 `e2e/helpers/wizard.ts`(이름 매칭은 exact·앞 고정 정규식, 숨긴 라디오는 카드 label 클릭)로 단계를 옮기고, 03 레이아웃의 제출
   흐름은 `helpers/layoutSingle.ts`·`layoutBatch.ts` 에 있다.
 
+## 규약 — 배치 실행 확인 방식 (2026-12-09, dms-k8s 이식)
+
+- 배치 실행 확인 방식(직접 확인 / 미리보기 후 자동 실행 / 미리보기 없이 실행)의 화면 판정은 `features/batches/useBatches` 의 거울 술어로만
+  한다 — `autoConfirmable`·`skipPreviewable`(서버 `domain.auto_confirmable`·`skip_previewable` 연산 집합), `isSkipPreview`(표시용 — 낡은
+  칸도 「미리보기 생략 끄기」로 지울 수 있게), `skipPreviewLive`(서버 `routes_batches._skip_preview_change` 의 「켜짐」 — 실행 설정 창의
+  꺼짐 → 켜짐 판정), `skipHoldHoldsAutoConfirm`(서버 `skip_preview_hold` 가 `auto_confirm_hold` 값을 돌려준 경우 — ssc 의
+  `auto_confirm_storage_changed` 포함, `skip_preview_*` 사유(`skip_preview_requester_not_privileged` 포함)는 거짓). 파괴적 판정은
+  `lib/batchSchedule.isDestructiveBatch`, 동의·안내 문구는 `features/batches/skipPreviewText.ts`. 화면마다 따로 쓰지 마라 — 진짜 판정은 서버다.
+
 ## 알려진 advisory — `GHSA-qwww-vcr4-c8h2` (react-router, high) — 열려 있음, 의도적
 
 슬라이스 12 Task 5(`react-router-dom` 6 → 7 업그레이드, 커밋 `9696c67`)에서

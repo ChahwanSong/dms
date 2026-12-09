@@ -336,7 +336,8 @@ sync·scan 이 된다. root 잡은 무관하다(root 는 그룹이 의미 없다
   거부하므로 **제외**(화면·이벤트 `identity_groups_filtered` 에 보인다). 주 gid 와 같은 값은 뺀다.
 - **256개 초과면 통째로 미적용**(status `over_limit` — 주 gid 만, 이 기능 이전과 같음) + 잡 상세·
   이벤트 표시.
-- **실행 직전 재확인**: 그룹이 실린 잡은 매 제출 직전(preflight·preview·exec_preflight·execution)
+- **실행 직전 재확인**: 그룹이 실린 잡은 매 제출 직전(preflight·preview·exec_preflight·execution —
+  미리보기 생략 배치의 자식(§12f)은 preview 가 없어 preflight·exec_preflight·execution 셋)
   과 Volcano 큐 대기(PENDING) 중에 LDAP 를 다시 본다. 스냅숏의 그룹에서 탈퇴했거나 uid/gid 가
   바뀌었거나 계정이 지워졌으면 `identity_changed_at_step` 으로 종단(이벤트에 빠진 gid).
   LDAP 장애면 **상태를 바꾸지 않고 보류**해 60초 이상 간격으로 **3번 재시도**하고(이벤트
@@ -988,7 +989,8 @@ fail-open이라(설계 §7) 존재하지 않는 태그가 통과할 수 있다. 
 `DMS_ROLLOUT_TIMEOUT_SECONDS` 벽시계로 `Failed`가 된다(DaemonSet에는
 `progressDeadlineSeconds`가 없어 이 값이 유일한 실패 수단이다). 실패하면 배치의 남은
 컴포넌트는 `rollout_aborted`로 닫히고 반쯤 섞인 버전 조합이 생기지 않는다 — 복구는
-이력에서 옛 태그를 골라 다시 롤아웃하면 된다(별도 롤백 버튼이 없는 이유).
+이력에서 옛 태그를 골라 다시 롤아웃하면 된다(별도 롤백 버튼이 없는 이유). **배치 미리보기 생략이 든
+이미지(2026-12-09~)에서 그 전 태그로 되돌릴 때는 먼저 생략 배치를 모두 끈다** — §12f 「롤백·롤링 배포」.
 
 ### 실증 체크리스트 (설계 §11 — 테스트베드에서 수행)
 
@@ -1546,7 +1548,8 @@ LIMIT 10)를 매 틱 다시 차지했다 — 상태 그대로인 폴링과 step_
     관측이 1초 더 늦을 수도 있다. 고정 5s 로 계산하면 N 이 대략 100 을 넘는 정상 상태에서도 스윕 끝 잡이 걸린다. 한 패스의 일이 4초를
     넘을 만큼 느리면 6s 대신 「그 패스 시간 + 1s」로 계산한다(느린 틱 줄은 20초 넘는 틱만 찍는다).
 - 「Pending 잡의 `updated_at` = 생성 시각이고 `step_error` 가 없다」는 두 구간 모두에서 「한 번도 집히지 않았다」다.
-- 확인 대기(ConfirmPending)는 claim 대상이 아니다 — 사람·배치 확인 게이트(자동 확인 포함)는 그대로다.
+- 확인 대기(ConfirmPending)는 claim 대상이 아니다 — 사람·배치 확인 게이트(자동 확인 포함)는 그대로다. 미리보기 생략 배치의 자식은
+  확인 대기를 거치지 않는다(Preflight → Executing, §12f) — 그 승인도 `updated_at` 을 민다.
 
 조회 예(읽기 전용):
 
@@ -1564,7 +1567,7 @@ SELECT from_state, to_state, COUNT(*) FROM state_transitions
 | 이벤트 | 뜻 | 할 일 |
 |---|---|---|
 | `stepper_rotation_failed`(component stepper, request 없음, 10분에 1회) | 순환 UPDATE 가 실패했다 — DB 쓰기 장애. 스텝은 계속하지만 실패가 이어지면 기아가 돌아온다 | DB 상태(`/readyz`·PG 파드) 확인 |
-| `claim_row_unreadable`(그 요청에, 같은 잡 10분에 1회) | 잡 행의 JSON 컬럼(options·worker_pool·precondition·result_summary·preview_summary·volcano_job_ref·phase_refs)이 깨져 stepper 가 그 행을 건너뛴다(예전엔 이런 행 하나가 stepper 전체를 멈췄다). 그 잡은 스텝·전이되지 않는다(payload `error` 는 예외 이름뿐 — 어느 칸인지는 행을 읽어 찾는다) | **먼저 SQL 로 잡 행의 깨진 JSON 칸을 유효한 JSON 으로 고친다**(원래 값을 알면 그 값). 고치면 다음 틱에 이어지고, 원래 값을 몰라 그 잡을 끝내려면 고친 **뒤** 포탈에서 취소한다(phase_refs 를 잃었으면 `kubectl --context <ctx> -n dms get vcjob,pod -l dms.io/job-id=<job id>` 로 남은 객체를 확인). 고치기 전에는 취소·삭제로 치울 수 없다 — 취소 라우트의 첫 읽기 `list_jobs` 가 같은 수화를 거쳐 500 이 나고, 요청 삭제는 비종단 잡이라 거부된다(`request_not_deletable`·`request_job_active`) |
+| `claim_row_unreadable`(그 요청에, 같은 잡 10분에 1회) | 잡 행의 JSON 컬럼(options·worker_pool·precondition·result_summary·preview_summary·volcano_job_ref·phase_refs·skip_preview_grant(2026-12-09))이 깨져 stepper 가 그 행을 건너뛴다(예전엔 이런 행 하나가 stepper 전체를 멈췄다). 그 잡은 스텝·전이되지 않는다(payload `error` 는 예외 이름뿐 — 어느 칸인지는 행을 읽어 찾는다) | **먼저 SQL 로 잡 행의 깨진 JSON 칸을 유효한 JSON 으로 고친다**(원래 값을 알면 그 값). 고치면 다음 틱에 이어지고, 원래 값을 몰라 그 잡을 끝내려면 고친 **뒤** 포탈에서 취소한다(phase_refs 를 잃었으면 `kubectl --context <ctx> -n dms get vcjob,pod -l dms.io/job-id=<job id>` 로 남은 객체를 확인). 고치기 전에는 취소·삭제로 치울 수 없다 — 취소 라우트의 첫 읽기 `list_jobs` 가 같은 수화를 거쳐 500 이 나고, 요청 삭제는 비종단 잡이라 거부된다(`request_not_deletable`·`request_job_active`) |
 
 `step_error`(기존)도 같이 본다 — 포화 구간에서는 같은 잡의 `step_error` 가 매 틱이 아니라 스윕마다 한 번 남는다.
 
@@ -1612,12 +1615,86 @@ holder 로 리스를 **함께 통과해 같은 루프(stepper 의 제출 포함)
 없어 노드 CPU 상한 경합 대상이 아니다. preflight 가 끝나면 scan 은 실행 vcjob, sync 는 미리보기 vcjob 을 워커 CPU 요청과 함께 제출한다.
 `per_node_limit` 은 정적 allocatable 기준이라 제출은 통과하고 실제 경합은 Volcano gang 큐가 받는다 — 도는 scan 이 CPU 를 쥐고 있으면
 새 vcjob 이 PodGroup Pending 으로 기다리는 것이 **정상**이다. 배치 자식은 자기 `max_concurrency` 만큼만 돌고, 미리보기가 끝나면
-ConfirmPending → 사람 확인(또는 켜 둔 자동 확인)이다(확인 게이트는 바뀌지 않았다). 배치 자식·root 잡은 LDAP 를 쓰지 않는다.
+ConfirmPending → 사람 확인(또는 켜 둔 자동 확인)이다(claim 순환은 확인 게이트를 바꾸지 않았다). 같은 빌드로 나가는 미리보기 생략(§12f)을
+켠 배치의 sync·rm 자식만 preflight 뒤 미리보기·확인 대기 없이 실행으로 간다. 배치 자식·root 잡은 대개 LDAP 를 쓰지 않는다(요청자가
+자격을 잃어 강등된 배치 자식은 비 root 라 LDAP 재확인을 거친다 — 그런 배치의 생략은 보류된다).
 
 숨어 있던 완료의 vcjob 이 TTL(`DMS_VCJOB_TTL_SECONDS`, 기본 24h)로 이미 지워졌다면 그 잡은 `execution_failed` 로 기록된다 — 새로 난
 피해가 아니라 이미 난 피해가 드러나는 것이다(릴리스 전에 Running 잡의 vcjob 존재를 대조하면 미리 셀 수 있다). 관측점: 대시보드 큐
-현황의 「픽업」 단계가 약 20초 안에 빠지고, `state_transitions` 에 `Pending→Preflight`(actor stepper)가 나타나야 한다. 스키마 변경이
-없어 옛 이미지로 되돌려도 DB 는 안전하다(순환으로 밀린 `updated_at` 은 옛 코드에도 정상값 — 기아만 돌아온다).
+현황의 「픽업」 단계가 약 20초 안에 빠지고, `state_transitions` 에 `Pending→Preflight`(actor stepper)가 나타나야 한다. claim 순환
+자체는 스키마 변경이 없어 옛 이미지로 되돌려도 DB 는 안전하다(순환으로 밀린 `updated_at` 은 옛 코드에도 정상값 — 기아만 돌아온다).
+같은 빌드의 미리보기 생략은 열 셋을 더하므로(덧붙이기만 — 옛 코드는 읽지 않는다) 되돌리기 전에 §12f 「롤백·롤링 배포」를 따른다.
+
+## 12f. 배치 미리보기 생략 운영 (2026-12-09, dms-k8s 이식)
+
+「미리보기 후 자동 실행」(자동 확인)을 켠 sync·rm 배치에 **「미리보기도 건너뛰기」**를 더 켜면, 그 배치의 자식은 사전 점검(preflight)
+뒤 미리보기 vcjob·확인 대기 없이 실행으로 간다(실행 전 재점검 exec_preflight 와 실행은 그대로). 단건 sync·rm 은 바뀌지 않는다. 지금
+동작의 원문은 `src/dms/skip_preview.py`·`stepper._skip_preview`·`DataJobsRepository.enter_execution_skipping_preview`·`batch_orchestrator`
+모듈 docstring 의 「미리보기 생략」, 불변식은 `docs/ARCHITECTURE.md` §7 「배치 재검토·확인 게이트」의 「미리보기 생략」이다. 새 env·설정
+키는 없다(배치마다의 옵트인 — NULL = 꺼짐이라 배포만으로는 아무 배치도 바뀌지 않는다).
+
+### 12f-1. 켜기·끄기
+
+- **켜기**(특권 세션 관리자만 — 공유 토큰 403, 자동 확인 켜기와 같은 게이트): 배치 만들기 ④ 「미리보기 후 자동 실행」 아래 「미리보기도
+  건너뛰기」, 또는 종단(Completed·Cancelled) 배치 상세의 「실행 설정」. 진행 중·PreviewReady 배치에서는 켤 수 없다(409
+  `batch_settings_locked` — 취소 후 바꾼다). 읽은 뒤 다른 변경과 겹치면 409 `batch_settings_changed`(다시 열어 고친다). rm·delete-sync(파괴적)
+  배치는 빨간 「미리보기 없는 삭제 경고」 체크가 필수다(API `acknowledge_skip_preview: true` — 없으면 422 `batch_skip_preview_ack_required`;
+  rm 은 자동 실행 주인이 이 사람으로 바뀌면 `acknowledge_irreversible` 도). 생략 rm 은 실행 때 대상의 종류를 미리보기와 대조하지 않는다 —
+  링크면 링크만, 디렉터리면 재귀로 지운다(동의 문구가 말한다).
+- **켜는 순간 스토리지 경로가 묶인다**(ssc 고유): 항목이 가리키는 스토리지의 `mount_path`·`managed_root` 를 `batches.skip_preview_binding`
+  에 찍는다. 그 뒤 스토리지 경로를 바꾸면 생략도 자동 확인도 보류된다(아래 `auto_confirm_storage_changed`). 생략 배치의 항목은 묶인 스토리지
+  밖으로 바꿀 수 없다(422 `batch_skip_preview_storage_mismatch`). **새 경로를 받아들이려면 생략을 끄고 다시 켠다**(다시 켜기 = 새 동의 +
+  지금 경로로 다시 묶기). 이미 켜진 생략에 「켜기」를 다시 보내도 다시 묶지 않는다.
+- **끄기(브레이크 — 어느 상태에서나, `require_admin`이라 공유 토큰도 된다)**: 상세 「미리보기 생략 끄기」(`POST
+  /api/admin/batches/{id}:skip-preview-off` — 미리보기 후 자동 실행으로 돌아간다) 또는 「자동 실행 끄기」(`:auto-confirm-off` — 직접 확인으로,
+  생략까지 끈다). 이미 Executing 인 자식은 끝까지 돈다(그 밖의 자식은 다음 판정부터 미리보기로 간다). 백그라운드 삭제 중(묘비 `Deleting`)인
+  배치는 409 `batch_deleting`.
+- 브레이크·생략 켜고 끄기도 배치 지문을 바꾼다 — 무장한 **파괴적** 스케줄(rm·delete-sync)은 다음 회차에 `batch_schedule_batch_changed` 로
+  일시정지하고 스케줄 화면에서 다시 확인해야 이어진다(화면이 미리 말한다). 비파괴 sync 스케줄은 멈추지 않는다 — 스케줄 회차도 미리보기
+  없이 실행된다.
+- 켠 사람의 자격 회수·강등·비활성화는 **다음 판정부터** 적용된다(진행 중이던 승인 하나는 커밋될 수 있다). 즉시 멈추려면 브레이크나
+  배치 취소를 쓴다.
+
+### 12f-2. 무엇을 보면 되나 — 감사·이벤트·잡 행
+
+| 기록 | 뜻 |
+|---|---|
+| 감사 `batch/skip_preview_on` | 생성 때 켬(after 에 `destructive`·`acknowledged_skip_preview`·`skip_preview_binding`) |
+| 감사 `batch/execution_settings` | 실행 설정으로 켜기·끄기·넘겨받기(after 에 바뀐 `skip_preview_by`·`skip_preview_binding`) |
+| 감사 `batch/skip_preview_off`·`batch/auto_confirm_off` | 브레이크(뒤쪽은 생략이 켜져 있었을 때만 `skip_preview_by` 키) |
+| 감사 `batch/skip_preview_run`(actor `system:skip-preview`) | 회차의 Previewing → Running 넘김 — 생략 배치에서는 이 행이 그 회차의 `batch/confirm` 을 대신한다 |
+| 감사 `batch/skip_preview_items_queued` | 진행 중 생략 배치에 Queued 를 새로 만든 사람(via add·update·rerun·rerun_failed, seq 최대 200개 + count) |
+| 이벤트 `batch_skip_preview_started`(info) | 넘김 성공 |
+| 이벤트 `batch_skip_preview_held`(warning, 회차마다 1번) | 생략이 보류돼 그 회차는 미리보기를 거친다 — 사유는 message 의 `skip-preview held (<사유>)` 괄호(아래. payload 는 없다 — dms-k8s 와 같다) |
+| 이벤트 `batch_skip_preview_transition_lost`(info → 3번째 warning) | 넘김 CAS 가 0 행(그 사이 동의·상태가 바뀜). 같은 회차 3번이면 그 회차는 미리보기 경로로 |
+| 이벤트 `batch_child_skip_preview_fallback`(info, 잡마다 10분에 1번) | 자식의 원자 승인이 어긋나 미리보기로 물러섰다(거부가 아니다 — 물러선 자식은 자동 확인으로 끝난다) |
+| `data_jobs.skip_preview_grant` | 승인받은 자식의 실행 근거 `{batch_id, by, at, round_seq, env_listed}`(전이 `Preflight→Executing`, actor stepper). 깨지면 §12e `claim_row_unreadable` |
+
+정상 생략 회차의 모양: `batch/skip_preview_run` 1행, `batch/confirm` 0행, 배치 `preview_round` 그대로, 자식 전이에 PreviewRunning·ConfirmPending
+없음, 작업 상세 단계 그림은 「사전 점검(미리보기 생략)」 + 미리보기·확인 단계 「생략(배치 설정)」.
+
+**보류 사유 읽는 법**(상세 배너 한 문장, 상세 GET `skip_preview_hold`): `skip_preview_off`(꺼짐) · `skip_preview_without_auto_confirm`(두 칸이
+다른 사람 — 상세 「미리보기 생략 끄기」로 지우거나(끝난 배치에도 보인다) 실행 설정에서 다시 켠다) · 자동 확인 보류 사유 그대로(`auto_confirm_*` — 켠 사람 자격·비활성·사이트 특권 스위치·옵션;
+이때는 자동 확인도 보류) · **`auto_confirm_storage_changed`**(ssc — 켠 뒤 스토리지 경로가 바뀜. 미리보기가 나오고 사람의 「배치 확인」을
+기다린다. 새 경로를 받아들이면 생략을 끄고 다시 켠다) · **`skip_preview_requester_not_privileged`**(ssc — 배치 요청자(실행 신원)가 지금 자격
+있는 활성 관리자가 아니거나 세션 배치가 아님. 자식이 요청자 LDAP 신원으로 강등돼 돌기 때문에 미리보기를 거치고, 켠 사람의 자동 확인으로
+실행된다).
+
+LDAP: 생략 자식의 LDAP 재확인 지점은 preflight·exec_preflight·execution 셋이다(§2c 「실행 직전 재확인」). 승인 뒤 첫 제출에서 LDAP·신원·
+노드 관문에 걸린 자식은 Executing 이라 **Failed**(미리보기 경로라면 Rejected)로 끝난다 — 사유 코드는 같고 「실패분 재실행」이 둘 다 집는다.
+
+### 12f-3. 롤백·롤링 배포
+
+- **롤링 배포 중(옛 API 파드가 남아 있는 동안)에는 생략을 켜지 않는다.** 옛 파드는 생략 칸을 모른다.
+- **이 기능이 든 이미지(테스트베드 예정 d209~)에서 그 전 태그로 되돌리기 전에 생략 배치를 모두 끈다** — 상세 「미리보기 생략 끄기」, 또는:
+  ```sql
+  UPDATE batches SET skip_preview_by = NULL, skip_preview_binding = NULL WHERE skip_preview_by IS NOT NULL;
+  ```
+  이유: 옛 코드의 「자동 실행 끄기」는 `auto_confirm_by` 만 지우고 옛 실행 설정 PATCH 는 `auto_confirm_by` 만 쓴다. 옛 파드에서 자동 실행을 끄고
+  다시 켜면 두 칸이 다시 같은 사람이 돼, 새 이미지로 롤포워드하는 순간 **새 동의·감사 없이 생략이 되살아난다**(경로 바인딩도 옛 파드가
+  건드리지 않아 그대로 남는다 — 바인딩은 이 길을 막지 못한다). 새 코드의 낡은 칸 정리는 새 PATCH 에서만 돈다.
+- 되돌린 옛 코드는 남은 생략 배치를 「미리보기 후 자동 실행」으로 돌린다(새 열 셋은 남지만 옛 코드는 읽지 않는다 — 덧붙이기만의 스키마).
+  이미 승인돼 Executing 인 자식은 옛 코드에서도 정상 Executing 이라 끝까지 돈다.
 
 ---
 

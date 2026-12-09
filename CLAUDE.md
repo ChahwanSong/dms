@@ -85,11 +85,29 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
   계정 보호는 `privileged.protected_names`(비활성 부여 계정 포함)를 거친다) 이름 계정은 특권 세션 관리자만
   관리(`guard_privileged_account`). admin 역할만으로
   root 자격을 주지 마라 — 자격 부여는 특권 세션 관리자만(`routes_accounts.set_root_grant`). 배치 sync·rm 자식은 배치
-  확인 도장이 있는 미리보기만 실행된다(`docs/ARCHITECTURE.md` 「배치 재검토·확인 게이트」 — 확인 게이트 연산은
-  `domain.confirm_gated` 하나로 가른다). 자동 확인을 켠 배치
+  확인 도장이 있는 미리보기, 또는 **미리보기 생략 배치**(2026-12-09 dms-k8s 이식, `batches.skip_preview_by` — 자동 확인의
+  상위 단계라 `auto_confirm_by` 와 같은 사람)의 **원자 승인**(`DataJobsRepository.enter_execution_skipping_preview` →
+  `data_jobs.skip_preview_grant`)을 받은 자식만 실행된다(`docs/ARCHITECTURE.md` 「배치 재검토·확인 게이트」 — 확인 게이트
+  연산은 `domain.confirm_gated` 하나로 가른다). 생략 판정은 stepper 가 Preflight 성공 지점(`stepper._skip_preview`)에서 요청의
+  `batch_id` → 배치 행으로만 한다. 근거는 한 술어 `skip_preview.skip_preview_hold`(켠 사람 자격·옵션 = `auto_confirm_hold` 상위
+  집합 + ssc 고유 둘: 생략 칸이 있으면 **켤 때의 스토리지 경로 바인딩** `batches.skip_preview_binding` 대조 — 다르면
+  `auto_confirm_storage_changed` 로 자동 확인까지 보류, **배치 요청자의 지금 자격·세션** `privileged.batch_requester_problem` —
+  스케줄 `arm_problem` 과 공용; 배치 자식은 PRIVILEGE_IF_ELIGIBLE 이라 자격 잃은 요청자의 자식은 LDAP 신원으로 조용히
+  강등된다) + batches `FOR SHARE` 아래 한 문장 CAS(잡 Preflight·배치 Running·두 칸 = 켠 사람·계정 자격·요청 비종단 + 같은
+  배치·Materialized 연결·요청당 잡 하나·연산과 도구 짝)다. payload 플래그로 판정하지 말고, 단건 sync·rm 에 열지 마라. 판정이
+  거짓이면 미리보기로 물러선다(거부 아님 — 취소면 Cancelled). 사전 점검(Preflight)·실행 전 재점검(exec_preflight)은 생략
+  배치도 그대로 거친다. 승인은 LDAP 를 부르지 않는다(「틱의 첫 LDAP 사용 = 계수되는 제출」 유지 — 승인 뒤 첫 제출 관문은
+  Executing 이라 걸리면 Failed). 켜기는 자동 확인과 같은 특권 세션 게이트·종단 한정이고, 파괴적 배치(rm·delete sync)는
+  `acknowledge_skip_preview: true`(감사 행)가 필요하다(rm 은 `auto_confirm_by` 가 이 사람으로 바뀌면 `acknowledge_irreversible`
+  도). 생략 배치의 항목은 바인딩 밖 스토리지로 바꿀 수 없다(422 `batch_skip_preview_storage_mismatch` — 경로를 다시 묶으려면
+  끄고 켠다). 끄기는 `:skip-preview-off`(→ 미리보기 후 자동 실행)·`:auto-confirm-off`(→ 직접 확인, 생략까지)이고 어느
+  상태에서나 `require_admin`. 연산 집합은 `domain.skip_previewable` 하나다. 켠 사람의 자격 회수·강등·비활성화는 다음
+  판정부터다 — 즉시 멈추려면 브레이크를 쓴다. 자동 확인을 켠 배치
   (`batches.auto_confirm_by`, 2026-10-11 — 기본 꺼짐, 켜기는 특권 세션 관리자만)도 orchestrator 가 **같은**
-  `BatchesRepository.confirm` 을 부를 뿐이다 — 도장·회차 CAS 를 건너뛰는 지름길을 만들지 말고, 단건 sync·rm 에 자동
-  컨펌을 넣지 마라(사용자 결정: 단건은 사람이 승인). rm **배치**는 자동 확인을 켤 수 있다(2026-10-21 사용자 결정 — 같은
+  `BatchesRepository.confirm` 을 부를 뿐이다 — 도장·회차 CAS 를 건너뛰는 지름길을 만들지 말고(**유일한 예외는 미리보기
+  생략 배치의 원자 승인**이다 — 근거는 `skip_preview_hold` + 자식 단위 FOR SHARE CAS 이고, 배치 수준의 Previewing → Running 은
+  orchestrator 의 동의 절 CAS `BatchesRepository.enter_running_skipping_preview` + 감사 `batch/skip_preview_run` 이다. 이 밖의
+  지름길을 만들지 마라), 단건 sync·rm 에 자동 컨펌을 넣지 마라(사용자 결정: 단건은 사람이 승인). rm **배치**는 자동 확인을 켤 수 있다(2026-10-21 사용자 결정 — 같은
   날의 「rm 은 늘 사람 확인」을 뒤집었다): sync 와 같은 게이트에 켤 때 「되돌릴 수 없음」 동의(`acknowledge_irreversible:
   true`, 없으면 422 `batch_rm_auto_confirm_ack_required`, 감사 행에 남는다)가 더 붙는다. 연산 집합은 `domain.auto_confirmable`
   하나(켜는 라우트·PreviewReady 분기·`auto_confirm_hold` 공용 — scan·미지 연산은 자동 확인 없음)다 — 세 곳에 따로 쓰지 마라.
@@ -180,5 +198,5 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 ## 테스트·검증
 
 - 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~7분, 1280+ passed)
-- 프론트: `cd frontend && npx vitest run` (266+ passed) · `npx tsc -b`
-- e2e(실 브라우저): `cd frontend && npm run test:e2e` (9 passed, ~25s) — **CI 없음, 수기 게이트**
+- 프론트: `cd frontend && npx vitest run` (2009+ passed, 109 파일 — 2026-12-09 배치 미리보기 생략 이식 기준) · `npx tsc -b`
+- e2e(실 브라우저): `cd frontend && npm run test:e2e` (35 passed, ~4분 — 2026-12-09 기준) — **CI 없음, 수기 게이트**

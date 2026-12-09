@@ -23,6 +23,11 @@
   누가 `:rescan`·실패분 재실행을 누를 때(또는 스케줄이 걸린 배치를 손으로 재실행할 때) 경로를 보지 않은 채 root 로 자동 확인까지 간다
   (토큰 단독으론 안 됨 — 사람의 평범한 클릭이 필요). 처방: 자동 확인을 켤 때 `storage_binding_digest` 를 배치 행에 찍고
   `auto_confirm_hold` 에서 비교 → 다르면 보류(사람이 확인).
+  (2026-12-09) **미리보기 생략 배치는 막았다** — 생략 전용 바인딩(`batches.skip_preview_binding` = 켤 때의 `{이름: [mount_path,
+  managed_root]}`, `auto_confirm_hold` 의 마지막 단계 `auto_confirm_storage_changed` — 생략 칸이 있을 때만) + 항목 검증 422
+  `batch_skip_preview_storage_mismatch`(ARCHITECTURE §7 「미리보기 생략」 (h)). **자동 확인만 켠 배치는 여전히 열려 있다.** 같은 칸(이름은
+  `confirm_binding` 등으로 일반화)·같은 단계를 자동 확인 켜기에도 찍으면 이 항목이 닫힌다 — 결정할 것: 기존 자동 확인 배치의 NULL 행
+  (배포 순간 전부 보류로 「강화」하면 안 된다 — NULL 은 비교하지 않거나 다음 켜기 때 찍기).
 - 🔒 **스토리지 경로 변경·삭제·생성 API 가 공유 토큰에 열려 있다**(같은 날). `routes_storages` 는 require_admin 이라 모든 노드
   에이전트가 가진 Bearer 토큰으로 mount_path·managed_root 를 바꿀 수 있다 — 지금은 활성 요청·배치 가드와 스케줄 바인딩이 막지만,
   경로 변경 자체를 `admin_session_required` 로 올리는 것이 근본 처방(에이전트·스크립트가 이 API 를 쓰는지 확인 뒤).
@@ -445,6 +450,62 @@ CHANGELOG 「stepper claim 기아(선두 차단) 수정 — …」. 지금 동�
   같은 루프를 함께 돌지 않는지 — `component_leases.holder` 가 `controller-<파드 이름>-1`), 이벤트 `stepper_rotation_failed`·
   `claim_row_unreadable` 이 0 인지.
 
+### 배치 미리보기 생략 후속 — 2026-12-09 (dms-k8s 3fb89486~fd58379c 이식)
+
+CHANGELOG 「배치 미리보기 생략 — …」. 지금 동작은 `skip_preview` 모듈 docstring·`stepper._skip_preview`·
+`DataJobsRepository.enter_execution_skipping_preview`·`batch_orchestrator` 모듈 docstring 「미리보기 생략」·`docs/ARCHITECTURE.md` §7
+「배치 재검토·확인 게이트」의 「미리보기 생략」. 운영은 `deploy/README.md` §12f.
+
+- 🔍 **라이브 실증 전** — 구현·시험까지(배포 전 — b94042f4 claim 순환도 같은 빌드로 처음 나간다). push·다음 dN 빌드·릴리스(agent → api →
+  controller → job-image, controller 롤아웃 뒤 30초)·실증은 사용자 승인 뒤. 실증 계획은 이식 설계 §7(L1 sync 비파괴 생략: `preview_round`
+  0 유지·`batch/confirm` 0행·`batch/skip_preview_run` 1행·자식 전이에 PreviewRunning·ConfirmPending 0·자식 root·LDAP 이벤트 0, L2 rm 생략과
+  두 422·실행 잡 `expect_target_kind` 없음, L3 진행 중 브레이크, L4 켠 사람 ≠ 요청자의 자격 상실 보류, L4b 요청자 자격 상실 보류(LDAP 에 있는
+  임시 관리자가 있을 때만), L5 단건 불변, L6 스케줄 지문 일시정지, L7 화면 1440·390, L8 진행 중 항목 추가 Running 유지 +
+  `skip_preview_items_queued`, L9 claim 순환 공존, L10 경로 바인딩(임시 스토리지 — 사용자 관리 스토리지는 건드리지 않는다)). 실증 배치는
+  `max_concurrency 1`·`node_count 1`·`procs_per_node 1`. 실증이 실패해 되돌리면 **롤백 전에** 생략 배치를 모두 끈다(§12f).
+- 🔧 **Executing 분기의 실행 근거 확인(심층 방어 — dms-k8s BACKLOG 「B5」 그대로)** — stepper 의 Executing 분기는 확인 도장도 생략 승인도
+  보지 않는다(기존 성질 — DB 에 Executing 을 직접 쓴 행도 그대로 실행된다). 처방: Executing 분기 진입(exec_preflight 제출 직전)에
+  `confirmed_fingerprint` 와 `skip_preview_grant` 가 둘 다 없으면 `_fail_closed(execution_not_authorized)`. 정상 경로의 Executing 은 단건 컨펌·
+  `_confirm_child`(둘 다 도장)·생략 승인 셋뿐이라 배포 순간 진행 중 잡은 끊기지 않는다. 비용은 Executing 행을 도장 없이 만드는 시험 픽스처
+  정비(dms-k8s 약 34파일 — ssc 는 따로 센다)다. 사유 코드 `execution_not_authorized` 는 **그 커밋에서** 서버 리터럴과 `reasonCodes.json`·
+  `api.ts` REASON_MESSAGES 를 같이 등록한다(지금은 어디에도 없다 — 양방향 계약). 「도장 없으면 거부」만으로 구현하면 생략 자식이 전부
+  끊긴다 — 근거는 둘이다(ARCHITECTURE §7 「미리보기 생략」 (b)).
+- 🔧 **rm 미리보기 종류 묶기 복원** — 생략 rm 자식은 `expect_target_kind` 가 없어(`stepper._build_spec` 은 `preview_summary.target_kind` 가 있을
+  때만 싣는다) `target_changed_since_preview` 거부가 없다(설계 수용 — 켤 때 동의 문구가 말한다). 승인 트랜잭션 전에는 대상 lstat 종류를 알
+  수 없으므로(stepper 는 파일시스템을 만지지 않는다) exec_preflight 결과(러너가 본 종류)를 grant 에 덧붙여 실행 단계에 `expect_target_kind`
+  로 싣는 안을 검토한다 — exec_preflight → execution 사이 TOCTOU 만 남는다.
+- 🔒 **자동 확인 경로 바인딩**(§1 첫 🔒 항목, 우선) — 생략 배치만 막았다(설계 D-13). 자동 확인만 켠 배치를 닫는 일과 NULL 행 결정은 그
+  항목에.
+- 💡 **자동 확인에도 요청자 술어를 둘까**(설계 D-14 의 형제) — 생략은 배치 요청자의 지금 자격·세션(`privileged.batch_requester_problem`)을
+  보지만 `auto_confirm_hold` 는 보지 않는다. 자동 확인 경로는 강등 자식도 미리보기(재귀 dry-run)를 거치므로 덜 급하다. 스케줄·생략과
+  맞추려면 `auto_confirm_hold` 에 같은 술어를 더한다 — 기존 동작 변경이라 사용자 결정이 필요하다.
+- 🔧 **켠 사람 자격 회수의 즉시성**(설계 D-16) — 승인·넘김·`BatchesRepository.confirm` 의 accounts 절은 잠금 없는 문장 스냅숏이라 회수 200
+  직후에도 진행 중이던 문장 하나는 커밋될 수 있다(지금은 문서화 — 즉시 정지는 브레이크). PG 에서 세 곳 모두 batches FOR SHARE 와
+  data_jobs FOR UPDATE 사이에 accounts FOR SHARE 를 더하면 「회수 200 뒤 0 행」이 된다. 계정 변경 경로(`routes_accounts`)의 잠금 순서를
+  먼저 확인하고, 세 곳을 같이 바꿔야 패리티가 유지된다.
+- 💡 **이미 켜진 생략의 재바인딩 한 번에** — 지금은 끄고 켠다(PATCH `skip_preview: true` 는 이미 켜진 생략이면 변경 없음 — dms-k8s 규칙).
+  경로가 바뀐 생략을 PATCH 한 번으로 다시 묶게 하려면 `_skip_preview_change` 의 「켜짐」 판정에 바인딩 일치를 넣고 동의를 다시 받는다
+  (dms-k8s 규칙과 갈라진다).
+- 🔧 **「안전해진 변경」으로는 파괴적 스케줄을 멈추지 않기**(dms-k8s 와 같음) — 지금은 생략·자동 실행을 끄는 브레이크도 배치 지문
+  (`batch_scheduler.batch_fingerprint`)을 바꿔 rm·delete-sync 스케줄이 다음 회차에 `batch_schedule_batch_changed` 로 일시정지한다(기존 「자동
+  실행 끄기」와 같은 이유 — 화면이 미리 말한다). 처방: 지문 등식 비교를 「동의 ⊇ 지금」(실행 확인이 사람 쪽으로만 바뀌었으면 통과) 비교로 —
+  지문 모양·무장 기록 변경이라 별도 작업.
+- 🔧 **비파괴 sync 스케줄의 지문(자동 확인·생략 공통)** — `is_destructive` 가 아닌 sync 스케줄은 동의 지문을 남기지 않아 무장 뒤 설정·CSV·
+  생략을 바꿔도 멈추지 않는다(`batch_scheduler.batch_hold` 는 파괴적 배치만 지문을 비교한다 — 자동 확인에도 이미 있는 성질; 생략이 더하는
+  것은 dry-run 의 도구 검사를 잃는 것). 지금은 실행 설정 창이 「스케줄 회차도 미리보기 없이 실행됩니다」로 말한다. 경로는 스케줄 무장
+  바인딩이 묶는다.
+- 💡 **승인 감사 행** — 자식마다의 감사가 없다(근거는 `data_jobs.skip_preview_grant` + 전이 `Preflight→Executing`(actor stepper)). 운영이 감사
+  화면에서 보고 싶어 하면 배치 요약 1행(회차별 승인 수)을 검토한다. 회차 보존 정리가 자식을 지우면 grant 도 사라진다(배치 쪽
+  `batch/skip_preview_run`·`batch/skip_preview_items_queued` 는 남는다).
+- 💡 **자동 확인 배치의 항목 추가·재실행 감사** — 진행 중 배치에 Queued 가 새로 생긴 사실은 생략 배치에만 `batch/skip_preview_items_queued`
+  (actor = 그 사람, 같은 트랜잭션)로 남는다. 자동 확인 배치는 다음 `batch/confirm`(actor `system:auto-confirm`)이 덮지만 「누가 넣었나」는
+  없다 — 대칭이 필요하면 같은 `queued_audit_actor` 를 자동 확인 배치로 넓힌다.
+- 🧹 **브레이크 감사 actor 모양** — `:skip-preview-off` 는 `audit_actor(identity)`(공유 토큰이면 출처 표시), 기존 `:auto-confirm-off` 는
+  `identity.actor` 그대로다(설계 D-9 — 기존 라우트 동작 불변). 감사 조회에서 같은 토큰 호출이 두 모양으로 보인다 — 맞추려면
+  `:auto-confirm-off` 쪽을 `audit_actor` 로(감사 골든 시험 갱신).
+- 📝 **포탈 단계 그림의 비 root LDAP 이벤트 표시** — 생략 자식은 preview 단계 이벤트가 없다(D2 보류 표시 자리 둘은 `confirmT ?? grantT` 로
+  옮겼다 — `stageModel.ts`). 작업 상세 활동 목록이 어색하지 않은지 라이브 실증 L7 에서 보고 다듬는다.
+
 ## 2. 의도적 보류 (결정 — "미구현"이 아님)
 
 - ⏸ **회원가입 메일 인증** — 더미(email 기록만, 검증 없음, `routes_auth.py::signup`).
@@ -706,6 +767,7 @@ CHANGELOG 「stepper claim 기아(선두 차단) 수정 — …」. 지금 동�
   노드에 줄을 섰다), 적격 노드들이 동시에 담는 자식 수(≈ 노드 수 × 노드 상한 ÷ (자식의 노드 수 × 노드당 프로세스))를
   넘는 max_concurrency 는 그만큼 줄을 세운다 — 큰 배치는 max_concurrency 를 그 수 이하로 두거나 나눠 내라(테스트베드:
   노드 3·상한 1·자식당 1노드×1프로세스면 3). 근본 해법(배치 안 TTL 시작을 「배치 PreviewReady」로 미루기 등)은 결정 대기.
+  **미리보기 생략 배치(2026-12-09)는 해당 없음** — 확인 대기가 없다(생략이 보류돼 미리보기로 물러선 회차만 이 위험이 그대로다).
 
 ---
 

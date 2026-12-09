@@ -95,6 +95,107 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
   10.10.10.11~15. 실 Chrome: 컨트롤 상태 화면 힌트 문구 동일 + 「권장 값 채우기」로
   입력이 그 목록으로 채워짐(캡처 d126-no-proxy-hint.png).
 
+### ✅ 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인(dms-k8s 이식) — **구현(배포 전)**(2026-12-09, dms-ssc)
+
+요청(dms-k8s 사용자, 2026-12-08 — 그 라인 포탈): 「포탈 배치작업에서 sync 나 rm 처럼 preview 및 사전작업 진행하는 작업들에서, 지금은 포탈에서
+배치 생성할 때 "미리보기 후 자동 실행" 기능이 있는데, 미리보기도 skip 하는 기능 추가해 줘.」 — 그 라인에서 구현·실증(d54·d55, 마지막 기록
+fd58379c)한 최종 동작을
+ssc 코드로 **손 이식**했다(ssc 는 LDAP 신원·D1/D2 2패스·잡마다 root/사용자 신원·PRIVILEGE_IF_ELIGIBLE 배치 자식이 있고 RoleBinding 재확인이 없다 —
+k8s 코드를 그대로 붙이지 않았다). 이식 대상: 기능 3fb89486(B1 모델·라우트)·91472de0(B2 실행 경로)·4c01c308(B3 스케줄 지문)·afda35e6(P1 포탈),
+리뷰 후속 55f72f3e·40c2b83d·94a989fc, nit dddb2903·838315de·75fa64fc(기록 12cbf80a), 문서 be68eede 는 ssc 문구로 다시 썼다. 제외: k8s 오버레이
+둘(bb7ff259·e78ea726). 이식 설계 최종판(비판 18건 반영 — 결정 D-1~D-18)은 이 세션 산출물 `~/.claude/jobs/b182a2ed/tmp/skip/port-design.md`. 태그는
+사용자가 빌드할 때 채운다(테스트베드 예정 d209 — b94042f4 claim 순환도 같은 빌드로 처음 나간다).
+
+- **의미**(k8s 와 같음): 옵트인한 배치의 sync·rm 자식만 바뀐다 — 사전 점검(Preflight — 사용자가 말한 「사전작업」)은 그대로 하고 PreviewRunning·
+  ConfirmPending 을 건너뛰어 Executing 으로 간다. Executing 의 exec_preflight(경로 봉쇄 재점검·D1·노드) → 실행·TOCTOU 그물은 그대로다. 단건
+  sync·rm 은 바뀌지 않는다(사용자 결정 「단건은 사람이 승인」). 실행 확인 방식은 직접 확인 / 미리보기 후 자동 실행 / 미리보기 없이 실행 셋이고
+  생략은 자동 확인의 상위 단계다 — 새 열 `batches.skip_preview_by`(켠 사람, NULL = 꺼짐, 불변식 「NULL 아니면 `auto_confirm_by` 와 같은 사람」),
+  연산 집합 `domain.skip_previewable`(⊆ `auto_confirmable`).
+- **설계**: 판정은 한 술어 `skip_preview.skip_preview_hold`(새 모듈), 실행 근거는 stepper 결정점(`_skip_preview` — Preflight 성공 지점)의 저장소
+  원자 승인 `DataJobsRepository.enter_execution_skipping_preview`(batches `FOR SHARE` → 잡 FOR UPDATE → 한 문장 CAS → Executing + 새 칸
+  `data_jobs.skip_preview_grant` `{batch_id, by, at, round_seq, env_listed}` + 전이 1행). 어긋나면 미리보기로 물러선다(거부 아님 — 취소와 겹친 0
+  행은 Cancelled). 배치는 orchestrator 가 Previewing → Running 으로 넘긴다(`BatchesRepository.enter_running_skipping_preview` — 동의 절 CAS + 감사
+  `batch/skip_preview_run`(actor `system:skip-preview`), 같은 회차 연속 0 행 3번이면 그 회차는 미리보기 경로). Running 분기는 생략이 유효할 때만
+  Queued 를 바로 만들고, 진행 중 항목 추가·수정·재실행은 Running 을 유지하며 같은 트랜잭션에 `batch/skip_preview_items_queued` 를 남긴다. 켜기는
+  생성·종단 배치의 실행 설정(특권 3중 게이트 — 공유 토큰 403), 파괴적 배치는 동의 `acknowledge_skip_preview`(rm 은 자동 실행을 넘겨받을 때
+  `acknowledge_irreversible` 도), 실행 설정 쓰기는 읽은 소유·옵션을 잠근 행과 대조(`expect` → 409 `batch_settings_changed`). 끄기는
+  `:skip-preview-off`(신규)·`:auto-confirm-off`(이제 생략까지), 어느 상태에서나 `require_admin`, 묘비는 409 `batch_deleting`. 스케줄러 코드는 그대로
+  (`_rescan_locked` → Previewing 만)이고 지문 `batch_fingerprint` 에 생략이 켜졌을 **때만** `skip_preview` 키(골든 해시 `9b8b4057…`·`192f980a…`
+  그대로 — 배포 직후 기존 파괴적 스케줄이 멈추지 않는다). 이벤트 `batch_skip_preview_started`·`batch_skip_preview_held`(회차마다 한 번)·
+  `batch_skip_preview_transition_lost`·`batch_child_skip_preview_fallback`(잡마다 10분 감속), 자동 확인 이벤트 문구는 「round N (preview pass M)」
+  (`_round_label`).
+- **ssc 차이**(dms-k8s 와 다르게 한 것):
+  - ① **컨펌 관문 재확인 없음** — k8s 결정점의 `k8s_access.recheck_request`(→ `batch_child_recheck_rejected`)는 옮기지 않았다. ssc `_confirm_child`
+    에도 재확인이 없어 동치는 「hold ⊇ `auto_confirm_hold` + CAS 동의 절」이다(패리티 시험). 새 사유 코드 없음.
+  - ② **LDAP** — 승인은 LDAP 를 부르지 않고 승인한 틱에 exec_preflight 를 잇지 않는다(「틱의 첫 LDAP 사용 = 계수되는 제출」 유지). 생략 자식의
+    재확인 지점은 preflight·exec_preflight·execution 셋이고 D2 streak 는 잡 단위로 이어진다. 승인 뒤 첫 제출 관문(`_build_spec` fail-closed 전부)은
+    Executing 이라 Failed 다(미리보기 경로는 Rejected) — 대칭 규칙이라 바꾸지 않았다. 물러섬 이벤트는 D2 보류와 겹쳐 매 틱 쌓이지 않게 감속한다.
+  - ③ **배치 요청자 자격 단계**(ssc 고유 강화, D-14) — ssc 배치 자식은 PRIVILEGE_IF_ELIGIBLE 이라 요청자가 자격을 잃으면 거부가 아니라 LDAP
+    신원으로 조용히 강등된다. 가장 무인인 생략 경로에서 강등 자식이 미리보기 없이 깊은 권한 오류를 실제 쓰기 도중에 만나지 않게
+    `skip_preview_hold` 마지막 단계로 「요청자가 지금 자격 있는 활성 관리자 + 세션 배치」를 본다(아니면 `skip_preview_requester_not_privileged` →
+    미리보기 → 켠 사람의 자동 확인). 술어는 `privileged.batch_requester_problem` 로 뽑아 스케줄 `arm_problem` 6단계와 공용(동작 불변 리팩터).
+    `auto_confirm_hold` 는 이 단계를 보지 않는다.
+  - ④ **스토리지 경로 바인딩**(ssc 고유 강화, D-13) — ssc BACKLOG 🔒 「자동 확인 동의가 스토리지 경로에 묶이지 않는다」를 생략은 미리보기 관측까지
+    없앤 채 물려받으므로 생략 배치에 한해 막았다: 켜는 순간 `batches.skip_preview_binding`(`{이름: [mount_path, managed_root]}`)을 찍고(스토리지
+    행 없음 422 `storage_missing`, 빈 배치 422 `empty_batch`), `auto_confirm_hold` 의 새 마지막 단계가 **생략 칸이 있을 때만** 지금 경로와 대조해
+    다르면 `auto_confirm_storage_changed`(생략 hold 가 물려받아 자동 확인도 보류 → 사람 「배치 확인」), 생략 배치 항목의 바인딩 밖 스토리지는 422
+    `batch_skip_preview_storage_mismatch`. 생략 칸을 지우는 모든 곳이 바인딩도 지운다. 자동 확인만 켠 배치는 불변(🔒 항목 그대로 — NULL 회귀
+    없음).
+  - ⑤ **승인 CAS 요청 절**(D-15) — 요청이 비종단이고 `requests.batch_id` 가 그 배치일 때만 승인한다(미리보기 경로 `_child_state` 와 같은 결).
+  - ⑥ **rm 미리보기 종류 묶기 상실 수용**(D-6) — 생략 rm 자식에는 `expect_target_kind` 가 없어 `target_changed_since_preview` 거부가 없다. 동의
+    문구·시험·BACKLOG 로 고정.
+  - ⑦ 스케줄 목록 요약은 `skip_preview`(bool)만 싣는다(ssc 요약은 `auto_confirm_by` 를 노출하지 않는다 — k8s 는 이름도).
+  - ⑧ 포탈 — 위저드 ④·실행 설정 창 동의 아래 ssc 문장 둘(rm 종류 대조 없음·경로 바인딩), 상세 배너의 ssc 보류 사유 둘(요청자 보류면 「(root)」
+    단정을 빼고, 같은 사유면 한 문장), 작업 상세 단계 그림의 D2 보류 표시 자리 둘(`confirmT ?? grantT` — k8s 는 한 곳), e2e 는 k8s 두 시나리오
+    (sync·rm)를 `15-batch-skip-preview.spec.ts` 로(ssc e2e 컨트롤러 픽스처가 k8s 와 바이트 동일).
+  - 구현이 설계에 더한 것: 생략 켜기의 빈 배치 422 `empty_batch`, 항목 편집의 바인딩 검사를 스토리지 동질성 검사보다 먼저(화면이 「생략을 끄고 다시
+    켜라」를 말하게), **바인딩 찍기 경합**(라우트가 항목을 읽은 뒤 커밋된 교체로 바인딩 밖 항목이 남는 창 — 바인딩을 찍는 쓰기가 항목 → 배치를
+    잠그고 스토리지 ⊆ 바인딩을 다시 봐 409 `batch_settings_changed`, 수정 전 빨강 시험).
+- **사유 코드**(서버 리터럴 + `reasonCodes.json` + `api.ts` REASON_MESSAGES): `batch_skip_preview_requires_auto_confirm`·`skip_preview_sync_rm_only`·
+  `batch_skip_preview_ack_required`·`skip_preview_without_auto_confirm`·`skip_preview_off`(내부 갈래 — 키워드 리터럴이라 등록)·`batch_settings_changed`
+  + ssc 고유 `skip_preview_requester_not_privileged`·`auto_confirm_storage_changed`·`batch_skip_preview_storage_mismatch`.
+  `batch_schedule_batch_changed` 문구 열거에 「실행 확인 방식(자동 실행·미리보기 생략)」. `batch_child_recheck_rejected`·`execution_not_authorized` 는
+  등록하지 않았다(① · BACKLOG B5).
+- **스키마**: 세 열(`batches.skip_preview_by`·`skip_preview_binding`, `data_jobs.skip_preview_grant`)을 CREATE 와 `_ensure_columns` 양쪽에(ALTER 49 →
+  52), `skip_preview_grant` 는 `_JSON_COLUMNS`·`_ROW_COLUMNS_SANS_DIAG` 에(깨지면 claim 이 `claim_row_unreadable` 로 격리 — §12e). 새 테이블이 없어
+  배치·요청 삭제 목록은 그대로다(행째 지워진다).
+- **시험**(수정 전 실패 먼저 — 기준 사본 b94042f4): 새 백엔드 3파일 138건 — `test_api_batch_skip_preview.py` 44(k8s B1·55f72f3e 의 라우트·동의·
+  브레이크·상세 GET·스케줄 요약·낡은 칸·겹친 쓰기·묘비 + ssc 바인딩 T-B1~B6·요청자 진리표 T-I4·`batch_requester_problem` ≡ `arm_problem`·바인딩
+  찍기 경합), `test_batch_skip_preview.py` 43(넘김·Running 분기·보류·회차 경고·CAS 경합·3번 물러섬·대기열 감사 라우트 4종),
+  `test_stepper_skip_preview.py` 51(승인·물러섬·취소 경합·LDAP T-L1~L6·신원 불변·요청자 강등 T-I2·켠 사람 강등·confirm 동의 절 패리티 T-C1·재확인
+  함수 없음·요청 종단 T-Q1·승인 뒤 Failed T-F1·rm 종류 묶기 없음 T-G1·claim 순환 공존·깨진 grant·PG FOR SHARE 경합(sqlite skip)) + 기존 파일 확장
+  (migrations 52·구형 DB·domain ⊆·특권 게이트·queue_pipeline 엣지·자동 확인 문구·스케줄러 골든 해시·회차 Previewing 만·지문 일시정지 셋·스케줄
+  요약 골든·묘비 브레이크·상세 키 순서·state help 키). 기준 사본에서: 모델·라우트 새 파일은 수집 실패(`SKIP_PREVIEW_OPERATIONS` 없음) + 기존
+  파일에 더한 9건 빨강, 실행 경로 4파일 93 failed, 스케줄 지문 6 failed. 변이 8종(요청 절·물러섬 감속·Running 유지·PreviewRunning 되돌림·유일 잡 절·넘김 차단·추가 감사·env/부여 절) 모두 빨강. 일회용 PostgreSQL 16 에서 실행 경로 두 파일 94 passed(FOR SHARE 경합 포함). 프런트: 신규
+  `BatchDetail.skipPreview.test.tsx`(ssc 보류 둘·바인딩 422·409 포함) + BatchCreate·batchGates·useBatches(술어 진리표 — ssc 새 사유 둘)·스케줄 창·
+  목록·stageModel(ssc D2 보류 자리 둘)·JobStages·stateHelp, e2e 신규 `15-batch-skip-preview.spec.ts`(sync 생략이 PreviewReady 없이 Completed + 작업
+  상세 「사전 점검(미리보기 생략)」, rm 은 두 422·동의 전 막힘 → 실제 삭제) + `layoutBatch` ④ 생략 상태 재측정.
+- 검증: 백엔드 전체: (오케스트레이터). 통합 단계 실측 — 새·확장 시험 17파일(새 3 + 확장 12 + 사유 코드·diag 패리티) 550 passed·2 skipped(PG
+  전용), 관련 기존 38파일(배치 API·취소·확인 게이트·orchestrator·회차 정리·컨트롤러·저장소·요청 삭제·스토리지·stepper 전부) 771 passed·6 skipped.
+  기준 사본(b94042f4)에서 같은 15파일: 109 failed + 모델·라우트 새 파일 44건 수집 실패, 남은 387 passed 는 기존 시험과 가드 둘(PG skip·재확인 함수
+  없음). 변이 31종 모두 빨강(스크래치 사본 — 승인 CAS 의 유일 잡·연산↔도구·켠 사람 자격·요청 절, hold 의 바인딩·요청자 단계, 승인 틱
+  exec_preflight, 3번 물러섬, 지문 골든, 공유 토큰 켜기(생성·PATCH), rm 넘겨받기 동의, 대기열 감사(전체·via 셋), 브레이크·PATCH 의 바인딩
+  지우기 셋, stepper·orchestrator 넘김·Running 의 hold 무시, 항목 범위(추가·교체), 바인딩 찍기 재확인, `expect` 대조, `storage_missing`, 승인 0 행
+  뒤 취소 재확인, 파괴적 동의, 생성 바인딩, PG FOR SHARE). 일회용 PostgreSQL 16: 새 3파일 전체 + 기존 PG 전용 동시성 시험(회차 정리·묘비 경합)
+  145 passed, 확장 6파일(자동 확인·실행 설정·스케줄 틱·특권·묘비·queue_pipeline) 221 passed, FOR SHARE 를 뺀 변이는 경합 시험이 빨강(브레이크를
+  기다리지 않고 옛 스냅숏으로 승인). 프런트: vitest 109파일 2009, `tsc -b`·`tsc -p tsconfig.e2e.json`, build:image(dist 외부 URL 0), e2e 35
+  passed(새 `15-batch-skip-preview` 두 시나리오 포함). 리뷰 반영(포탈): 끝난 배치의 생략 칸만 남은 낡은 행은 「미리보기 없이 곧바로」
+  경고·항목 추가·CSV 교체 문구 대신 효력 없음 안내 + 「미리보기 생략 끄기」(실행 설정 창은 그 칸을 끌 수 없다), 요청자 자격 보류의 항목 추가
+  창은 「(root)」 단정 없이 — 새 시험 1건 + 확장 1건(수정 전 둘 다 빨강).
+- **문서**: CLAUDE.md(확인 게이트 문장 — 「도장 있는 미리보기, 또는 생략 배치의 원자 승인」·ssc 판정 근거·지름길 금지의 유일한 예외를 제자리에서),
+  ARCHITECTURE(§2 흐름도, §4 모듈 표 stepper·batch_orchestrator·새 `skip_preview.py` 행·claim 순환 updated_at 목록·보조 그룹 재확인의 생략 자식
+  문장, §5 repositories 행·잠금 순서(승인만 batches FOR SHARE → data_jobs, 동시 상대 = API 프로세스), §7 실행 설정 `expect`·「배치 재검토·확인
+  게이트」 머리(예외 둘)·자동 확인 끄기·새 하위 항목 「미리보기 생략」(불변식 (a)~(h))·재검토 예외·실행·스케줄러·root 제어면 17), BACKLOG
+  「배치 미리보기 생략 후속 — 2026-12-09」 + 🔒 경로 바인딩 교차 참조 + 미리보기 TTL 단서, `deploy/README.md` 새 §12f 「배치 미리보기 생략 운영」·
+  보조 그룹 재확인 지점·§12e 확인 게이트 단서 둘·JSON 칸 목록·§9 롤백 한 줄, frontend/README 규약 한 줄(거울 술어).
+- **운영 주의**: 새 열 셋은 `_ensure_columns` 로 붙고 NULL = 꺼짐이라 기배포 배치는 종전과 같다(지문 키도 켜졌을 때만). **롤링 배포 중(옛 API 파드가
+  남아 있는 동안)에는 생략을 켜지 않는다.** **이 기능이 든 이미지에서 옛 태그로 되돌리기 전에는 생략 배치를 모두 끈다**(상세 「미리보기 생략
+  끄기」 또는 `UPDATE batches SET skip_preview_by = NULL, skip_preview_binding = NULL WHERE skip_preview_by IS NOT NULL`) — 옛 코드의 자동 확인 끄기는
+  `auto_confirm_by` 만 지우고 옛 PATCH 는 `auto_confirm_by` 만 써서, 옛 파드에서 끄고 다시 켜면 두 칸이 다시 같아져 롤포워드 뒤 새 동의·감사 없이
+  생략이 되살아난다(바인딩도 옛 파드가 건드리지 않아 남는다). 되돌린 옛 코드는 생략 배치를 「미리보기 후 자동 실행」으로 돌린다. 켠 사람의 자격
+  회수는 다음 판정부터다(즉시는 브레이크). 경로를 바꾼 생략 배치는 보류돼 사람 확인을 기다린다 — 새 경로를 받아들이면 생략을 끄고 다시 켠다.
+  절차는 `deploy/README.md` §12f.
+
 ### ✅ stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리·리스 holder 파드 고유화 — **구현**(2026-12-07, dms-ssc, 배포 전)
 
 운영 사고(2026-12-07, dms-ssc): 배치 sync 자식이 몇 시간째 Pending 이었다. 같은 결함의 dms-k8s 이식은 그 라인 6ea892f4·fd187067(같은
