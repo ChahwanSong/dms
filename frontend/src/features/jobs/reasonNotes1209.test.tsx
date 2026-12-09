@@ -6,7 +6,7 @@
 import { render, screen, within } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
 import { reasonText } from "../../lib/api";
-import { abortedForSpace, failureCounts, opLabel, readSummary, sampleReasonText } from "../../lib/toolSummary";
+import { abortedForSpace, failureCounts, opLabel, readSummary, sampleReasonText, writeBackState } from "../../lib/toolSummary";
 import { ExecutionResult, abortedNote, resultNotes } from "./StageResults";
 
 const SYNC = { operation: "sync", tool: "dsync" } as const;
@@ -109,47 +109,88 @@ describe("사유 문구", () => {
   });
 });
 
-// 지연 쓰기 실패(포크가 목적지 fd 의 fsync·close 실패를 그 파일의 복사 실패로 센다 -- 러너 op fsync·close).
+// 지연 쓰기 실패(포크가 목적지 fd 의 fsync·close 실패를 그 파일의 복사 실패로 센다 -- 러너 op fsync·close). 「0 바이트로 비웠다」는
+// 러너의 줄 카운터(write_back_failed·write_back_truncated)가 말할 때만이다(2026-12-09 리뷰 -- 표본 창 밖의 비우기 실패).
 describe("지연 쓰기 실패(fsync·close) 표본", () => {
-  const writeBack = (samples: { op: string; path: string; errno: number | null }[], copyFailed = 1) => ({
+  type Sample = { op: string; path: string; errno: number | null };
+  const writeBack = (samples: Sample[], copyFailed = 1, counts: { failed?: number; truncated?: number } = {}) => ({
     ...base, returncode: 1, reason: "destination_full", copy_failed: copyFailed, create_failed: 0, metadata_errors: 0,
     tool_errors: copyFailed + samples.length, failure_samples: samples,
+    ...(counts.failed !== undefined ? { write_back_failed: counts.failed } : {}),
+    ...(counts.truncated !== undefined ? { write_back_truncated: counts.truncated } : {}),
   });
+  const EMPTIED = "데이터가 스토리지에 다 쓰이지 않았습니다 — 이 파일을 0 바이트로 비웠으니 다시 실행하면 다시 복사합니다";
+  const HEDGE = "데이터가 스토리지에 다 쓰이지 않았습니다 — 이 파일을 0 바이트로 비웠는지(그래야 다시 실행할 때 다시 복사합니다)";
 
-  test("라벨과 이유 -- 스토리지에 다 쓰이지 않음, 다시 복사, errno 이유는 끝에", () => {
+  test("라벨과 이유 -- 비우기 상태 셋, errno 이유는 끝에", () => {
     expect(opLabel("fsync")).toBe("쓰기 마무리(fsync)");
     expect(opLabel("close")).toBe("파일 닫기");
-    const fsync = sampleReasonText("fsync", 28);
-    expect(fsync).toBe("데이터가 스토리지에 다 쓰이지 않았습니다 — 다시 실행하면 다시 복사합니다(이 파일은 0 바이트로 비워 둡니다) · 공간 부족");
-    expect(sampleReasonText("close", 122)).toMatch(/다시 복사합니다\(이 파일은 0 바이트로 비워 둡니다\) · 쿼터 초과$/);
-    // 같은 경로의 비우기(truncate) 실패가 보이면 「비워 둡니다」를 말하지 않는다.
-    const notEmptied = sampleReasonText("close", 5, false, true);
+    expect(sampleReasonText("fsync", 28, false, "emptied")).toBe(`${EMPTIED} · 공간 부족`);
+    // 기본은 단정하지 않는다(옛 호출·카운터 없음) -- 확인할 곳을 가리킨다, 만료면 가리키지 않는다.
+    expect(sampleReasonText("close", 122)).toBe(`${HEDGE}는 stdout.log 에 있습니다 · 쿼터 초과`);
+    expect(sampleReasonText("close", 122, true)).toBe(`${HEDGE} 확인하지 못했습니다 · 쿼터 초과`);
+    const notEmptied = sampleReasonText("close", 5, false, "truncate_failed");
     expect(notEmptied).not.toContain("0 바이트");
     expect(notEmptied).toContain("파일 비우기도 실패했습니다");
     expect(notEmptied.endsWith("· 입출력 오류")).toBe(true);
-    // 다른 연산은 그대로(truncateFailed 는 지연 쓰기 표본만 본다).
-    expect(sampleReasonText("open", 28, false, true)).toBe("공간 부족");
+    // 다른 연산은 그대로(비우기 상태는 지연 쓰기 표본만 본다).
+    expect(sampleReasonText("open", 28, false, "emptied")).toBe("공간 부족");
+  });
+
+  test("비웠다는 말은 비운 줄 수 ≥ 실패 줄 수일 때만 -- 모르거나 모자라면 단정하지 않는다", () => {
+    const one: Sample[] = [{ op: "fsync", path: "/t/d/f1", errno: 28 }];
+    const state = (samples: Sample[], counts: { failed?: number; truncated?: number }, i = 0) =>
+      writeBackState(readSummary(writeBack(samples, 1, counts)), i);
+    expect(state(one, { failed: 1, truncated: 1 })).toBe("emptied");
+    expect(state(one, {})).toBe("unknown");                                   // 카운터 없는 summary(옛 러너)
+    expect(state(one, { failed: 1, truncated: 0 })).toBe("unknown");          // 비우기 실패·중단
+    expect(state(one, { failed: 1, truncated: -1 })).toBe("unknown");         // 이상한 값은 모름
+    expect(state(one, { failed: 0, truncated: 1 })).toBe("unknown");          // 실패 줄 0 인데 표본 -- 모순은 단정하지 않는다
+    // 여러 rank 가 한 파일로 실패 줄을 여럿 냈다(포크는 파일당 한 번 비운다) -- 수가 모자라 둘 다 단정하지 않는다(안전한 쪽).
+    const twice: Sample[] = [{ op: "fsync", path: "/t/d/big", errno: 5 }, { op: "fsync", path: "/t/d/big", errno: 5 }];
+    expect([state(twice, { failed: 2, truncated: 1 }, 0), state(twice, { failed: 2, truncated: 1 }, 1)])
+      .toEqual(["unknown", "unknown"]);
+    // 이 표본 뒤의 같은 경로 truncate = 비우기 실패(수가 맞아도 -- 이름에 심은 WARN 줄로 늘린 수보다 보이는 실패를 믿는다).
+    expect(state([...one, { op: "truncate", path: "/t/d/f1", errno: 5 }], { failed: 1, truncated: 1 })).toBe("truncate_failed");
+    // 앞의 같은 경로 truncate 는 마지막 청크의 크기 맞춤 실패(비우기보다 먼저 찍힌다) -- 비우기 판정과 무관하다.
+    expect(state([{ op: "truncate", path: "/t/d/f1", errno: 5 }, ...one], { failed: 1, truncated: 1 }, 1)).toBe("emptied");
+    expect(state([{ op: "open", path: "/t/d/x", errno: 13 }], { failed: 1, truncated: 1 })).toBe("unknown");   // 지연 쓰기 표본 아님
+  });
+
+  test("리뷰 재현: 표본 창(앞 10개)이 비우기 실패 줄을 놓쳐도 「비웠다」고 하지 않는다", () => {
+    // 포크는 비우기 실패 줄을 배리어 뒤(실패 줄보다 늦게) 찍는다 -- 앞의 다른 실패 9개 + fsync 가 창을 채우면 그 줄이 표본에 없다.
+    const samples: Sample[] = [
+      ...Array.from({ length: 9 }, (_, i) => ({ op: "open", path: `/t/d/x${i}`, errno: 13 })),
+      { op: "fsync", path: "/t/d/B", errno: 5 },
+    ];
+    render(<ExecutionResult summary={writeBack(samples, 10, { failed: 1, truncated: 0 })} job={SYNC} />);
+    const items = within(screen.getByRole("list", { name: "실패 항목 예시" })).getAllByRole("listitem");
+    expect(items).toHaveLength(10);
+    expect(items[9]).toHaveTextContent(`쓰기 마무리(fsync) · ${HEDGE}는 stdout.log 에 있습니다 · 입출력 오류 (errno 5)/t/d/B`);
+    expect(items[9]).not.toHaveTextContent("비웠으니");
   });
 
   test("실패 항목 예시 한 줄 -- errno 번호가 errno 이유 바로 뒤에 온다, 복사 실패 수가 표본을 덮는다", () => {
-    const summary = writeBack([{ op: "fsync", path: "/t/d/f1", errno: 28 }]);
+    const summary = writeBack([{ op: "fsync", path: "/t/d/f1", errno: 28 }], 1, { failed: 1, truncated: 1 });
     expect(failureCounts(readSummary(summary), "dsync")).toEqual({ total: 1, byOp: [["복사", 1]] });
     render(<ExecutionResult summary={summary} job={SYNC} />);
     const box = screen.getByRole("region", { name: "실패 항목" });
     expect(within(box).getByRole("heading", { name: "실패 항목 1개" })).toBeInTheDocument();
     const items = within(within(box).getByRole("list", { name: "실패 항목 예시" })).getAllByRole("listitem");
-    expect(items[0]).toHaveTextContent(
-      "쓰기 마무리(fsync) · 데이터가 스토리지에 다 쓰이지 않았습니다 — 다시 실행하면 다시 복사합니다(이 파일은 0 바이트로 비워 둡니다) · 공간 부족 (errno 28)/t/d/f1");
+    expect(items[0]).toHaveTextContent(`쓰기 마무리(fsync) · ${EMPTIED} · 공간 부족 (errno 28)/t/d/f1`);
   });
 
-  test("비우기까지 실패한 파일은 다시 복사를 장담하지 않는다", () => {
+  test("비우기까지 실패한 파일은 다시 복사를 장담하지 않고, 수가 모자라면 다른 파일도 단정하지 않는다", () => {
+    // f2 는 비우기 실패, f3 은 비웠다 -- 비운 줄 1 < 실패 줄 2 라 f3 도 어느 파일이 비워졌는지 단정하지 않는다.
     render(<ExecutionResult summary={writeBack([{ op: "close", path: "/t/d/f2", errno: 5 },
-      { op: "truncate", path: "/t/d/f2", errno: 5 }, { op: "fsync", path: "/t/d/f3", errno: 5 }], 2)} job={SYNC} />);
+      { op: "truncate", path: "/t/d/f2", errno: 5 }, { op: "fsync", path: "/t/d/f3", errno: 5 }], 2,
+    { failed: 2, truncated: 1 })} job={SYNC} />);
     const items = within(screen.getByRole("list", { name: "실패 항목 예시" })).getAllByRole("listitem");
     expect(items[0]).toHaveTextContent("파일 닫기 · 데이터가 스토리지에 다 쓰이지 않았고 파일 비우기도 실패했습니다");
     expect(items[0]).not.toHaveTextContent("0 바이트");
     expect(items[1]).toHaveTextContent("크기 맞춤 · 입출력 오류 (errno 5)");
-    expect(items[2]).toHaveTextContent("0 바이트로 비워 둡니다");                    // 다른 경로는 비운 쪽 문장 그대로
+    expect(items[2]).toHaveTextContent(`${HEDGE}는 stdout.log 에 있습니다`);
+    expect(items[2]).not.toHaveTextContent("비웠으니");
   });
 
   test("이름의 줄바꿈은 경로에 \\n 두 글자로 보인다(러너가 쪼개진 레코드를 이은 표본)", () => {

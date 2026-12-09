@@ -531,7 +531,8 @@ def test_overflow2_ring_drops_lines_and_only_robust_values_remain():
     full = _full("dsync", out, 1)
     assert (s["files"], s["bytes"]) == (None, None)
     assert set(s) == {"returncode", "files", "bytes", "detail_version", "tool", "dryrun", "copy_failed",
-                      "create_failed", "metadata_errors", "tool_errors", "failure_samples", "output_truncated", "reason"}
+                      "create_failed", "metadata_errors", "write_back_failed", "write_back_truncated", "tool_errors",
+                      "failure_samples", "output_truncated", "reason"}
     assert s["copy_failed"] == full["copy_failed"] == 20 and s["reason"] == "destination_full"
 
 
@@ -560,7 +561,8 @@ def test_overflow_one_huge_line_without_newline_stays_bounded():
         tracemalloc.stop()
     assert peak < 2 * 1024 * 1024
     assert feed.truncated and feed.counters == {"tool_errors": 1, "copy_failed": 1, "create_failed": 0,
-                                                "metadata_errors": 0}
+                                                "metadata_errors": 0, "write_back_failed": 0,
+                                                "write_back_truncated": 0}
     assert feed.text() == "" and feed.keep_gap == 0 and feed.errno_lines == []
 
 

@@ -457,5 +457,79 @@ def test_writeback_failures_read_the_same_in_overflow_mode():
         assert over["reason"] == full["reason"] == "destination_full", where
         assert over["failure_samples"] == full["failure_samples"], where
         assert [x["op"] for x in full["failure_samples"]] == ["fsync", "close", "truncate"]
-        for key in ("tool_errors", "copy_failed", "create_failed", "metadata_errors"):
+        for key in ("tool_errors", "copy_failed", "create_failed", "metadata_errors", "write_back_failed",
+                    "write_back_truncated"):
             assert over[key] == full[key], (where, key)
+        assert (full["write_back_failed"], full["write_back_truncated"]) == (2, 1), where   # f2 는 비우기 실패
+
+
+# ---- 「비웠다」의 근거(2026-12-09 리뷰): 표본(앞 10개)이 아니라 줄 카운터 write_back_failed·write_back_truncated ----
+
+def test_writeback_counters_say_whether_the_file_was_emptied():
+    assert ("write_back_failed", parsers._DSYNC_WRITE_BACK_FAILED) in parsers.LINE_COUNTERS
+    assert ("write_back_truncated", parsers._DSYNC_WRITE_BACK_TRUNCATED) in parsers.LINE_COUNTERS
+    for warn_before_copy in (True, False):
+        ok = _reason(WB_WALKS + _writeback("fsync", "f1", 28, ENOSPC, warn_before_copy=warn_before_copy) + WB_FINAL, "", 1)
+        assert (ok["write_back_failed"], ok["write_back_truncated"]) == (1, 1)
+    bad = _reason(WB_WALKS + _writeback("close", "f1", 5, EIO, truncate_errno=5) + WB_FINAL, "", 1)
+    assert (bad["write_back_failed"], bad["write_back_truncated"]) == (1, 0)
+    # 지연 쓰기 실패가 없는 dsync 실행은 0(정상값). 미리보기·drm 은 싣지 않는다(해당 없음 = 키 없음, 0 으로 채우지 않는다).
+    plain = _reason(WB_WALKS + WB_FINAL, "", 0)
+    assert (plain["write_back_failed"], plain["write_back_truncated"]) == (0, 0)
+    preview = _reason(WB_WALKS, "", 0, dryrun=True)
+    drm = _reason(E2_STDOUT, "", 1, tool="drm")
+    for s in (preview, drm):
+        assert "write_back_failed" not in s and "write_back_truncated" not in s
+
+
+def _window_full_block():
+    """리뷰 재현 출력: 다른 실패 9개(rank 0) + /t/d/B 의 fsync 실패(rank 1) -- 포크는 비우기 결과를 배리어 뒤 「Failed to copy」와 함께
+    찍으므로 B 의 비우기 실패 줄은 앞 실패들의 「Failed to copy」보다도 뒤다."""
+    opens = "".join(_err(0, f"{COPY_SRC}:300", f"Failed to open output file `/t/d/x{i}' (errno=13 Permission denied)")
+                    for i in range(9))
+    fsync = _err(1, f"{COPY_SRC}:334", f"Failed to fsync output file `/t/d/B' (errno=5 {EIO})")
+    copies = "".join(_err(0, f"{COPY_SRC}:2480", f"Failed to copy `/s/d/x{i}' to `/t/d/x{i}'") for i in range(9))
+    tail = (_err(1, f"{COPY_SRC}:2480", "Failed to copy `/s/d/B' to `/t/d/B'")
+            + _err(1, f"{COPY_SRC}:2487", f"Failed to truncate destination file: /t/d/B (errno=5 {EIO})"))
+    return opens + fsync + copies + tail
+
+
+def test_truncate_failure_outside_the_sample_window_is_still_counted():
+    # 표본 창(errno 10개)이 fsync B 에서 차 비우기 실패 줄이 표본에 없다 -- 예전 포탈은 「같은 경로 truncate 표본 없음 = 비웠다」로 읽어
+    # 원래 크기로 남은 B 를 「0 바이트로 비워 둡니다 -- 다시 복사합니다」로 보였다. 카운터는 창과 무관하게 (1, 0) -- 넘침 모드도 같다.
+    warns = "".join(TS + f"Original file exists, skip the creation: `/t/d/w{i}'\n" for i in range(400))
+    for where in ("head", "overflowed"):
+        block = _window_full_block()
+        out = WB_WALKS + (block + warns if where == "head" else warns + block) + WB_FINAL
+        full, over = _reason(out, "", 1), _overflow_summary(out)
+        for s in (full, over):
+            samples = s["failure_samples"]
+            assert len(samples) == 10 and samples[-1] == {"op": "fsync", "path": "/t/d/B", "errno": 5}, where
+            assert all(x["op"] != "truncate" for x in samples), where
+            assert (s["write_back_failed"], s["write_back_truncated"]) == (1, 0), where
+            assert s["reason"] == "sync_items_failed", where
+
+
+def test_writeback_counters_count_record_heads_only():
+    # 이름의 줄바꿈이 실패 줄·WARN 줄을 쪼개도 머리 한 번(다른 줄 카운터와 같다) -- 이은 표본 하나와 맞는다.
+    s = _reason(WB_WALKS + _writeback("fsync", "a\nb", 28, ENOSPC) + WB_FINAL, "", 1)
+    assert (s["write_back_failed"], s["write_back_truncated"]) == (1, 1)
+    assert s["failure_samples"] == [{"op": "fsync", "path": "/t/d/a\\nb", "errno": 28}]
+    # 줄 머리가 아닌 같은 문구(경로 속)는 세지 않는다.
+    inside = _err(0, f"{COPY_SRC}:300",
+                  "Failed to open output file `/t/d/x Truncated `y' to 0 bytes after a failed write-back' (errno=13 Permission denied)")
+    s = _reason(WB_WALKS + inside + WB_FINAL, "", 1)
+    assert (s["write_back_failed"], s["write_back_truncated"]) == (0, 0)
+    # 위조 한계(문서화된 동작): 이름에 「\n[ts] Truncated `」를 심으면 비우기 수만 는다 -- 바뀌는 것은 포탈 안내 문구뿐이고 사유·다른
+    # 카운터는 그대로다(parsers._DSYNC_WRITE_BACK_FAILED 주석).
+    forged = "x\n" + TS + "Truncated `y"
+    real = _reason(WB_WALKS + _writeback("close", "f1", 28, ENOSPC, truncate_errno=5) + WB_FINAL, "", 1)
+    fake = _reason(WB_WALKS + _writeback("close", "f1", 28, ENOSPC, truncate_errno=5)
+                   + _err(0, f"{COPY_SRC}:300", f"Failed to open output file `/t/d/{forged}' (errno=13 Permission denied)")
+                   + WB_FINAL, "", 1)
+    assert (real["write_back_failed"], real["write_back_truncated"]) == (1, 0)
+    assert (fake["write_back_failed"], fake["write_back_truncated"]) == (1, 1)
+    assert fake["reason"] == real["reason"] == "destination_full" and fake["copy_failed"] == real["copy_failed"] == 1
+    # 진짜 비우기 실패 줄은 지우지 못한다 -- 표본에 보이면 포탈은 수보다 그것을 믿는다(writeBackState: 뒤의 같은 경로 truncate).
+    ops = [(x["op"], x["path"]) for x in fake["failure_samples"]]
+    assert ops.index(("truncate", "/t/d/f1")) > ops.index(("close", "/t/d/f1"))

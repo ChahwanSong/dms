@@ -3,7 +3,7 @@ import type { DataJob } from "../../lib/types";
 import { reasonText } from "../../lib/api";
 import {
   ACTION_LABELS, abortedForSpace, errnoText, failureCounts, sampleReasonText, hasFailureItems, kindsText, opLabel, previewWarnings, readSummary, scanSubject,
-  sumKinds, summaryTool, withObj, type ActionKind, type ReadSummary,
+  sumKinds, summaryTool, withObj, writeBackState, type ActionKind, type ReadSummary,
 } from "../../lib/toolSummary";
 import { bytesText, countText, humanBytes, isPlainObject } from "./format";
 import { SMALL_BTN } from "./ui";
@@ -111,9 +111,9 @@ function FailureBlock({ s, tool, phaseWord, onOpenOutput, outputExpired = false 
           {samples.map((x, i) => (
             <li key={i} className="min-w-0 text-sm">
               <span className="font-medium">{opLabel(x.op)}</span>
-              {/* 지연 쓰기 실패(fsync·close)는 같은 경로의 비우기(truncate) 실패 표본이 보이면 「0 바이트로 비워 둡니다」를 말하지 않는다. */}
+              {/* 지연 쓰기 실패(fsync·close)는 러너의 줄 카운터가 비웠다고 말할 때만 「0 바이트로 비웠다」고 한다(writeBackState). */}
               <span className="text-ink/70">{` · ${sampleReasonText(x.op, x.errno, outputExpired,
-                samples.some((t) => t.op === "truncate" && t.path === x.path))}${x.errno !== null ? ` (errno ${x.errno})` : ""}`}</span>
+                writeBackState(s, i))}${x.errno !== null ? ` (errno ${x.errno})` : ""}`}</span>
               <code className="mt-0.5 block font-mono text-xs text-ink break-all">{visiblePath(x.path)}</code>
             </li>
           ))}

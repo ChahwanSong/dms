@@ -82,6 +82,10 @@ export interface ReadSummary {
   metadataIgnored: number | null;
   /** dsync 실행의 속성 적용 실패 줄 수(metadata_errors -- 항목 수가 아니다). nsync 의 metadataFailed(항목 수)와 따로 둔다. */
   metadataErrors: number | null;
+  /** dsync 실행의 지연 쓰기(fsync·close) 실패 줄 수와 그 뒤 포크가 목적지 파일을 0 바이트로 비운 줄 수(2026-12-09 리뷰 --
+   *  writeBackState 가 「비웠다」를 말할지 가른다). 옛 잡·다른 도구는 null. */
+  writeBackFailed: number | null;
+  writeBackTruncated: number | null;
   toolErrors: number | null;
   aborted: boolean;
   /** 중단 레코드의 원인(abort -- 러너 parse_dsync_abort). 중단이 아니거나 옛 잡이면 null. */
@@ -100,7 +104,8 @@ const EMPTY: ReadSummary = {
   typeChangeNeedsDelete: false, typeChangeRefused: null, skippedSpecial: null, failuresTotal: null,
   failuresByOp: null, failureSamples: [], notAttempted: null, stoppedEarly: false, stopCause: null,
   scanErrors: null, sourceScanErrors: null, scanIncomplete: false, deleteDisabled: false,
-  metadataFailed: null, metadataIgnored: null, metadataErrors: null, toolErrors: null,
+  metadataFailed: null, metadataIgnored: null, metadataErrors: null, writeBackFailed: null, writeBackTruncated: null,
+  toolErrors: null,
   aborted: false, abort: null, reason: null, summaryUnavailable: false, detailed: false,
 };
 
@@ -193,6 +198,8 @@ export function readSummary(raw: unknown): ReadSummary {
     metadataFailed: count(s.metadata_failed),
     metadataIgnored: count(s.metadata_ignored),
     metadataErrors: count(s.metadata_errors),
+    writeBackFailed: count(s.write_back_failed),
+    writeBackTruncated: count(s.write_back_truncated),
     toolErrors: count(s.tool_errors),
     aborted: s.aborted === true,
     abort: s.aborted === true ? readAbort(s.abort) : null,
@@ -280,19 +287,46 @@ const ERRNO_TEXT: Record<number, string> = {
   95: "지원하지 않는 종류",
   122: "쿼터 초과",
 };
-/** 지연 쓰기 실패 표본(fsync·close -- 포크가 「Failed to fsync|close output file」을 찍는다). 이 줄은 실패한 목적지 파일을 0 바이트로
- *  비우는(그래서 다음 sync 가 크기가 달라 다시 복사하는) 포크 빌드만 찍는다 -- summary 에 「비웠다」는 키는 없으므로 그 빌드의 동작으로
- *  말하고, 같은 경로의 비우기(truncate) 실패 표본이 보이면 그 말을 하지 않는다(truncateFailed). */
+/** 지연 쓰기 실패 표본(fsync·close -- 포크가 「Failed to fsync|close output file」을 찍는다). 포크는 실패한 목적지 파일을 0 바이트로
+ *  비워(그래야 다음 sync 가 크기가 달라 다시 복사한다) 성공하면 WARN 「Truncated …」, 실패하면 「Failed to truncate destination file」
+ *  ERROR 를 파일당 한 번 찍는다. */
 const WRITE_BACK_OPS: ReadonlySet<string> = new Set(["fsync", "close"]);
+
+/** 지연 쓰기 실패 표본 하나의 비우기 상태 -- emptied(비웠다) · truncate_failed(비우기 실패가 보인다) · unknown(단정하지 않는다).
+ *  2026-12-09 리뷰: 예전엔 같은 경로의 truncate 표본이 **안 보이면** 비웠다고 말했다 -- 표본은 앞 10개뿐이고 비우기 실패 줄은 실패 줄보다
+ *  늦게(포크의 배리어 뒤) 와 창 밖으로 밀리기 쉬워, 다 쓰이지 않은 채 원래 크기로 남은 파일을 「비웠다·다시 복사한다」로 보였다. 그래서
+ *  비웠다는 말은 러너의 줄 카운터로만 한다: 비운 줄 수(write_back_truncated) ≥ 실패 줄 수(write_back_failed)면 실패 줄마다 그 파일을
+ *  비웠다(포크는 파일당 한 번 비운다 -- 여러 rank 가 한 파일로 실패 줄을 여럿 내거나 중단으로 비우기 전에 끝나면 수가 모자라 unknown,
+ *  안전한 쪽). 이 표본 **뒤**에 같은 경로의 truncate 표본이 보이면 비우기 실패다(포크는 비우기를 실패 줄 뒤에 한다 -- 앞의 같은 모양은
+ *  마지막 청크의 크기 맞춤 ftruncate 실패라 비우기와 무관하다). 카운터 위조(이름에 심은 WARN 줄)는 그 이름을 지은 사람 자신의 잡 안내
+ *  문구만 바꾼다(러너 parsers._DSYNC_WRITE_BACK_FAILED 주석). */
+export type WriteBackState = "emptied" | "truncate_failed" | "unknown";
+export function writeBackState(
+  s: Pick<ReadSummary, "failureSamples" | "writeBackFailed" | "writeBackTruncated">, index: number,
+): WriteBackState {
+  const x = s.failureSamples[index];
+  if (x === undefined || !WRITE_BACK_OPS.has(x.op)) return "unknown";
+  if (s.failureSamples.slice(index + 1).some((t) => t.op === "truncate" && t.path === x.path)) return "truncate_failed";
+  const failed = s.writeBackFailed;
+  const truncated = s.writeBackTruncated;
+  return failed !== null && truncated !== null && failed > 0 && truncated >= failed ? "emptied" : "unknown";
+}
 
 /** 실패 예시 한 줄의 이유 -- errno 가 있으면 errnoText, 없으면 연산이 말하는 이유(2026-12-09: short-read·대체 표본 copy 는 errno 를
  *  찍지 않는 줄이라 「이유 모름」이 거짓에 가깝다). outputExpired 면 지워진 stdout.log 를 가리키지 않는다. 지연 쓰기 실패(fsync·close)는
- *  데이터가 스토리지에 다 쓰이지 않았다는 말을 앞에 붙이고 errno 이유를 끝에 둔다(호출측이 그 뒤에 「(errno N)」을 붙인다). */
-export function sampleReasonText(op: string, errno: number | null, outputExpired = false, truncateFailed = false): string {
+ *  데이터가 스토리지에 다 쓰이지 않았다는 말과 비우기 상태(writeBack -- writeBackState)를 앞에 붙이고 errno 이유를 끝에 둔다(호출측이
+ *  그 뒤에 「(errno N)」을 붙인다). */
+export function sampleReasonText(
+  op: string, errno: number | null, outputExpired = false, writeBack: WriteBackState = "unknown",
+): string {
   if (WRITE_BACK_OPS.has(op)) {
-    const what = truncateFailed
-      ? "데이터가 스토리지에 다 쓰이지 않았고 파일 비우기도 실패했습니다(다시 실행해도 다시 복사하지 않을 수 있습니다)"
-      : "데이터가 스토리지에 다 쓰이지 않았습니다 — 다시 실행하면 다시 복사합니다(이 파일은 0 바이트로 비워 둡니다)";
+    const lost = "데이터가 스토리지에 다 쓰이지 않았습니다";
+    const what = writeBack === "emptied"
+      ? `${lost} — 이 파일을 0 바이트로 비웠으니 다시 실행하면 다시 복사합니다`
+      : writeBack === "truncate_failed"
+        ? "데이터가 스토리지에 다 쓰이지 않았고 파일 비우기도 실패했습니다(다시 실행해도 다시 복사하지 않을 수 있습니다)"
+        : `${lost} — 이 파일을 0 바이트로 비웠는지(그래야 다시 실행할 때 다시 복사합니다)${
+          outputExpired ? " 확인하지 못했습니다" : "는 stdout.log 에 있습니다"}`;
     return `${what} · ${errnoText(errno)}`;
   }
   if (errno !== null) return errnoText(errno);

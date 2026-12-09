@@ -922,7 +922,7 @@ def test_dsync_delete_ok():
     assert _summary("dsync", DSYNC_EXEC_DELETE_OK, DSYNC_EXEC_DELETE_OK_RC) == {
         "returncode": 0, "files": 1, "bytes": 2, **_head("dsync", False),
         "copy_failed": 0, "create_failed": 0, "copied_items": 1, "copied_bytes": 2, "removed": 3, "skipped_special": 1,
-        "metadata_errors": 0, "tool_errors": 0}
+        "metadata_errors": 0, "write_back_failed": 0, "write_back_truncated": 0, "tool_errors": 0}
 
 
 def test_dsync_direct_copy_ok():

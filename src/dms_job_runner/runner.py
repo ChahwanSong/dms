@@ -21,9 +21,9 @@ from .commands import (
 from .contain import (  # noqa: F401 -- path_redirected·entry_redirected 는 재내보내기(테스트·문서가 runner 경로로 부른다)
     DETAIL_PREFIX, EXECUTION_REASON_MARKER, REDIRECT_LINES, TARGET_PATH_REDIRECTED, entry_redirected, first_blocked,
     parse_entries, path_redirected, report_lines, rm_target_redirected)
-from .parsers import (abort_detail, count_lines, failure_samples, parse_aborted, parse_dsync_counts, parse_nsync_counts,
-                      parse_rm_counts, parse_rm_dryrun_counts, parse_scan_counts, parse_sync_dryrun_counts,
-                      parse_tool_detail)
+from .parsers import (DSYNC_RUN_COUNTERS, abort_detail, count_lines, failure_samples, parse_aborted, parse_dsync_counts,
+                      parse_nsync_counts, parse_rm_counts, parse_rm_dryrun_counts, parse_scan_counts,
+                      parse_sync_dryrun_counts, parse_tool_detail)
 
 # 워커 준비 대기(2026-10-02 프로덕션 간헐 실패 수리): 모든 워커가 "IP 로 풀리고 + 그 IP 로 ssh 가 되는" 상태가
 # 될 때까지 기다리는 **전체** 제한 시간. 예전엔 getent 를 한 번만 하고 실패하면 DNS 이름을 그대로 hostfile 에
@@ -541,7 +541,7 @@ _NSYNC_OVERFLOW_KEYS = ("planned", "done", "copied_bytes", "planned_bytes", "abo
 
 
 def _overflow_exact(tool, log_quiet, overflow):
-    """넘침 모드의 정확한 줄 카운터(parsers.LINE_COUNTERS -- tool_errors·copy_failed·create_failed·metadata_errors) = 머리 텍스트 findall + 넘친
+    """넘침 모드의 정확한 줄 카운터(parsers.LINE_COUNTERS -- tool_errors + dsync 실행 몫 DSYNC_RUN_COUNTERS) = 머리 텍스트 findall + 넘친
     구간 줄 단위 수(출력 전체의 MULTILINE findall 과 같은 수). 쓰는 곳(_overflow_core·_overflow_detail)이 둘이라 _build_summary 가
     한 번만 센다(64 MiB 머리를 두 번 훑지 않는다). 쓸 일이 없으면 None."""
     if not overflow.get("truncated") or log_quiet or tool not in _LOG_PARSED_TOOLS:
@@ -570,9 +570,9 @@ def _overflow_core(tool, dryrun, log_quiet, files, nbytes, overflow, exact=None)
 
 
 def _overflow_detail(tool, dryrun, log_quiet, detail, overflow, exact=None):
-    """넘침 모드의 상세 키(설계 §1.4 표) -- 사유를 정하기 **전에** 적용한다. 정확한 카운터(tool_errors·copy_failed·
-    create_failed·metadata_errors -- exact, _overflow_exact)로 덮어쓴다(keep 에 든 화이트리스트 오류 줄을 두 번 세지 않는다). 못
-    셌으면(None) 상세 실패와 같다(핵심 3키 -- _build_summary 의 except). 실패 표본은 머리 + 넘친 구간 표본 줄을 한 창
+    """넘침 모드의 상세 키(설계 §1.4 표) -- 사유를 정하기 **전에** 적용한다. 정확한 카운터(tool_errors + dsync 실행의 copy_failed·
+    create_failed·metadata_errors·write_back_failed·write_back_truncated -- exact, _overflow_exact)로 덮어쓴다(keep 에 든 화이트리스트
+    오류 줄을 두 번 세지 않는다). 못 셌으면(None) 상세 실패와 같다(핵심 3키 -- _build_summary 의 except). 실패 표본은 머리 + 넘친 구간 표본 줄을 한 창
     (parsers.SampleWindow)에 차례로 넣어 고른다 -- 사유 몫(errno 줄 앞 10개)은 출력 전체와 같다(LineFeed 가 errno 줄 10개를 따로
     모은다 -- 머리가 WARN 줄로 차 있어도 넘친 구간의 ENOSPC 가 표본에 들어가 destination_full 이 sync_items_failed 로 떨어지지
     않는다). 표시 몫(errno null)은 LineFeed 가 errno 없는 줄 30개까지 모아 원인 줄 하나 + 「Failed to copy」 하나인 실제 출력에서
@@ -601,9 +601,7 @@ def _overflow_detail(tool, dryrun, log_quiet, detail, overflow, exact=None):
         out = {k: detail[k] for k in ("aborted", "abort", "_abort_class") if k in detail}
         out["tool_errors"] = exact["tool_errors"]
         if not dryrun:
-            out["copy_failed"] = exact["copy_failed"]
-            out["create_failed"] = exact["create_failed"]
-            out["metadata_errors"] = exact["metadata_errors"]
+            out.update({key: exact[key] for key in DSYNC_RUN_COUNTERS})
     elif tool == "dsync":
         out = dict(detail)
         out["tool_errors"] = exact["tool_errors"]
@@ -614,9 +612,7 @@ def _overflow_detail(tool, dryrun, log_quiet, detail, overflow, exact=None):
                 out.pop("copied_items", None)
             out.pop("_type_change_dir_refused", None)
             out.pop("_remove_errnos", None)
-            out["copy_failed"] = exact["copy_failed"]
-            out["create_failed"] = exact["create_failed"]
-            out["metadata_errors"] = exact["metadata_errors"]
+            out.update({key: exact[key] for key in DSYNC_RUN_COUNTERS})
     else:
         out = dict(detail)
         out["tool_errors"] = exact["tool_errors"]

@@ -30,7 +30,8 @@ summary v2 상세 키(parse_tool_detail -- 찾은 것만, 없음 = 모름 또는
                 --delete 가 실제로 꺼졌을 때만 찍힌다)·delete_disabled·metadata_ignored·metadata_failed·noatime_fallbacks
   dsync 미리보기 source_items·skipped_special·scan_incomplete·delete_disabled·tool_errors
   dsync 실행    copied_items·copy_failed(「Failed to copy」 줄 수 그대로)·create_failed(mkdir()·symlink()·mknod() 실패 줄 수)·
-                metadata_errors(속성 적용 실패 **줄** 수 -- 2026-12-09)·
+                metadata_errors(속성 적용 실패 **줄** 수 -- 2026-12-09)·write_back_failed(지연 쓰기 fsync·close 실패 줄 수)·
+                write_back_truncated(그 뒤 0 바이트로 비운 WARN 줄 수 -- 둘 다 2026-12-09 리뷰, 포탈의 「비웠다」 근거)·
                 copied_bytes·removed·remove_failed·type_change_refused·skipped_special·scan_incomplete(소스 walk 오류가 있었다 --
                 개수는 찍지 않는다, 참일 때만)·delete_disabled·tool_errors
   drm           target_items(미리보기)·removed·remove_failed(실행)·tool_errors
@@ -216,6 +217,7 @@ _MFU_FAILED_TO_OPS = (
     # "Failed to fsync|close output file `<목적지>' (errno=N …)" + 「Failed to copy」(rc 1)를 찍는다. ENOSPC·EDQUOT 를 close·fsync 로
     # 미루는 파일시스템(NFS 계열)의 공간 부족이 여기로 온다 -- errno 꼬리 줄이라 사유 규칙 2(표본 errno ∩ {28, 122})가 그대로 가른다.
     # 뒤따르는 「Truncated `<목적지>' to 0 bytes after a failed write-back …」는 WARN(수준 단어 없음)이라 tool_errors 에 들지 않는다.
+    # 비웠는지는 표본이 아니라 줄 카운터 write_back_failed·write_back_truncated 가 말한다(_DSYNC_WRITE_BACK_FAILED 주석).
     ("fsync output", "fsync"), ("close output", "close"),
     ("truncate", "truncate"), ("unlink", "unlink"), ("rmdir", "rmdir"), ("remove", "remove"), ("copy", "copy"),
 )
@@ -245,6 +247,17 @@ _ABORT_IO_SITE = "mfu_io.c"
 # 다른 키 metadata_errors 로 싣는다. 머리만 센다(이름의 줄바꿈이 줄을 쪼개도 한 번). 소스 쪽 「changeback timestamps」(drm·noatime)는
 # 넣지 않는다 -- 속성만 실패한 사유(runner._derive_reason)의 「전부 속성 줄」 등식을 깨서 일반 사유로 떨어진다(안전한 쪽).
 _DSYNC_META_ERROR = re.compile(_ERR + r"Failed to change (?:ownership|permissions|timestamps) on `", re.MULTILINE)
+# 지연 쓰기 실패(fsync·close -- _MFU_FAILED_TO_OPS 주석) 줄 수와 그 뒤 비우기 성공 WARN 줄 수(2026-12-09 리뷰: 포탈의 「0 바이트로
+# 비웠다」 근거). 포크(mfu_flist_copy.c mfu_copy_files)는 실패 줄을 복사 루프에서 찍고, 배리어 뒤 그 파일의 「Failed to copy」와 함께
+# 비우기 결과(성공 WARN 「Truncated `<목적지>' …」 또는 「Failed to truncate destination file: …」 ERROR)를 **파일당 한 번** 찍는다 --
+# 한 파일의 청크를 여러 rank 가 쓰면 실패 줄은 rank 마다 날 수 있다. 그래서 비우기 줄 수 ≥ 실패 줄 수면 실패 줄마다 그 파일을 비운
+# 것이고(그때만 포탈이 비웠다고 말한다), 모자라면 비우기 실패·중복·중단 중 하나라 단정하지 않는다(안전한 쪽). 표본(앞 10개)으로는 못
+# 가른다: 비우기 실패 줄은 실패 줄보다 늦게(배리어 뒤) 와 창 밖으로 밀리기 쉽다. 머리만 센다(이름의 줄바꿈이 줄을 쪼개도 한 번 --
+# 줄 카운터 공통). 위조: 이름에 「\n[ts] Truncated `」를 심으면 비우기 수가 늘어 비우지 못한 다른 파일을 「비웠다」로 보일 수 있다 --
+# 바뀌는 것은 그 이름을 지은 사람 자신의 잡의 안내 문구뿐이고(진짜 실패 줄은 stdout.log 에 남는다) 사유·다른 카운터는 이 수를 보지
+# 않는다(runner._derive_reason 의 「가짜 줄은 더할 수만 있다」와 같은 범위).
+_DSYNC_WRITE_BACK_FAILED = re.compile(_ERR + r"Failed to (?:fsync|close) output file `", re.MULTILINE)
+_DSYNC_WRITE_BACK_TRUNCATED = re.compile(_TS + r"Truncated `", re.MULTILINE)
 # 복사 실패의 원인 줄 중 _MFU_ERRNO_LINE(백틱 + errno 꼬리) 밖의 모양(2026-12-09 F5 -- 실 배치 2건이 「Failed to copy」만 세고 표본이
 # 비었다). dsync 는 파일 실패를 「원인 줄 + Failed to copy `src' to `dst'」(mfu_flist_copy.c 2256, errno 없음) 두 줄로 찍는다:
 #   short-read  "Source file `p' shorter than expected size of N bytes"(1791 -- 복사 중 소스가 줄었다, errno 없음 -- 지어내지 않는다)
@@ -290,7 +303,7 @@ _COPY_KIND = 3
 # 단독 결과 그대로(예전과 같다). 이은 글에서 줄바꿈 하나는 두 글자 「\」「n」(JOIN_SEP)이라 한 줄 정규식이 그대로 맞고 화면 경로에도
 # "\n" 으로 보인다 -- 이름의 \r·\r\n 은 디코드 뒤라 \n 과 구별되지 않고(\r\n 은 「\n」 하나), 이름에 원래 든 「\」「n」 두 글자와도 구별되지
 # 않는다(표시용이다).
-# 이 잇기는 **표본(failure_samples)만** 바꾼다: 줄 카운터(tool_errors·copy_failed·create_failed·metadata_errors -- LINE_COUNTERS)·_remove_errnos·
+# 이 잇기는 **표본(failure_samples)만** 바꾼다: 줄 카운터(tool_errors·copy_failed·create_failed·metadata_errors·write_back_* -- LINE_COUNTERS)·_remove_errnos·
 # 미리보기 링크 근거(_source_links_gone)·속성만 등식(runner._attributes_only)은 지금처럼 물리 줄의 레코드 머리만 센다. 위조: 이은 줄은
 # _TS 로 시작하지 않는 줄뿐이라 이름이 이 잇기로 만들 수 있는 표본(앞 조각에서 멈추는 가짜 꼬리 포함)은 같은 이름에 「\n[ts] [r] [f:l]
 # ERROR: … (errno=N …)」 줄을 통째로 심어 이미 만들 수 있었다(예전부터 「가짜는 더할 수만 있다」 -- 모듈 docstring). 다른 점은 카운터를
@@ -407,7 +420,10 @@ def open_record_tail(head: str):
 # 줄 단위 카운터: 이름 → 줄 머리 정규식. 모두 한 줄 안에서 끝나는 머리 고정 패턴이라 줄마다 .match 한 합 == 전체 텍스트
 # MULTILINE findall 의 수다(줄 경계는 "\n" 하나 -- 텍스트 모드라 "\r" 은 남지 않는다).
 LINE_COUNTERS = (("tool_errors", _ERR_LINE), ("copy_failed", _DSYNC_COPY_FAILED), ("create_failed", _DSYNC_CREATE_FAILED),
-                 ("metadata_errors", _DSYNC_META_ERROR))
+                 ("metadata_errors", _DSYNC_META_ERROR), ("write_back_failed", _DSYNC_WRITE_BACK_FAILED),
+                 ("write_back_truncated", _DSYNC_WRITE_BACK_TRUNCATED))
+# dsync 실행 상세에 그대로 싣는 줄 카운터(넘침 모드에서 runner._overflow_detail 이 정확한 수로 덮는다 -- tool_errors 는 모든 도구 공통).
+DSYNC_RUN_COUNTERS = ("copy_failed", "create_failed", "metadata_errors", "write_back_failed", "write_back_truncated")
 # 넘친 구간에서도 남기는 요약형 오류 줄(항목당 한 줄이 아니라 실행당 몇 줄 -- 개수·사유 규칙이 쓴다).
 _KEEP_ERROR_LINES = (_RM_FAILED, _NSYNC_FAILED_ITEMS, _NSYNC_STOPPED_EARLY_RC, _NSYNC_SCAN_ERRORS, _NSYNC_META_FAILED,
                      _DSYNC_TYPE_REFUSED, _DSYNC_WALK_ERRORS)
@@ -1021,6 +1037,8 @@ def _dsync_detail(out: str, dryrun: bool, d: dict, aborted: bool = False) -> Non
             _set_int(d, "removed", _to_int(removed.group(1)))
             _set_int(d, "remove_failed", _remove_failed_after(out, removed))
         d["metadata_errors"] = len(_DSYNC_META_ERROR.findall(out))
+        d["write_back_failed"] = len(_DSYNC_WRITE_BACK_FAILED.findall(out))
+        d["write_back_truncated"] = len(_DSYNC_WRITE_BACK_TRUNCATED.findall(out))
         refused = _last_int(_DSYNC_TYPE_REFUSED, out)
         _set_int(d, "type_change_refused", refused)
         if refused is not None:
