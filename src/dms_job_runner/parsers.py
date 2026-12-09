@@ -45,7 +45,8 @@ ERROR: ")에 붙여 MULTILINE 으로 줄 머리부터 맞춘다 -- 앵커가 없
 찍지 않는다), dsync Removed 는 한 번만(넘치면 모름), Remove failed 는 마지막 Removed **뒤**의 첫 줄만, dsync 최종 블록은
 마지막 walk 요약과 timestamp 단계 머리 줄 사이에 정확히 하나만(_sync_final_block). 남는 위험: dsync·drm 의 항목 실패 줄
 (failure_samples·errno)은 이름에 심은 가짜 줄로 **더해질** 수 있다(진짜 줄을 지우지는 못한다) -- 러너의 사유 규칙이 이를
-어디까지 믿는지는 runner._derive_reason 이 적는다. dsync 최종 블록에 남는 위험은 _sync_final_block 이 적는다.
+어디까지 믿는지는 runner._derive_reason 이 적는다. dsync 최종 블록에 남는 위험은 _sync_final_block 이 적는다. 이름의 줄바꿈이 쪼갠
+오류 레코드는 표본 고르기만 다시 잇는다(「레코드 잇기」 -- 카운터는 물리 줄 그대로, 위조 분석은 그 주석).
 
 넘침 모드(2026-11-26 sync 진행률 설계 §1.4 -- 러너가 출력을 스트리밍으로 받는다, stream.LineFeed): 결합 문자열의 메모리가
 상한(64 MiB) 이하면 파서는 지금과 **같은 문자열**을 받는다(이 모듈의 함수는 그대로). 넘치면 파서 입력은 「앞부분(완결 줄만) +
@@ -54,7 +55,9 @@ ERROR: ")에 붙여 MULTILINE 으로 줄 머리부터 맞춘다 -- 앵커가 없
 화이트리스트(_KEEP_ERROR_LINES)만 남긴다. 그래서 끝에 찍히는 요약(dsync 최종 블록·timestamp 머리 줄·drm Removed·nsync
 Planned/Completed)은 늘 남고, 링이 줄을 밀어내지 않았으면(keep_gap 0) 진짜 요약 줄이 빠지지 않아 「가짜는 더할 수만 있다」와
 개수 상한 규칙이 그대로 선다. 넘친 구간의 항목 줄은 줄 단위로만 센다(LINE_COUNTERS -- MULTILINE findall 과 같은 수,
-sample_line_kind·abort_line). 어느 값을 믿고 어느 값을 모름으로 두는지는 runner._overflow_detail 이 정한다."""
+sample_line_kind·abort_line). 실패 표본 후보는 줄 단위로 고르되 쪼개진 레코드는 작은 대기 버퍼로 잇는다(sample_record·joined_kind·
+open_record_tail -- 전체 텍스트의 SampleWindow 와 같은 규칙, 머리 끝에서 열린 레코드도 넘친 구간 쪽으로 넘겨 같은 결과를 낸다).
+어느 값을 믿고 어느 값을 모름으로 두는지는 runner._overflow_detail 이 정한다."""
 import json
 import re
 
@@ -209,6 +212,11 @@ _MFU_FAILED_TO_OPS = (
     # 미리보기 링크 비교(mfu_util.c 1028·1035 -- 2026-12-09 F4: 예전엔 첫 낱말 「read」로 떨어져 「소스 읽기 실패」처럼 보였다).
     ("read source link", "readlink"), ("read destination link", "readlink"),
     ("get list of extended", "xattr"), ("get value", "xattr"), ("set value", "xattr"),
+    # 지연 쓰기 오류(포크 -- 2026-12-09 BACKLOG 「dsync 지연 쓰기 오류가 버려진다」): 목적지 fd 의 fsync·close 가 실패하면 포크가
+    # "Failed to fsync|close output file `<목적지>' (errno=N …)" + 「Failed to copy」(rc 1)를 찍는다. ENOSPC·EDQUOT 를 close·fsync 로
+    # 미루는 파일시스템(NFS 계열)의 공간 부족이 여기로 온다 -- errno 꼬리 줄이라 사유 규칙 2(표본 errno ∩ {28, 122})가 그대로 가른다.
+    # 뒤따르는 「Truncated `<목적지>' to 0 bytes after a failed write-back …」는 WARN(수준 단어 없음)이라 tool_errors 에 들지 않는다.
+    ("fsync output", "fsync"), ("close output", "close"),
     ("truncate", "truncate"), ("unlink", "unlink"), ("rmdir", "rmdir"), ("remove", "remove"), ("copy", "copy"),
 )
 _FAILURE_SAMPLES_MAX = 10
@@ -244,8 +252,8 @@ _DSYNC_META_ERROR = re.compile(_ERR + r"Failed to change (?:ownership|permission
 #   truncate    "Failed to truncate destination file: p (errno=N …)"(1877·2054·2962 -- 백틱 없음, 마지막 「 (errno=」가 꼬리)
 #   copy        원인 줄을 표본으로 못 잡은 「Failed to copy」(대체 표본 -- 같은 소스·목적지 경로의 표본이 이미 있으면 건너뛴다)
 # 이름에 \r·\n 이 든 경로(러너 디코더가 \r 도 줄 끝으로 읽는다)는 원인 줄과 「Failed to copy」 줄이 같은 이름을 담아 함께 쪼개진다 --
-# 쪼개진 copy 줄의 첫 조각에는 "' to `" 가 없어 대체 표본도 건너뛰므로 표본이 비고 copy_failed·tool_errors 수만 남는다(실측 반박 실험
-# R1-cr·R2-lf·R3-cr-shrink -- docs/BACKLOG.md).
+# 예전엔 표본이 비고 copy_failed·tool_errors 수만 남았다(실측 반박 실험 R1-cr·R2-lf·R3-cr-shrink). 표본 고르기만 쪼개진 레코드를 다시
+# 잇는다(아래 「레코드 잇기」 -- _joined_sample).
 _DSYNC_SHORT_READ = re.compile(
     _ERR + r"Source file `(.*)' (?:shorter than expected|exceeded short read limit, maybe shorter than expected) "
     r"size of \d+ bytes[ \t]*$", re.MULTILINE)
@@ -271,6 +279,128 @@ _LINK_GONE_ERRNOS = frozenset({2, 20, 22})
 # (errno=」는 errno 꼬리 줄). 0·2 는 errno 를 가진 모양 -- 사유 규칙의 창이다(SampleWindow).
 _SAMPLE_LINES = (_MFU_ERRNO_LINE, _DSYNC_SHORT_READ, _DSYNC_TRUNCATE_BARE, _DSYNC_COPY_FAILED_REST)
 _SAMPLE_ERRNO_KINDS = frozenset({0, 2})
+_COPY_KIND = 3
+
+# ---- 레코드 잇기(2026-12-09 BACKLOG 「이름에 \r·\n 이 든 경로의 원인 줄」 -- 표본 고르기 전용) ----
+# dsync·drm 은 경로를 날것으로 찍는다 -- 이름의 \n(디코더가 \r·\r\n 도 \n 으로 바꾼다, stream T3)이 오류 레코드 하나를 물리 줄 여럿으로
+# 쪼개 errno 꼬리가 뒷줄에 가 표본 모양에 안 맞았다. 그래서 레코드 머리(_ERR 로 시작하는 줄)가 단독으로 **완결** 표본 모양(_sample_shape
+# -- 대체 표본 copy 는 「' to `」와 끝 「'」까지 있어야 완결)이 아니면 뒤따르는 물리 줄 중 새 레코드가 아닌 줄(_TS 로 시작하지 않는 줄 --
+# _TS 로 시작하면 진짜든 이름에 심은 것이든 새 레코드다)을 차례로 붙여 보고 처음 완결되는 것을 쓴다. 상한: 이어 붙일 줄 JOIN_MAX_LINES,
+# 이은 글 JOIN_MAX_CHARS 자(레코드 줄 포함 -- 넘으면 그 앞에서 멈춘다, 레코드 줄 자체가 넘으면 잇지 않는다). 아무것도 완결되지 않으면
+# 단독 결과 그대로(예전과 같다). 이은 글에서 줄바꿈 하나는 두 글자 「\」「n」(JOIN_SEP)이라 한 줄 정규식이 그대로 맞고 화면 경로에도
+# "\n" 으로 보인다 -- 이름의 \r·\r\n 은 디코드 뒤라 \n 과 구별되지 않고(\r\n 은 「\n」 하나), 이름에 원래 든 「\」「n」 두 글자와도 구별되지
+# 않는다(표시용이다).
+# 이 잇기는 **표본(failure_samples)만** 바꾼다: 줄 카운터(tool_errors·copy_failed·create_failed·metadata_errors -- LINE_COUNTERS)·_remove_errnos·
+# 미리보기 링크 근거(_source_links_gone)·속성만 등식(runner._attributes_only)은 지금처럼 물리 줄의 레코드 머리만 센다. 위조: 이은 줄은
+# _TS 로 시작하지 않는 줄뿐이라 이름이 이 잇기로 만들 수 있는 표본(앞 조각에서 멈추는 가짜 꼬리 포함)은 같은 이름에 「\n[ts] [r] [f:l]
+# ERROR: … (errno=N …)」 줄을 통째로 심어 이미 만들 수 있었다(예전부터 「가짜는 더할 수만 있다」 -- 모듈 docstring). 다른 점은 카운터를
+# 하나도 움직이지 않는다는 것뿐인데, 카운터를 쓰는 두 등식은 표본을 보지 않거나(_source_links_gone) 표본 errno 외의 조건이 전부 카운터
+# 등식(_attributes_only -- 통째로 심은 속성 줄은 양변을 같이 늘려 이미 통과했다)이라 더 쉽게 속지 않는다. 진짜 줄을 지우는 힘도 없다(카운터는
+# 그대로이고, 쪼개진 진짜 레코드는 예전엔 표본이 아예 없었다).
+JOIN_MAX_LINES = 4
+JOIN_MAX_CHARS = 4096
+JOIN_SEP = "\\n"
+# 위치 매치용(pattern.match(text, pos) 의 「^」는 MULTILINE 이어야 pos -- 개행 바로 뒤 -- 에서 맞는다).
+_TS_AT = re.compile(_TS, re.MULTILINE)
+
+
+def _sample_shape(text: str, pos: int = 0):
+    """pos 에서 맞는 첫 표본 모양 -> (kind, match, 완결인가). 없으면 (None, None, False). 완결 = copy 가 아니거나, copy 면 나머지
+    「src' to `dst'」에 가르는 자리와 끝 「'」가 있다(쪼개진 copy 줄의 첫 조각은 모양은 맞아도 완결이 아니다)."""
+    for kind, rx in enumerate(_SAMPLE_LINES):
+        m = rx.match(text, pos)
+        if m is not None:
+            if kind != _COPY_KIND:
+                return kind, m, True
+            body = m.group(1).rstrip(" \t")
+            return kind, m, "' to `" in body and body.endswith("'")
+    return None, None, False
+
+
+def _share(kind) -> "str | None":
+    return None if kind is None else "errno" if kind in _SAMPLE_ERRNO_KINDS else "plain"
+
+
+def _joined_sample(text: str, pos: int):
+    """pos(레코드 머리 줄의 시작)부터 이어지는 줄을 붙여 본 첫 완결 표본 모양 -> (kind, match) | (None, None). 위 「레코드 잇기」 --
+    한 레코드에 상수 일(줄 ≤ 1+JOIN_MAX_LINES, 글 ≤ JOIN_MAX_CHARS -- 줄 끝 찾기도 그 창 안에서만)이라 전체가 선형이다."""
+    end = text.find("\n", pos, pos + JOIN_MAX_CHARS + 1)
+    if end < 0:
+        return None, None                 # 레코드 줄이 상한보다 길거나 텍스트 끝 -- 이을 줄이 없다
+    lines = [text[pos:end]]
+    size = end - pos
+    for _ in range(JOIN_MAX_LINES):
+        at = end + 1
+        if at >= len(text) or _TS_AT.match(text, at) is not None:
+            break
+        room = JOIN_MAX_CHARS - size - len(JOIN_SEP)
+        if room < 0:
+            break
+        end = text.find("\n", at, at + room + 1)
+        if end < 0:
+            if len(text) - at > room:
+                break                     # 이을 줄이 상한을 넘는다
+            end = len(text)
+        size += len(JOIN_SEP) + end - at
+        lines.append(text[at:end])
+        kind, m, done = _sample_shape(JOIN_SEP.join(lines))
+        if done:
+            return kind, m
+    return None, None
+
+
+def sample_record(line: str):
+    """넘친 구간 줄 하나 -> (표본 몫 "errno"|"plain"|None -- sample_line_kind 와 같다, 이어 붙일 열린 레코드인가). 열린 레코드 = ERROR
+    레코드 머리인데 단독으로 완결 모양이 아니고 상한 안이다(stream.LineFeed 가 이어지는 줄을 기다린다 -- 위 「레코드 잇기」)."""
+    kind, _, done = _sample_shape(line)
+    return _share(kind), (not done and len(line) <= JOIN_MAX_CHARS and _ERR_LINE.match(line) is not None)
+
+
+def record_continues(line: str) -> bool:
+    """이 줄이 앞 레코드에 이어질 수 있는가(새 레코드가 아니다 -- _TS 로 시작하지 않는다)."""
+    return _TS_LINE.match(line) is None
+
+
+def joined_kind(lines) -> "str | None":
+    """[레코드 머리, 이어진 줄 …] 을 JOIN_SEP 로 이은 글이 완결 표본 모양이면 그 몫, 아니면 None."""
+    kind, _, done = _sample_shape(JOIN_SEP.join(lines))
+    return _share(kind) if done else None
+
+
+def open_record_tail(head: str):
+    """넘침 전환 때 머리 끝의 **열린** 레코드 -- 전체 텍스트였다면 넘친 구간의 줄과 이어 붙였을 레코드(_joined_sample 과 같은 규칙):
+    머리의 마지막 _TS 줄이 ERROR 레코드 머리이고, 그 뒤 이어진 줄이 JOIN_MAX_LINES 개보다 적고, 이은 글이 상한 안이며, 단독·이은 어느
+    것도 완결 모양이 아니다. -> (그 레코드 줄의 머리 안 시작 위치, [레코드 줄, 이어진 줄 …], 이은 길이, 단독 몫). 아니면 None.
+    머리의 끝 줄 몇 개만 본다(줄마다 JOIN_MAX_CHARS 창 -- 머리 크기와 무관한 상수 일)."""
+    if not head.endswith("\n"):
+        return None
+    lines = []
+    end = len(head) - 1
+    size = -len(JOIN_SEP)
+    while True:
+        if len(lines) >= JOIN_MAX_LINES:
+            return None                   # 이어진 줄이 이미 상한만큼 -- 머리 안에서 다 붙여 봤다
+        lo = max(0, end - JOIN_MAX_CHARS - 1)
+        start = head.rfind("\n", lo, end) + 1
+        if start == 0 and lo > 0:
+            return None                   # 상한보다 긴 줄 -- 그 레코드는 이을 수 없다(닫혔다)
+        line = head[start:end]
+        size += len(JOIN_SEP) + len(line)
+        if size > JOIN_MAX_CHARS:
+            return None
+        lines.append(line)
+        if _TS_LINE.match(line) is not None:
+            break
+        if start == 0:
+            return None                   # 머리 첫 줄까지 레코드 머리가 없다
+        end = start - 1
+    lines.reverse()
+    if _ERR_LINE.match(lines[0]) is None:
+        return None
+    kind, _, done = _sample_shape(lines[0])
+    if done or any(_sample_shape(JOIN_SEP.join(lines[:n]))[2] for n in range(2, len(lines) + 1)):
+        return None
+    return start, lines, size, _share(kind)
 
 
 # ---- 넘침 모드 줄 단위 헬퍼(모듈 docstring 「넘침 모드」 -- stream.LineFeed 가 넘친 구간의 줄마다 부른다) ----
@@ -808,7 +938,8 @@ class SampleWindow:
 
     표본이 되는 줄(_SAMPLE_LINES): errno 꼬리 줄(_MFU_ERRNO_LINE), short-read(errno null), 백틱 없는 truncate, 원인 줄을 못 잡은
     「Failed to copy」의 대체 표본(op copy, errno null). 같은 줄이 두 모양에 걸리면 앞 모양 하나만 쓴다(오류 줄을 한 번 훑고 줄마다
-    모양을 차례로 대본다 -- 모든 모양이 줄 머리 _ERR 에 고정돼 있어 전체 finditer 들의 합과 같다).
+    모양을 차례로 대본다 -- 모든 모양이 줄 머리 _ERR 에 고정돼 있어 전체 finditer 들의 합과 같다). 이름의 줄바꿈으로 쪼개진 레코드는
+    이어 붙인 글로 대본다(모듈 「레코드 잇기」 -- 경로에 "\\n" 두 글자로 보인다).
 
     **두 몫**: errno 를 가진 모양(errno 꼬리 줄·truncate)은 출력 순서 앞 _FAILURE_SAMPLES_MAX 개가 사유 규칙(runner._derive_reason
     2·3 -- errno 28·122·30)의 창이다(F5 이전 창 + truncate). errno null 모양은 따로 앞 _FAILURE_SAMPLES_MAX 개를 모으고 errno 표본이
@@ -822,16 +953,23 @@ class SampleWindow:
         self._seen = set()
 
     def feed(self, text: str, part: int = 0) -> None:
-        """출력 조각 하나 -- part 는 조각 순서(정렬 키 (part, 위치))."""
+        """출력 조각 하나 -- part 는 조각 순서(정렬 키 (part, 위치)). 레코드 머리가 단독으로 완결 모양이 아니면 이어지는 줄을 붙여
+        본다(모듈 「레코드 잇기」 -- 조각을 건너 잇지는 않는다: 넘침 모드의 머리 끝 열린 레코드는 stream.LineFeed 가 넘친 구간 쪽으로
+        넘기고 러너가 머리를 그 앞에서 자른다, runner._overflow_detail)."""
         for head in _ERR_LINE.finditer(text):
             if len(self._errno) >= _FAILURE_SAMPLES_MAX:
                 return
             pos = head.start()
-            for kind, rx in enumerate(_SAMPLE_LINES):
-                m = rx.match(text, pos)
-                if m is not None:
-                    self._take(kind, m, (part, pos))
-                    break
+            kind, m, done = _sample_shape(text, pos)
+            if not done:
+                try:
+                    jkind, jm = _joined_sample(text, pos)
+                except Exception:  # noqa: BLE001 -- 잇기는 덤이다: 실패하면 단독 결과(예전과 같다)
+                    jkind = jm = None
+                if jkind is not None:
+                    kind, m = jkind, jm
+            if kind is not None:
+                self._take(kind, m, (part, pos))
 
     def _take(self, kind, m, order) -> None:
         if kind == 0:

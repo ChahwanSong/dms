@@ -576,7 +576,8 @@ def _overflow_detail(tool, dryrun, log_quiet, detail, overflow, exact=None):
     (parsers.SampleWindow)에 차례로 넣어 고른다 -- 사유 몫(errno 줄 앞 10개)은 출력 전체와 같다(LineFeed 가 errno 줄 10개를 따로
     모은다 -- 머리가 WARN 줄로 차 있어도 넘친 구간의 ENOSPC 가 표본에 들어가 destination_full 이 sync_items_failed 로 떨어지지
     않는다). 표시 몫(errno null)은 LineFeed 가 errno 없는 줄 30개까지 모아 원인 줄 하나 + 「Failed to copy」 하나인 실제 출력에서
-    전체와 같다(같은 경로 copy 줄을 되풀이한 위조 출력은 표시 표본만 줄어든다 -- 사유는 그대로). dsync 실행 copied_items 는 _overflow_core 의 files 와 같은 규칙(「Failed to copy」 0개면
+    전체와 같다(같은 경로 copy 줄을 되풀이한 위조 출력은 표시 표본만 줄어든다 -- 사유는 그대로). 이름의 줄바꿈으로 쪼개진 오류 레코드도
+    같다(parsers 「레코드 잇기」 -- LineFeed 가 줄 단위로 잇고, 머리 끝에서 넘친 구간으로 이어진 레코드는 head_sample_end 로 넘긴다). dsync 실행 copied_items 는 _overflow_core 의 files 와 같은 규칙(「Failed to copy」 0개면
     최종 블록 값 그대로, 아니면 뺀다). dsync 타입 교체 사유(규칙 5)의 근거(_type_change_dir_refused·_remove_errnos)는 빼서 그
     규칙을 끈다(일반 항목 실패로 안전하게 떨어진다)."""
     if not overflow.get("truncated"):
@@ -586,7 +587,12 @@ def _overflow_detail(tool, dryrun, log_quiet, detail, overflow, exact=None):
     if exact is None:
         raise ValueError("overflow line counters unavailable")
     head = overflow.get("head_text") or ""
-    samples = failure_samples(head, "\n".join(overflow.get("errno_lines") or ()))
+    # 머리 끝의 열린 레코드(이름의 줄바꿈으로 쪼개져 넘친 구간까지 이어진 오류 레코드)는 LineFeed 가 넘친 구간 쪽으로 넘겼다 -- 그
+    # 결과가 errno_lines 의 첫 줄이다(stream.LineFeed._seed_pending). 머리를 그 앞에서 잘라 한 레코드를 두 번 보지 않는다(이상한 값은 무시).
+    cut = overflow.get("head_sample_end")
+    if not isinstance(cut, int) or isinstance(cut, bool) or not 0 <= cut <= len(head):
+        cut = len(head)
+    samples = failure_samples(head[:cut], "\n".join(overflow.get("errno_lines") or ()))
     gap = (overflow.get("keep_gap") or 0) > 0
     if tool == "nsync":
         out = {k: detail[k] for k in _NSYNC_OVERFLOW_KEYS if k in detail}
@@ -641,8 +647,9 @@ def _derive_reason(tool, detail, *, dryrun=False):
     errno 규칙(2·3)은 sync 도구만이다: rm 에는 「목적지」가 없고 drm 은 멈추지 않고 전부 시도한 뒤 Remove failed 를 낸다(규칙 8
     의 문구가 맞다). 남는 위험(d192 리뷰 contract-35): dsync 는 경로를 날것으로 찍어 이름에 심은 가짜 실패 줄(errno=28·30)이
     샘플에 **더해질** 수 있다 -- 그러면 진짜 원인 대신 destination_full/read_only 가 될 수 있다. 바뀌는 것은 사유 문구뿐이고
-    (데이터·권한은 그대로, 진짜 실패 줄도 stdout.log 에 남는다) 이름을 지을 수 있는 사람 자신의 잡이라 받아들인다. nsync 는
-    경로를 이스케이프해 이 위조가 없다.
+    (데이터·권한은 그대로, 진짜 실패 줄도 stdout.log 에 남는다) 이름을 지을 수 있는 사람 자신의 잡이라 받아들인다. 이름의 줄바꿈이
+    쪼갠 레코드를 표본 고르기가 다시 잇는 것(parsers 「레코드 잇기」, 2026-12-09)도 이 위험 안이다 -- 같은 표본을 통째로 심은 줄로 이미
+    만들 수 있었고 줄 카운터(규칙 2a 의 등식)는 움직이지 않는다. nsync 는 경로를 이스케이프해 이 위조가 없다.
 
     1. 중단(2026-12-09 배치 사유 분석 F1·F3): dsync 실행의 중단은 stderr 의 mfu_abort 레코드가 원인을 말한다 -- 쓰기 ENOSPC·EDQUOT
        (mfu_io.c)면 destination_full, EROFS 면 destination_read_only, 그 밖은 tool_aborted(판정 근거와 위조 분석은

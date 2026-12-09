@@ -353,3 +353,109 @@ def test_metadata_errors_counts_lines_including_overflow():
 
 def test_new_reason_codes_are_in_the_runner_set():
     assert {runner.DESTINATION_FULL_ATTRIBUTES, runner.PREVIEW_SOURCE_LINK_UNREADABLE} <= runner.TOOL_FAILURE_REASONS
+
+
+# ---- 지연 쓰기 오류(포크가 fsync·close 실패를 그 파일의 복사 실패로 센다 -- BACKLOG 「dsync 지연 쓰기 오류가 버려진다」) ----
+# 포크 줄 모양(결정): "Failed to fsync|close output file `<목적지>' (errno=N …)"(ERROR) → 비우기 실패면 "Failed to truncate destination file:
+# <목적지> (errno=N …)"(ERROR), 성공이면 "Truncated `<목적지>' to 0 bytes after a failed write-back; the next sync copies it again"(WARN --
+# 수준 단어 없음) → 「Failed to copy `src' to `dst'」(rc 1).
+
+WB_WALKS = (TS + "Walking source path\n" + TS + "Walked 3 items in 0.001 seconds (2489.3 items/sec)\n"
+            + TS + "Walking destination path\n" + TS + "Walked 0 items in 0.001 seconds (0.0 items/sec)\n"
+            + TS + "Copying items to destination\n" + TS + "Creating 1 directories\n" + TS + "Creating 2 files.\n"
+            + TS + "Copying data.\n")
+WB_FINAL = (TS + "Started: Dec-09-2026,00:30:06\n" + TS + "Completed: Dec-09-2026,00:30:06\n" + TS + "Seconds: 0.049\n"
+            + TS + "Items: 3\n" + TS + "  Directories: 1\n" + TS + "  Files: 2\n" + TS + "  Links: 0\n"
+            + TS + "Data: 10.000 B (10 bytes)\n" + TS + "Rate: 204.082 B/s (10 bytes in 0.049 seconds)\n"
+            + TS + "Updating timestamps on newly copied files\n" + TS + "Completed updating timestamps\n"
+            + TS + "Completed sync\n")
+EDQUOT = "Disk quota exceeded"
+EIO = "Input/output error"
+
+
+def _writeback(op, name, errno, text, *, truncate_errno=None, warn_before_copy=True):
+    """한 파일의 지연 쓰기 실패 블록(포크 줄 모양 그대로 -- 위 주석)."""
+    fail = _err(0, f"{COPY_SRC}:{262 if op == 'fsync' else 268}", f"Failed to {op} output file `/t/d/{name}' (errno={errno} {text})")
+    if truncate_errno is None:
+        after = TS + f"Truncated `/t/d/{name}' to 0 bytes after a failed write-back; the next sync copies it again\n"
+    else:
+        after = _err(0, f"{COPY_SRC}:274", f"Failed to truncate destination file: /t/d/{name} (errno={truncate_errno} {EIO})")
+    copy = _err(0, f"{COPY_SRC}:2256", f"Failed to copy `/s/d/{name}' to `/t/d/{name}'")
+    return fail + (after + copy if warn_before_copy else copy + after)
+
+
+def test_writeback_heads_map_to_their_own_ops():
+    assert parsers._mfu_op("Failed to fsync output file ", " ") == "fsync"
+    assert parsers._mfu_op("Failed to close output file ", " ") == "close"
+    # 기존 머리는 그대로(긴 접두 우선 규칙).
+    assert parsers._mfu_op("Failed to open output file ", " ") == "open"
+    assert parsers._mfu_op("Failed to copy ", "' to `") == "copy"
+
+
+def test_fsync_enospc_is_destination_full_and_the_warn_line_is_not_an_error():
+    for warn_before_copy in (True, False):
+        out = WB_WALKS + _writeback("fsync", "f1", 28, ENOSPC, warn_before_copy=warn_before_copy) + WB_FINAL
+        s = _reason(out, "", 1)
+        assert s["reason"] == "destination_full"
+        assert s["failure_samples"] == [{"op": "fsync", "path": "/t/d/f1", "errno": 28}]   # 대체 copy 표본은 같은 경로라 빠진다
+        # WARN 「Truncated …」는 ERROR 가 아니다 -- tool_errors = fsync 줄 + copy 줄.
+        assert (s["tool_errors"], s["copy_failed"], s["create_failed"], s["metadata_errors"]) == (2, 1, 0, 0)
+        assert s["files"] == s["copied_items"] == 2 and s["bytes"] == 10          # Items 3 − 「Failed to copy」 1
+
+
+def test_close_edquot_is_destination_full():
+    out = WB_WALKS + _writeback("close", "f2", 122, EDQUOT) + WB_FINAL
+    s = _reason(out, "", 1)
+    assert s["reason"] == "destination_full"
+    assert s["failure_samples"] == [{"op": "close", "path": "/t/d/f2", "errno": 122}]
+
+
+def test_fsync_eio_falls_to_the_generic_copy_failure_reason():
+    # 공간·읽기 전용이 아닌 errno 는 사유 규칙 2·3 에 안 걸린다 -- copy_failed > 0 이라 규칙 7(sync_items_failed).
+    out = WB_WALKS + _writeback("fsync", "f1", 5, EIO) + WB_FINAL
+    s = _reason(out, "", 1)
+    assert s["reason"] == "sync_items_failed"
+    assert s["failure_samples"] == [{"op": "fsync", "path": "/t/d/f1", "errno": 5}]
+    # 비우기까지 실패하면 그 줄도 표본(백틱 없는 truncate)이고 ERROR 로 센다.
+    out = WB_WALKS + _writeback("close", "f1", 5, EIO, truncate_errno=5) + WB_FINAL
+    s = _reason(out, "", 1)
+    assert s["reason"] == "sync_items_failed" and s["tool_errors"] == 3
+    assert s["failure_samples"] == [{"op": "close", "path": "/t/d/f1", "errno": 5},
+                                    {"op": "truncate", "path": "/t/d/f1", "errno": 5}]
+
+
+def test_writeback_failure_next_to_attribute_failures_is_not_attributes_only():
+    # 갱신 단계의 utime ENOSPC 와 섞여도 지연 쓰기 실패는 속성 줄이 아니다 -- copy_failed 1, tool_errors > metadata_errors.
+    final = WB_FINAL.replace(TS + "Completed sync\n", _utime(1, "/t/d/old") + TS + "Completed sync\n")
+    out = WB_WALKS + _writeback("fsync", "f1", 28, ENOSPC) + final
+    s = _reason(out, "", 1)
+    assert s["reason"] == "destination_full"
+    assert (s["metadata_errors"], s["tool_errors"], s["copy_failed"]) == (1, 3, 1)
+    # 「Failed to copy」가 없는 (가상의) 출력이라도 fsync 줄이 ERROR 로 세져 등식(tool_errors == metadata_errors)이 깨진다.
+    lone = _err(0, f"{COPY_SRC}:262", f"Failed to fsync output file `/t/d/f1' (errno=28 {ENOSPC})")
+    assert _reason(X2 + lone, "", 1)["reason"] == "destination_full"
+
+
+def _overflow_summary(out, rc=1, head=4096):
+    from dms_job_runner import stream
+    feeds = (stream.stdout_feed(head_max=head, keep_half=1024), stream.stderr_feed(head_max=2048))
+
+    class R:
+        returncode, stdout, stderr = rc, out, ""
+    cap = stream.compat(lambda cmd: R(), feeds=feeds)(["mpirun"], sink=stream.NullSink(), tracker=None)
+    assert cap.overflow is not None and cap.overflow["truncated"] is True
+    return _build_summary("dsync", cap.stdout, rc, "/x", stderr=cap.stderr, overflow=cap.overflow)
+
+
+def test_writeback_failures_read_the_same_in_overflow_mode():
+    warns = "".join(TS + f"Original file exists, skip the creation: `/t/d/w{i}'\n" for i in range(400))
+    for where in ("head", "overflowed"):
+        block = _writeback("fsync", "f1", 28, ENOSPC) + _writeback("close", "f2", 5, EIO, truncate_errno=5)
+        out = WB_WALKS + (block + warns if where == "head" else warns + block) + WB_FINAL
+        full, over = _reason(out, "", 1), _overflow_summary(out)
+        assert over["output_truncated"] is True, where
+        assert over["reason"] == full["reason"] == "destination_full", where
+        assert over["failure_samples"] == full["failure_samples"], where
+        assert [x["op"] for x in full["failure_samples"]] == ["fsync", "close", "truncate"]
+        for key in ("tool_errors", "copy_failed", "create_failed", "metadata_errors"):
+            assert over[key] == full[key], (where, key)
