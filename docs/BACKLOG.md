@@ -456,13 +456,11 @@ CHANGELOG 「배치 미리보기 생략 — …」. 지금 동작은 `skip_previ
 `DataJobsRepository.enter_execution_skipping_preview`·`batch_orchestrator` 모듈 docstring 「미리보기 생략」·`docs/ARCHITECTURE.md` §7
 「배치 재검토·확인 게이트」의 「미리보기 생략」. 운영은 `deploy/README.md` §12f.
 
-- 🔍 **라이브 실증 전** — 구현·시험까지(배포 전 — b94042f4 claim 순환도 같은 빌드로 처음 나간다). push·다음 dN 빌드·릴리스(agent → api →
-  controller → job-image, controller 롤아웃 뒤 30초)·실증은 사용자 승인 뒤. 실증 계획은 이식 설계 §7(L1 sync 비파괴 생략: `preview_round`
-  0 유지·`batch/confirm` 0행·`batch/skip_preview_run` 1행·자식 전이에 PreviewRunning·ConfirmPending 0·자식 root·LDAP 이벤트 0, L2 rm 생략과
-  두 422·실행 잡 `expect_target_kind` 없음, L3 진행 중 브레이크, L4 켠 사람 ≠ 요청자의 자격 상실 보류, L4b 요청자 자격 상실 보류(LDAP 에 있는
-  임시 관리자가 있을 때만), L5 단건 불변, L6 스케줄 지문 일시정지, L7 화면 1440·390, L8 진행 중 항목 추가 Running 유지 +
-  `skip_preview_items_queued`, L9 claim 순환 공존, L10 경로 바인딩(임시 스토리지 — 사용자 관리 스토리지는 건드리지 않는다)). 실증 배치는
-  `max_concurrency 1`·`node_count 1`·`procs_per_node 1`. 실증이 실패해 되돌리면 **롤백 전에** 생략 배치를 모두 끈다(§12f).
+- ✅ **라이브 실증 끝**(d209, 2026-12-09 — L1~L10 전부 PASS, CHANGELOG 기록). 되돌릴 일이 생기면 **롤백 전에** 생략 배치를 모두 끈다(§12f).
+- 💡 **끝난 배치의 재실행 안내가 지금 보류를 반영하지 않는다**(d209 실증 nit, dms-k8s 도 같음) — 상세 GET 은 진행 중 상태(Previewing·
+  PreviewReady·Running)에서만 `skip_preview_hold` 를 계산해, 켠 사람·요청자가 자격을 잃었거나 경로가 바뀐 종단 배치에도 「재실행하거나 항목을
+  추가하면 미리보기 없이 사전 점검 뒤 곧바로 실행(root)됩니다」가 뜬다(실제 재실행은 보류돼 미리보기를 거친다 — 안전 쪽 어긋남). 처방: 종단
+  상태에서도 hold 를 실어 안내 문장을 「재실행하면 이번 회차는 보류돼 미리보기를 거칩니다(사유)」로 가른다(술어 한 번 — 싸다).
 - 🔧 **Executing 분기의 실행 근거 확인(심층 방어 — dms-k8s BACKLOG 「B5」 그대로)** — stepper 의 Executing 분기는 확인 도장도 생략 승인도
   보지 않는다(기존 성질 — DB 에 Executing 을 직접 쓴 행도 그대로 실행된다). 처방: Executing 분기 진입(exec_preflight 제출 직전)에
   `confirmed_fingerprint` 와 `skip_preview_grant` 가 둘 다 없으면 `_fail_closed(execution_not_authorized)`. 정상 경로의 Executing 은 단건 컨펌·

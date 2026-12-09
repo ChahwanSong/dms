@@ -95,7 +95,7 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
   10.10.10.11~15. 실 Chrome: 컨트롤 상태 화면 힌트 문구 동일 + 「권장 값 채우기」로
   입력이 그 목록으로 채워짐(캡처 d126-no-proxy-hint.png).
 
-### ✅ 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인(dms-k8s 이식) — **구현(배포 전)**(2026-12-09, dms-ssc)
+### ✅ 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인(dms-k8s 이식) — **d209 출하·실증**(2026-12-09, dms-ssc)
 
 요청(dms-k8s 사용자, 2026-12-08 — 그 라인 포탈): 「포탈 배치작업에서 sync 나 rm 처럼 preview 및 사전작업 진행하는 작업들에서, 지금은 포탈에서
 배치 생성할 때 "미리보기 후 자동 실행" 기능이 있는데, 미리보기도 skip 하는 기능 추가해 줘.」 — 그 라인에서 구현·실증(d54·d55, 마지막 기록
@@ -103,8 +103,9 @@ fd58379c)한 최종 동작을
 ssc 코드로 **손 이식**했다(ssc 는 LDAP 신원·D1/D2 2패스·잡마다 root/사용자 신원·PRIVILEGE_IF_ELIGIBLE 배치 자식이 있고 RoleBinding 재확인이 없다 —
 k8s 코드를 그대로 붙이지 않았다). 이식 대상: 기능 3fb89486(B1 모델·라우트)·91472de0(B2 실행 경로)·4c01c308(B3 스케줄 지문)·afda35e6(P1 포탈),
 리뷰 후속 55f72f3e·40c2b83d·94a989fc, nit dddb2903·838315de·75fa64fc(기록 12cbf80a), 문서 be68eede 는 ssc 문구로 다시 썼다. 제외: k8s 오버레이
-둘(bb7ff259·e78ea726). 이식 설계 최종판(비판 18건 반영 — 결정 D-1~D-18)은 이 세션 산출물 `~/.claude/jobs/b182a2ed/tmp/skip/port-design.md`. 태그는
-사용자가 빌드할 때 채운다(테스트베드 예정 d209 — b94042f4 claim 순환도 같은 빌드로 처음 나간다).
+둘(bb7ff259·e78ea726). 이식 설계 최종판(비판 18건 반영 — 결정 D-1~D-18)은 이 세션 산출물 `~/.claude/jobs/b182a2ed/tmp/skip/port-design.md`. 커밋
+9687d4c2(기능)·af372edf(문서), 테스트베드 **d209**(dms 이미지만 — 에이전트·잡 이미지 d207 그대로). b94042f4(stepper claim 순환)도 같은 빌드로
+처음 나갔다(아래 항목).
 
 - **의미**(k8s 와 같음): 옵트인한 배치의 sync·rm 자식만 바뀐다 — 사전 점검(Preflight — 사용자가 말한 「사전작업」)은 그대로 하고 PreviewRunning·
   ConfirmPending 을 건너뛰어 Executing 으로 간다. Executing 의 exec_preflight(경로 봉쇄 재점검·D1·노드) → 실행·TOCTOU 그물은 그대로다. 단건
@@ -170,7 +171,7 @@ k8s 코드를 그대로 붙이지 않았다). 이식 대상: 기능 3fb89486(B1 
   `BatchDetail.skipPreview.test.tsx`(ssc 보류 둘·바인딩 422·409 포함) + BatchCreate·batchGates·useBatches(술어 진리표 — ssc 새 사유 둘)·스케줄 창·
   목록·stageModel(ssc D2 보류 자리 둘)·JobStages·stateHelp, e2e 신규 `15-batch-skip-preview.spec.ts`(sync 생략이 PreviewReady 없이 Completed + 작업
   상세 「사전 점검(미리보기 생략)」, rm 은 두 422·동의 전 막힘 → 실제 삭제) + `layoutBatch` ④ 생략 상태 재측정.
-- 검증: 백엔드 전체: (오케스트레이터). 통합 단계 실측 — 새·확장 시험 17파일(새 3 + 확장 12 + 사유 코드·diag 패리티) 550 passed·2 skipped(PG
+- 검증: 백엔드 전체 4779 passed·39 skipped(b94042f4 기준 4630·38). 통합 단계 실측 — 새·확장 시험 17파일(새 3 + 확장 12 + 사유 코드·diag 패리티) 550 passed·2 skipped(PG
   전용), 관련 기존 38파일(배치 API·취소·확인 게이트·orchestrator·회차 정리·컨트롤러·저장소·요청 삭제·스토리지·stepper 전부) 771 passed·6 skipped.
   기준 사본(b94042f4)에서 같은 15파일: 109 failed + 모델·라우트 새 파일 44건 수집 실패, 남은 387 passed 는 기존 시험과 가드 둘(PG skip·재확인 함수
   없음). 변이 31종 모두 빨강(스크래치 사본 — 승인 CAS 의 유일 잡·연산↔도구·켠 사람 자격·요청 절, hold 의 바인딩·요청자 단계, 승인 틱
@@ -195,12 +196,49 @@ k8s 코드를 그대로 붙이지 않았다). 이식 대상: 기능 3fb89486(B1 
   생략이 되살아난다(바인딩도 옛 파드가 건드리지 않아 남는다). 되돌린 옛 코드는 생략 배치를 「미리보기 후 자동 실행」으로 돌린다. 켠 사람의 자격
   회수는 다음 판정부터다(즉시는 브레이크). 경로를 바꾼 생략 배치는 보류돼 사람 확인을 기다린다 — 새 경로를 받아들이면 생략을 끄고 다시 켠다.
   절차는 `deploy/README.md` §12f.
+- **라이브 실증(d209, 2026-12-09 KST 11:34~12:12, 컨텍스트 dms)** — 빌드 af372edf Succeeded, 릴리스 api → controller(옛 파드 소멸 확인 뒤 시작),
+  사전 점검 PASS. 실증 배치는 이름 접두 `skip-preview-20261209-`, 데이터는 표지 있는 `/cephfs/managed/proof-skip-preview-20261209`:
+  - L1 sync 2항목(포탈 위저드 1440): ④ 부모를 켜야 자식 토글이 나타나고 비파괴라 동의 상자 없음·ssc 바인딩/보류 문장, ⑤ 빨간 경고 1·
+    「미리보기 없이 — 사전 점검 뒤 곧바로 실행(root)」. 두 자식 Pending → Preflight → Executing → Succeeded(PreviewRunning·ConfirmPending 0,
+    Preflight → Executing actor stepper), grant `{by: mason, round_seq: 0, env_listed: true}`, 도장 없음, uid 0, phase_refs = preflight·
+    exec_preflight·execution, 배치 PreviewReady 0·preview_round 0, 감사 auto_confirm_on·skip_preview_on(after 에 바인딩)·skip_preview_run
+    (`system:skip-preview`) 각 1·confirm 0, 이벤트 batch_skip_preview_started 1, dst1·dst2 복사됨.
+  - L2 rm: 동의 누락 422 다섯(irreversible 만 → `batch_skip_preview_ack_required`, skip 동의만 → `batch_rm_auto_confirm_ack_required`, 자동
+    확인 없이 → `batch_skip_preview_requires_auto_confirm`, scan → `auto_confirm_sync_only`, `"yes"` → StrictBool) + 배치 0. 위저드(1440): 동의
+    전 「다음」 비활성, 누르면 동의 상자로 포커스(nudge·inView), rm 종류 문장. 두 drm 자식 생략 경로로 Succeeded, 실행 vcjob env 에
+    `DMS_JR_RM_ROOT` 만 있고 **`DMS_JR_RM_EXPECT_KIND` 없음**(D-6 그대로), del1·del2 삭제·keep 남음, 동의 감사 둘 true.
+  - L3 브레이크(포탈 1440): 항목 0 Executing 순간 「미리보기 생략 끄기」 → 200, `skip_preview_by` null·`auto_confirm_by` mason. 항목 0 은 생략
+    경로, 1·2 는 PreviewRunning → ConfirmPending → 자동 확인 → Succeeded(도장 있음), 배치 Running → Previewing → PreviewReady → Completed,
+    감사 skip_preview_off 1·skip_preview_run 1·confirm 1.
+  - L4 켠 사람 ≠ 요청자: 임시 관리자 skipproof(봉인 통로 생성·root 부여) 가 종단 배치(요청자 mason)의 생략을 넘겨받고(바인딩 찍힘) → 부여 회수 →
+    재실행: Previewing·PreviewReady 의 hold 둘 다 `auto_confirm_not_privileged`, 넘김 0·grant 0, 자식 미리보기 경로, mason 이 포탈 「배치
+    확인」 1번 → Completed(root). 이벤트 「round 1: skip-preview held」·「round 1 (preview pass 2): auto-confirm held」.
+  - L4b(ssc) 요청자 자격 상실: LDAP 사용자 yr9.choi(10005, DMS 계정 없던 이름)를 임시 관리자로 만들어 배치 요청자로 두고 mason 이 생략을 켬 →
+    yr9.choi 부여 회수 → 재실행: hold `skip_preview_requester_not_privileged`(자동 확인은 보류 없음), 넘김 0, 자식 미리보기 → 자동 확인
+    (`system:auto-confirm`) → **계획 때 얼린 LDAP 신원 uid 10005(비 root)로 Succeeded**, 배너 「배치 요청자(실행 신원)가 지금 root 자격이 없어…」.
+  - L5 단건 sync·rm(root): 둘 다 PreviewRunning → ConfirmPending 에서 45초 이상 멈춤·grant 없음 → 취소.
+  - L6 스케줄 지문: 무장한 rm 스케줄의 배치에 자동 확인·생략을 켜자 발사 시각에 `batch_schedule_batch_changed` 로 멈춤(배치 Cancelled 그대로,
+    넘김·확인 0).
+  - L8 진행 중 항목 추가: 202·배치 Running 유지, 감사 `batch/skip_preview_items_queued{via: add, seqs: [2]}`, 새 항목도 생략 경로, skip_preview_run 1.
+  - L10(ssc) 경로 바인딩: 임시 스토리지 proof-skip-bind 로 생략 회차 0 → 공유 토큰으로 managed_root 를 bindB 로 PUT(200 — 종단 배치는 활성 배치
+    가드 밖) → 재실행: hold 둘 다 `auto_confirm_storage_changed`, PreviewReady 에 머묾(넘김·확인 0), 바인딩 bindA 그대로. 취소 뒤 다른 스토리지
+    교체 422 `batch_skip_preview_storage_mismatch`, 같은 이름 200.
+  - L7 화면 1440·390(위저드 sync·rm, 상세·실행 설정 창·스케줄·배치 목록·작업 상세 「사전 점검(미리보기 생략)」) 가로 넘침 없음, 콘솔 오류 0,
+    airgap(index.html·번들 외부 URL 0).
+  - L9 claim 순환 공존: 새 리스 holder `controller-dms-controller-565b948765-9xl22-1`(파드 이름 + pid), `claim_row_unreadable`·
+    `stepper_rotation_failed`·`step_error` 0, 컨트롤러 Traceback 0, 승인 9·물러섬 0·넘김 실패 0. 리스가 긴 루프(pod-gc·retention)는 옛 holder
+    `controller-1` 의 리스 만료까지 공백(§12e 문서화된 holder 변경 공백).
+  - 정리: 실증 배치 8·단건 3(L5 스크립트 결함으로 생긴 중복 제출 1건은 Conflict 종단) 단위 삭제, 임시 계정 skipproof·yr9.choi 와 임시 스토리지
+    삭제, 픽스처 디렉터리 삭제. 사전·사후 대조 SAME(스토리지·sync 허용 쌍·계정 역할/비활성/root 부여·유지보수·스케줄·기존 배치), 생략 배치 0.
+  - 실증 중 본 nit(BACKLOG): 끝난 배치의 재실행 안내가 켠 사람의 지금 자격을 보지 않고 「미리보기 없이 곧바로 실행(root)」이라 말한다(상세 GET 은
+    진행 중 상태에서만 hold 를 계산 — 실제 재실행은 보류돼 미리보기를 거친다, k8s 와 같음).
 
-### ✅ stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리·리스 holder 파드 고유화 — **구현**(2026-12-07, dms-ssc, 배포 전)
+### ✅ stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리·리스 holder 파드 고유화 — **구현**(2026-12-07, dms-ssc) · **d209 출하**(2026-12-09)
 
 운영 사고(2026-12-07, dms-ssc): 배치 sync 자식이 몇 시간째 Pending 이었다. 같은 결함의 dms-k8s 이식은 그 라인 6ea892f4·fd187067(같은
-날 구현·라이브 실증)이고, 이 항목은 ssc 코드(LDAP 예산·2패스·리스 holder 가 다르다) 기준 설계 최종판으로 옮긴 것이다. 태그는 사용자가
-빌드할 때 채운다.
+날 구현·라이브 실증)이고, 이 항목은 ssc 코드(LDAP 예산·2패스·리스 holder 가 다르다) 기준 설계 최종판으로 옮긴 것이다. 테스트베드에는
+위 「배치 미리보기 생략」과 같은 **d209** 로 처음 나갔다 — 그 실증의 L9 관찰: 새 holder `controller-<파드 이름>-<pid>`, claim 진단 이벤트·
+Traceback 0, 리스가 긴 루프는 옛 holder `controller-1` 리스 만료까지 공백(§12e). 포화(steppable > 10) 부하 실증은 하지 않았다.
 
 - **증상**: 배치 sync 12건 + scan 14건(Pending 26)이 몇 시간째 Pending — vcjob·PodGroup·파드 0, Pending 잡의 `updated_at` = 생성 시각
   그대로(한 번도 집히지 않음), Pending→* 전이 0, 로그에 예외·느린 틱 경고 없음. 같은 시각 scan Running 10건(updated_at 이 Pending 보다 모두
