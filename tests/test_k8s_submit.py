@@ -850,6 +850,11 @@ _NSYNC_NOATIME_IS_NOOP = {"c4dbf20f509be2e0d86e22e0ba338672355dba79"} | _NSYNC_R
 # drm·dsync --delete 가 지우지 못한 항목이 남아도 rc 0(「Removed N items」 는 시도 수)이고 nsync 가 「Completed actions:」 를 내지
 # 않던 고정값(998608b·6172405 가 고침, 7a3189c 에 포함) -- 부분 실패가 Succeeded 로 보이고 반영 수를 알 수 없다.
 _PARTIAL_FAILURE_EXITS_ZERO = {"461bb734d40d42287dcc350f6e1bfba84ec50889"} | _NSYNC_NOATIME_IS_NOOP
+# dsync 가 지연 쓰기 오류(fsync·close 의 ENOSPC·EDQUOT·EIO)를 버리던 고정값(2026-12-09 -- 포크 4c4e419·c9fa2d9 가 고침). 모든 write()
+# 가 성공한 뒤 NFS 등이 close 에서야 알리는 공간 부족을 rc 0 으로 끝내고, 메타데이터 단계가 소스 mtime 을 입혀 다음 sync 도 같은
+# 파일로 보고 건너뛰었다 -- 목적지에 구멍 난 파일이 Succeeded 로 영구히 남는다(d57 라이브 재현).
+_WRITE_BACK_ERRORS_DROPPED = {"7a3189cba75c93b4e66da722235f370790a2f88a",
+                              "4c4e41920f5ff95e379ad1ef72815b9467d8efe3"} | _PARTIAL_FAILURE_EXITS_ZERO
 
 
 def test_explicit_chown_is_for_privileged_operators_only(kclient, world):
@@ -894,7 +899,7 @@ def test_job_image_pins_an_nsync_that_does_not_follow_destination_links():
     되돌리면 그 짝이 깨진다. 새 커밋으로 올릴 때는 그 커밋이 nsync 목적지 걷기(5958e4e·8cd72f3)·새 목적지 루트 만들기(2a10a18)·
     --chown 의 setuid/setgid 지우기(3c041e0)·dscan 의 summary.total_bytes·invalid_name_entries(ae781bd)·nsync 타입 교체 안전화
     (c4dbf20 -- C8)·--open-noatime 실효(db1e33c)·drm/dsync 부분 실패 rc≠0 과 nsync Completed actions(998608b·6172405 -- 7a3189c)를
-    포함하는지 확인한다. 거부 목록은 각 결함을 가진 마지막 고정값까지 누적이다(뒤 집합이 앞 집합을 품는다)."""
+    포함하고, dsync 의 지연 쓰기 오류(fsync·close)를 실패로 세는지(4c4e419·c9fa2d9 -- 2026-12-09) 확인한다. 거부 목록은 각 결함을 가진 마지막 고정값까지 누적이다(뒤 집합이 앞 집합을 품는다)."""
     text = (Path(__file__).resolve().parent.parent / "deploy" / "docker" / "Dockerfile.mpifileutils").read_text()
     refs = re.findall(r"^ARG MPIFILEUTILS_REF=([0-9a-f]{40})$", text, flags=re.M)
     assert len(refs) == 1, refs
@@ -905,6 +910,7 @@ def test_job_image_pins_an_nsync_that_does_not_follow_destination_links():
     assert refs[0] not in _NSYNC_REPLACES_NONEMPTY_DIRS
     assert refs[0] not in _NSYNC_NOATIME_IS_NOOP
     assert refs[0] not in _PARTIAL_FAILURE_EXITS_ZERO
+    assert refs[0] not in _WRITE_BACK_ERRORS_DROPPED
 
 
 # --- PV 목적지 결과 소유(2026-10-26 사용자 지시 -- 스토리지 기본 uid:gid, 운영자 옵션 PV 루트 소유자) ------------------------
