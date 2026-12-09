@@ -2,10 +2,11 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { setupServer } from "msw/node";
 import { http, HttpResponse } from "msw";
-import { beforeAll, afterAll, afterEach, test, expect } from "vitest";
+import { beforeAll, afterAll, afterEach, test, expect, vi } from "vitest";
 import { useBatches, useUpdateBatch, useUpdateBatchItem, useDeleteBatch, useDeleteBatches,
          useReplaceBatchItems, useRerunBatchItems, needsBatchConfirm, headerPollInterval, useBatch,
-         useBatchPayloads, SCHEDULED_IDLE_POLL_MS } from "./useBatches";
+         useBatchPayloads, SCHEDULED_IDLE_POLL_MS, isSkipPreview, skipPreviewable, skipPreviewLive,
+         skipHoldHoldsAutoConfirm, useDisableSkipPreview } from "./useBatches";
 import type { BatchHeader } from "./batchView";
 const server = setupServer();
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
@@ -218,4 +219,52 @@ test("useBatchPayloads: 전역 staleTime(5초) 안에 다시 열어도 다시 �
   rerender({ on: false });
   rerender({ on: true });
   await waitFor(() => expect(n).toBe(2));
+});
+
+test("skipPreviewable·isSkipPreview: 미리보기 생략은 sync·rm 명시 집합, 배치는 skip_preview === true 일 때만 -- scan·모르는 연산·부재는 아니다", () => {
+  expect(skipPreviewable("sync")).toBe(true);
+  expect(skipPreviewable("rm")).toBe(true);
+  for (const op of ["scan", "bogus", "", undefined]) expect(skipPreviewable(op)).toBe(false);
+  expect(isSkipPreview({ operation: "rm", skip_preview: true })).toBe(true);
+  expect(isSkipPreview({ operation: "sync" })).toBe(false);                       // 부재 = 꺼짐(옛 서버)
+  expect(isSkipPreview({ operation: "scan", skip_preview: true })).toBe(false);   // 변조 행이어도 scan 엔 생략 문구를 짓지 않는다
+  expect(isSkipPreview(undefined)).toBe(false);
+});
+
+test("skipPreviewLive: 서버 _skip_preview_change 의 「켜짐」 거울 -- 생략 칸이 있고 자동 실행이 같은 사람으로 켜졌을 때만", () => {
+  const live = { operation: "rm", skip_preview: true, skip_preview_by: "ops", auto_confirm: true, auto_confirm_by: "ops" };
+  expect(skipPreviewLive(live)).toBe(true);
+  expect(skipPreviewLive({ ...live, auto_confirm: false, auto_confirm_by: null })).toBe(false);   // 낡은 칸(자동 실행 꺼짐)
+  expect(skipPreviewLive({ ...live, auto_confirm_by: "mason" })).toBe(false);                    // 낡은 칸(다른 사람)
+  expect(skipPreviewLive({ ...live, skip_preview: false, skip_preview_by: null })).toBe(false);  // 꺼짐
+  expect(skipPreviewLive({ ...live, skip_preview_by: undefined, auto_confirm_by: undefined })).toBe(false);  // 부재(옛 서버)
+  expect(skipPreviewLive({ ...live, operation: "scan" })).toBe(false);                           // 변조 행
+});
+
+test("skipHoldHoldsAutoConfirm: 생략 고유 사유(skip_preview_*)가 아닌 생략 보류는 auto_confirm_hold 의 값 -- 자동 확인도 보류다", () => {
+  // ssc 의 경로 바인딩(auto_confirm_storage_changed)은 auto_confirm_hold 단계라 자동 확인도 실제로 보류된다 -- 참.
+  for (const code of ["auto_confirm_not_admin", "auto_confirm_not_privileged", "auto_confirm_privileged_disabled",
+                      "auto_confirm_sync_only", "chown_name_not_supported", "auto_confirm_storage_changed"])
+    expect(skipHoldHoldsAutoConfirm(code)).toBe(true);
+  // ssc 의 요청자 자격 단계(skip_preview_requester_not_privileged)는 생략 hold 에만 있다 -- 자동 확인은 보류되지 않는다(거짓).
+  for (const code of ["skip_preview_without_auto_confirm", "skip_preview_sync_rm_only", "skip_preview_off",
+                      "skip_preview_requester_not_privileged"])
+    expect(skipHoldHoldsAutoConfirm(code)).toBe(false);
+  expect(skipHoldHoldsAutoConfirm(null)).toBe(false);                             // 보류 없음
+  expect(skipHoldHoldsAutoConfirm(undefined)).toBe(false);                        // 부재(옛 서버)
+});
+
+test("useDisableSkipPreview POSTs :skip-preview-off and invalidates batch queries", async () => {
+  let hit = 0;
+  server.use(http.post("/api/admin/batches/b1:skip-preview-off", () => {
+    hit += 1; return HttpResponse.json({ batch_id: "b1", skip_preview: false }); }));
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const spy = vi.spyOn(qc, "invalidateQueries");
+  const { result } = renderHook(() => useDisableSkipPreview("b1"), { wrapper: ({children}) =>
+    <QueryClientProvider client={qc}>{children}</QueryClientProvider> });
+  result.current.mutate();
+  await waitFor(() => expect(result.current.isSuccess).toBe(true));
+  expect(hit).toBe(1);
+  expect(spy).toHaveBeenCalledWith({ queryKey: ["batch", "b1"] });
+  expect(spy).toHaveBeenCalledWith({ queryKey: ["batches"] });
 });

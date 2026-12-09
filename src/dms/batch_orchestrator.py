@@ -36,12 +36,35 @@ Running 분기의 「도장 없는 미리보기면 Previewing 복귀」는 그�
 사람의 자격을 다시 보고(auto_confirm_hold), 안 되면 확인 대기에 남겨 사람이 누르게 한다(보류). 단건 sync·rm 은 여전히
 사람이 컨펌한다(이 경로 밖 -- 배치 자식만 여기서 실행된다). scan 과 DB 변조 미지 연산은 자동 확인하지 않는다(켜는 라우트
 422 auto_confirm_sync_only, DB 에 auto_confirm_by 를 써 넣어도 PreviewReady 분기와 auto_confirm_hold 가 같은 술어로 거른다).
+
+미리보기 생략(2026-12-08 dms-k8s 사용자 요청, 2026-12-09 ssc 이식 -- skip_preview 모듈): batches.skip_preview_by 가 켜진(=
+auto_confirm_by 와 같은 사람) sync·rm 배치는 자식이 사전 점검 뒤 미리보기·확인 없이 실행된다. 생성·:rescan·스케줄 회차의 다음
+상태는 바꾸지 않는다(Previewing).
+  - Previewing: 생략이 유효하고(skip_preview_hold None) Queued 가 있고 PreviewRunning·도장 없는 ConfirmPending 자식이 없으면,
+    아무것도 만들지 않고 먼저 Running 으로 넘긴다(BatchesRepository.enter_running_skipping_preview -- 동의 절 CAS + 감사
+    batch/skip_preview_run, 이벤트 batch_skip_preview_started). 그래서 생략 배치의 자식은 정상 흐름에서 모두 Running 에서 만들어지고
+    stepper 의 승인 조건 「배치 Running」을 만족한다. 넘김 CAS 0 행이 같은 회차 연속 _TRANSITION_LOST_LIMIT 회면 기존 갈래(미리보기
+    경로)로 물러선다(알 수 없는 영구 불일치에도 Previewing 에 소리 없이 멈추지 않게). 생략이 보류되면 경고 batch_skip_preview_held
+    를 회차마다 한 번 남기고 기존 갈래로 간다. 보류 사유는 k8s 의 셋(켠 사람 자격 상실·옵션 규칙·불변식 위반)에 ssc 고유 둘이
+    더해진다: 켤 때 찍은 스토리지 경로가 바뀜(auto_confirm_storage_changed -- auto_confirm_hold 의 바인딩 단계)과 배치 요청자가 지금
+    자격 있는 활성 관리자 + 세션 배치가 아님(skip_preview_requester_not_privileged -- 강등 자식이 미리보기 없이 쓰지 않게).
+  - Running: 생략이 유효하면 scan 처럼 Queued 를 슬롯만큼 바로 만든다. 도장 찍힌 ConfirmPending(물러섰다가 확인받은 자식)은
+    _confirm_child 가 슬롯을 먼저 쓴다. 생략이 무효이거나 PreviewRunning·도장 없는 미리보기가 보이면 기존 그물대로 Previewing 으로
+    되돌린다 -- 사람이(또는 자동 확인이) 보지 않은 미리보기를 이 분기에서 실행하지 않는다는 둑은 그대로다. 생략이 무효면 이 분기는
+    기존 코드와 같은 동작이다.
+  - 자식의 실행 근거는 이 루프가 아니라 stepper 의 원자 승인(Preflight 성공 지점, batches FOR SHARE 아래 한 문장 CAS --
+    DataJobsRepository.enter_execution_skipping_preview)이다. 판정이 어긋나면 그 자식은 미리보기로 물러서고 그 회차의 남은 항목은
+    기존 「미리보기 → PreviewReady → 자동 확인 → Running → _confirm_child」로 끝난다(수렴: 넘김과 되돌림 조건은 한 스냅숏에서 둘 다
+    참일 수 없고, 미리보기 자식은 생략이 무효였던 순간·두 번째 잡 행·승인 경합에서만 생겨 유한하다).
+  - 이벤트 문구의 「round N」은 늘 회차(BatchesRepository.current_round_seq)다 -- 자동 확인 문구는 미리보기 차수를 「(preview
+    pass N)」로 따로 싣는다(_round_label, dms-k8s dddb2903).
 """
 from .db import load_json, utc_now_iso
 from .domain import (DomainValidationError, TERMINAL_REQUEST_STATES, auto_confirmable, confirm_gated,
                      DataJobState, build_data_payload, resolve_priority, validate_batch_options)
 from .batch_cancel import record_item_terminal, sweep_cancelled
 from .privileged import privileged_admin_problem
+from .skip_preview import SKIP_PREVIEW_OFF, binding_problem, skip_preview_hold
 
 _ITEM_TERMINAL = {"Succeeded", "Failed", "Rejected", "Cancelled"}
 # repositories.batches._ACTIVE(list_active 가 고르는 상태) + 확인 대기(기록만) -- _drive 의 재확인용.
@@ -151,6 +174,29 @@ AUTO_CONFIRM_ACTOR = "system:auto-confirm"
 # 매 틱 비어 5초마다 같은 경고가 쌓였다(2026-10-11 리뷰). 프로세스 메모리라 컨트롤러 재시작 뒤 한 번 더 남을 수 있다 --
 # 무해하다. 확인되면 그 배치 키를 지운다(크기는 보류된 적 있는 배치 수로 묶인다).
 _HELD_ROUND: dict[str, int] = {}
+# 미리보기 생략 보류 경고를 남긴 회차(배치 id → 회차 = BatchesRepository.current_round_seq, 생성 회차 0 -- 승인 기록의 round_seq 와
+# 같은 값). _HELD_ROUND 와 **따로** 둔다: 생략이 보류되면 자동 확인도 같은 사람이라 보류되고(ssc 의 요청자 단계 보류는 예외 --
+# 자동 확인은 그 단계를 보지 않는다), 물러선 회차의 PreviewReady 가 _HELD_ROUND[bid] = preview_round 를 남기는데 preview_round 는
+# mark_preview_ready 만 올리므로, 같은 dict 를 쓰면 다음 회차의 생략 보류 경고가 조용히 빠진다. 모듈 수준인 이유는 _HELD_ROUND 와
+# 같다(틱마다 새 인스턴스). 넘김이 성공하면 지운다.
+_SKIP_HELD_ROUND: dict[str, int] = {}
+# 미리보기 생략 넘김 CAS 의 연속 0 행(배치 id → (회차, 횟수)). Python 판정(skip_preview_hold)이 SQL 동의 절보다 엄격하거나 같아
+# 0 행은 그 사이 동의·상태가 바뀐 경우뿐이고 다음 틱이 반영한다 -- 그래도 알 수 없는 영구 불일치로 배치가 Previewing 에 소리 없이
+# 멈추지 않게, 같은 회차에서 연속 _TRANSITION_LOST_LIMIT 회면 기존 갈래(미리보기 경로)로 물러선다. 넘김 시도를 하지 않은 틱·성공·
+# 회차 바뀜에서 지운다.
+_TRANSITION_LOST: dict[str, tuple] = {}
+_TRANSITION_LOST_LIMIT = 3
+
+
+def _round_label(repos, batch) -> str:
+    """자동 확인 이벤트 문구의 회차 표기(dms-k8s dddb2903 -- d54 실증 nit ①, 2026-12-09 ssc 이식). 배치에는 카운터가 둘이라 문구에서
+    이름으로 가른다: 「round N」 = 회차(BatchesRepository.current_round_seq = MAX(batch_rounds.round_seq), 생성 회차 0 -- :rescan·
+    스케줄 회차만 올린다), 「preview pass N」 = 미리보기 차수(batches.preview_round -- mark_preview_ready 가 PreviewReady 마다 올리고
+    확인 CAS 의 expected_round 가 이 값). 생략 보류(batch_skip_preview_held)·넘김 CAS(batch_skip_preview_transition_lost)는 회차만
+    쓴다 -- 자동 확인 문구가 미리보기 차수를 「round」로 쓰면 한 실행에 「round 1」(생략 보류)과 「round 2」(자동 확인 보류)가 같이
+    찍힌다. 문구에만 쓴다(이벤트 payload 는 없다). 회차 읽기는 이벤트를 남길 때만이라 틱마다 질의가 늘지 않는다."""
+    return (f"round {repos.batches.current_round_seq(batch['batch_id'])} "
+            f"(preview pass {batch['preview_round']})")
 
 
 def _hold(*, reason_code: str) -> str:
@@ -170,7 +216,12 @@ def auto_confirm_hold(repos, settings, batch) -> str | None:
     봤다 -- 토큰은 켤 수 없다. rm 의 「되돌릴 수 없음」 동의도 켜는 라우트가 그 순간 봤다(감사 행) -- 여기서 다시 볼 DB
     값은 없다(켠 사람 칸을 쓸 수 있는 손은 동의 표시도 쓸 수 있어, 동의 칸은 방어가 아니라 기록일 뿐이다 -- 방어는 아래
     자격 재확인이다). 옵션도 지금 규칙으로 다시 검증한다(사람의 확인 라우트 _reject_stale_options 와 같은 함수 --
-    validate_batch_options, rm 은 recursive 동의까지. 규칙이 바뀐 옛 배치를 실행 단계에서 하나씩 거부하지 않게)."""
+    validate_batch_options, rm 은 recursive 동의까지. 규칙이 바뀐 옛 배치를 실행 단계에서 하나씩 거부하지 않게).
+
+    (ssc, 2026-12-09 미리보기 생략 이식 -- 이식 설계 §2-7) 생략 칸(skip_preview_by)이 있는 배치만: 생략을 켤 때 찍은 스토리지
+    경로(skip_preview_binding)와 지금 경로가 달라지면(공유 토큰도 종단 배치의 스토리지 경로를 바꿀 수 있다) 보류한다 -- 사람이
+    새 경로의 미리보기를 보고 확인한다(생략 hold 는 이 값을 4단계로 물려받는다). 바인딩이 없거나 깨졌어도 보류(fail-closed).
+    자동 확인만 켠 배치는 이 단계 밖이다(자동 확인 동의의 경로 바인딩은 BACKLOG 🔒 그대로 -- 기존 동작 불변)."""
     by = batch.get("auto_confirm_by")
     if not auto_confirmable(batch.get("operation")):
         return _hold(reason_code="auto_confirm_sync_only")
@@ -188,6 +239,8 @@ def auto_confirm_hold(repos, settings, batch) -> str | None:
         validate_batch_options(batch["operation"], batch["options"])
     except DomainValidationError as exc:
         return exc.reason_code
+    if batch.get("skip_preview_by") is not None and binding_problem(repos, batch) is not None:
+        return _hold(reason_code="auto_confirm_storage_changed")
     return None
 
 
@@ -304,6 +357,7 @@ class BatchOrchestrator:
         batch = fresh
         items = self._repos.batches.list_items(bid)
         queued, previewing, executing, previewed, terminal = [], [], [], [], 0
+        preview_running = []                          # previewing 중 잡이 PreviewRunning 인 항목(미리보기 생략 판정 -- 부분집합)
         for item in items:
             st = item["status"]
             if st in _ITEM_TERMINAL:
@@ -319,6 +373,8 @@ class BatchOrchestrator:
                 executing.append(item)
             else:
                 previewing.append(item)
+                if info is not None and info["state"] == DataJobState.PREVIEW_RUNNING.value:
+                    preview_running.append(item)
         total = len(items)
         busy = len(previewing) + len(executing)        # 슬롯을 차지하는 자식(미리보기 중 + 실행 중)
         # 상태 전이는 전부 CAS 다(2026-10-07 리뷰): 판정은 위 스냅샷이지만, 그 뒤 API 가 항목을 추가·재실행했거나
@@ -336,6 +392,21 @@ class BatchOrchestrator:
             return
         now = utc_now_iso()
         if batch["status"] == "Previewing":
+            # 미리보기 생략(모듈 docstring): 유효하고 시작할 Queued 가 있고 미리보기를 거치는 자식(PreviewRunning·도장 없는
+            # ConfirmPending)이 없으면 아무것도 만들지 않고 Running 으로 넘긴다. 도장 찍힌 ConfirmPending 은 막지 않는다(Running
+            # 분기가 _confirm_child). 보류면 경고만 남기고 아래 기존 갈래(미리보기 경로)로 간다.
+            hold = skip_preview_hold(self._repos, self._settings, batch)
+            blocked = len(preview_running) > 0 or any(not _stamped(job) for _, job in previewed)
+            if hold is None and queued and not blocked:
+                if self._enter_running_skipping_preview(batch, total=total, queued=len(queued)):
+                    return
+                if not self._transition_lost_too_often(batch):
+                    return
+                # 같은 회차 연속 0 행 -- 알 수 없는 영구 불일치. 아래 기존 갈래(미리보기 경로)로 물러선다(안전 쪽).
+            else:
+                _TRANSITION_LOST.pop(bid, None)
+                if hold is not None and hold != SKIP_PREVIEW_OFF:
+                    self._note_skip_hold(batch, hold)
             if not queued and not previewing:         # 전원 previewed·실행 중(또는 종단)
                 if previewed:                         # 확인할 미리보기가 있다 → 확인 대기
                     self._repos.batches.mark_preview_ready(bid)
@@ -353,18 +424,27 @@ class BatchOrchestrator:
             # 여기였다 -- rm 이 아래 scan 분기로 떨어지면 확인된 ConfirmPending 자식이 영영 실행되지 않고(만료까지 정체),
             # Running 중 Queued 는 사람 확인 없이 미리보기됐다.
             if confirm_gated(batch["operation"]):
+                # 미리보기 생략이 유효하면(모듈 docstring) Queued·사전 점검 중 자식은 아무도 보지 않은 경로가 아니다 -- 자식마다
+                # stepper 의 원자 승인을 받는다. 무효면 아래 조건식은 기존 그대로다(preview_running ⊆ previewing).
+                skip = skip_preview_hold(self._repos, self._settings, batch) is None
                 unstamped = [job for _, job in previewed if not _stamped(job)]
-                if queued or previewing or unstamped:
+                if len(unstamped) > 0 or len(preview_running) > 0 or (not skip and (queued or previewing)):
                     # 확인된 배치에 Queued·미리보기 단계 자식·도장 없는 미리보기 = 아무도 보지 않은 경로. 컨펌하면
                     # root 로 돈다 -- 라우트가 이미 Previewing 으로 돌렸어야 하지만(_reopen_after_new_queued) 그 사이
                     # 경합·업그레이드 전 옛 행을 위해 루프가 마지막으로 되돌린다. 실행 중 자식은 그대로 끝까지 돈다.
+                    # 생략 배치도 미리보기를 실제로 거치는 자식(PreviewRunning·도장 없는 ConfirmPending)이 보이면 되돌린다.
                     self._repos.batches.set_status_if(bid, "Previewing", from_states=("Running",))
                     return
                 slots = batch["max_concurrency"] - busy
                 # 만료된 미리보기는 컨펌하지 않고(슬롯도 차지하지 않는다) stepper 가 Rejected 로 끝내게 둔다.
                 live = [(item, job) for item, job in previewed if not _preview_expired(job, now)]
-                for item, job in live[:max(0, slots)]:
+                confirmed = live[:max(0, slots)]
+                for item, job in confirmed:
                     self._confirm_child(item, job, now)
+                if skip:
+                    # 생략 배치: 도장 찍힌 자식이 슬롯을 먼저 쓰고, 남은 슬롯만큼 Queued 를 바로 만든다(scan 모양).
+                    for item in queued[:max(0, slots - len(confirmed))]:
+                        self._materialize(batch, item)
                 return
             slots = batch["max_concurrency"] - busy
             for item in queued[:max(0, slots)]:
@@ -383,7 +463,7 @@ class BatchOrchestrator:
                 _HELD_ROUND[bid] = rnd
                 self._repos.observability.record_event(
                     component="batch-orchestrator", severity="warning", event_type="batch_auto_confirm_held",
-                    message=(f"batch {bid} round {rnd}: auto-confirm held ({hold}) -- "
+                    message=(f"batch {bid} {_round_label(self._repos, batch)}: auto-confirm held ({hold}) -- "
                              f"enabled by {batch.get('auto_confirm_by')}, waiting for a manual batch confirm")[:500])
             return
         # 확인한 미리보기의 대상 수 합계 -- 사람의 확인과 같은 함수·같은 입력(list_items_detail)이라 감사 행 모양이 같다.
@@ -400,10 +480,66 @@ class BatchOrchestrator:
             _HELD_ROUND.pop(bid, None)
             self._repos.observability.record_event(
                 component="batch-orchestrator", severity="info", event_type="batch_auto_confirmed",
-                message=(f"batch {bid} round {rnd}: auto-confirmed {previewed}/{total} previewed items "
-                         f"(enabled by {batch['auto_confirm_by']})")[:500])
+                message=(f"batch {bid} {_round_label(self._repos, batch)}: auto-confirmed {previewed}/{total} "
+                         f"previewed items (enabled by {batch['auto_confirm_by']})")[:500])
         else:
             self._repos.batches.reopen_if_queued(bid)
+
+    def _enter_running_skipping_preview(self, batch, *, total, queued) -> bool:
+        """미리보기 생략 배치의 Previewing → Running 넘김(모듈 docstring) -- 이 틱이 본 동의(skip_preview_by)에 묶은 저장소 CAS
+        (BatchesRepository.enter_running_skipping_preview: 동의 절 + 감사 batch/skip_preview_run). env 목록이면 그 사실을 넘기고,
+        아니면 SQL 이 지금의 계정 부여(root_granted)를 본다(_auto_confirm 과 같은 분담). 감사 행에 「확인한 미리보기 수」는 없다 --
+        dry-run 이 없어서 실행 전 대상 수를 모른다(실행 뒤 실제 수는 자식의 result_summary·files_count). 반환 = 넘겼나."""
+        bid, by = batch["batch_id"], batch["skip_preview_by"]
+        env_listed = by in frozenset(self._settings.privileged_requesters)
+        if not self._repos.batches.enter_running_skipping_preview(
+                bid, by=by, env_listed=env_listed,
+                summary={"items": total, "queued": queued, "options": batch["options"]}):
+            return False
+        _TRANSITION_LOST.pop(bid, None)
+        _SKIP_HELD_ROUND.pop(bid, None)
+        self._repos.observability.record_event(
+            component="batch-orchestrator", severity="info", event_type="batch_skip_preview_started",
+            message=(f"batch {bid}: preview skipped -- running {queued} queued of {total} items without a preview "
+                     f"(enabled by {by})")[:500])
+        return True
+
+    def _transition_lost_too_often(self, batch) -> bool:
+        """넘김 CAS 0 행을 센다(같은 회차 연속 -- _TRANSITION_LOST). 반환 True = 한도에 닿았다(호출자가 기존 갈래 = 미리보기 경로로
+        물러선다), False = 이번 틱은 그만둔다(다음 틱이 새 스냅숏으로 다시 판정). 첫 0 행은 정보 이벤트, 한도는 경고 이벤트 --
+        배치가 이벤트 없이 Previewing 에 멈추지 않게."""
+        bid = batch["batch_id"]
+        rnd = self._repos.batches.current_round_seq(bid)
+        last_round, count = _TRANSITION_LOST.get(bid, (rnd, 0))
+        count = (count if last_round == rnd else 0) + 1
+        _TRANSITION_LOST[bid] = (rnd, count)
+        if count == 1:
+            self._repos.observability.record_event(
+                component="batch-orchestrator", severity="info", event_type="batch_skip_preview_transition_lost",
+                message=(f"batch {bid} round {rnd}: skip-preview hand-over to Running lost its CAS "
+                         f"(consent or state changed) -- retrying next tick")[:500])
+        if count < _TRANSITION_LOST_LIMIT:
+            return False
+        if count == _TRANSITION_LOST_LIMIT:
+            self._repos.observability.record_event(
+                component="batch-orchestrator", severity="warning", event_type="batch_skip_preview_transition_lost",
+                message=(f"batch {bid} round {rnd}: skip-preview hand-over lost {count} times in a row -- "
+                         f"falling back to the preview path for this round")[:500])
+        return True
+
+    def _note_skip_hold(self, batch, hold) -> None:
+        """미리보기 생략 보류 경고(batch_skip_preview_held) -- 회차(current_round_seq)마다 한 번(_SKIP_HELD_ROUND). 실패분·선택
+        재실행·항목 추가는 회차를 만들지 않으므로 같은 회차 안에서는 다시 남기지 않는다(상세 GET 의 skip_preview_hold 가 화면에 늘
+        말한다)."""
+        bid = batch["batch_id"]
+        rnd = self._repos.batches.current_round_seq(bid)
+        if _SKIP_HELD_ROUND.get(bid) == rnd:
+            return
+        _SKIP_HELD_ROUND[bid] = rnd
+        self._repos.observability.record_event(
+            component="batch-orchestrator", severity="warning", event_type="batch_skip_preview_held",
+            message=(f"batch {bid} round {rnd}: skip-preview held ({hold}) -- enabled by "
+                     f"{batch.get('skip_preview_by')}, items go through the preview")[:500])
 
     def _confirm_child(self, item, job, now):
         # 운영자의 배치 확인이 찍은 도장(BatchesRepository.confirm)이 지금 미리보기와 같은 자식만 실행한다 -- 지문을

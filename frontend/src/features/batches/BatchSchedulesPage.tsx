@@ -15,6 +15,7 @@ import {
 import { storageText } from "../../lib/batchStorage";
 import type { BatchSchedule } from "../../lib/types";
 import { useMe } from "../auth/useAuth";
+import { isSkipPreview } from "./useBatches";
 import { BatchScheduleDialog } from "./BatchScheduleDialog";
 import { BatchScheduleRunsDialog } from "./BatchScheduleRunsDialog";
 import { useBatchSchedules, useDeleteBatchSchedule, useToggleBatchSchedule } from "./useBatchSchedules";
@@ -194,9 +195,10 @@ export function BatchSchedulesPage() {
           <li>정해진 한국시간(KST)에 배치를 <span className="font-medium">「전체 재실행」</span>합니다 — 배치당 스케줄 하나.</li>
           <li>그 시각에 배치가 진행 중이면 그 회차는 건너뛰고 기록합니다(밀린 회차를 몰아서 실행하지 않습니다).</li>
           <li>sync·rm 은 회차마다 미리보기 → 「배치 확인」을 거칩니다(미리보기 후 자동 실행 배치는 자동). 확인 대기 중에는 이후
-            회차도 건너뜁니다.</li>
+            회차도 건너뜁니다. 미리보기 없이 실행 배치는 회차마다 사전 점검 뒤 바로 실행합니다.</li>
           <li>만들거나 켠 관리자가 root 실행 자격을 잃거나, 대상 스토리지의 경로가 바뀌거나 스토리지가 없어지거나, 삭제
-            배치(rm, delete 옵션 sync)의 대상·옵션이 바뀌면 자동으로 일시정지됩니다 — 다시 켤 때 확인합니다.</li>
+            배치(rm, delete 옵션 sync)의 대상·옵션이 바뀌거나, 삭제 배치의 실행 확인 방식(자동 실행·미리보기 생략)을 바꾸면
+            자동으로 일시정지됩니다 — 다시 켤 때 확인합니다.</li>
           {/* 회차 보존(2026-11-16 사용자 결정 「최근 10회차만 누적」) — 보존 수는 서버 keep_rounds(행이 없으면 숫자 없이). */}
           <li>{keepNotice ?? "스케줄이 있는 배치는 최근 회차만 보존하고 오래된 회차의 작업을 자동으로 정리합니다."}
             {" "}항목 수 × 보존 회차가 배치 단위 삭제 상한을 넘으면 경고합니다.</li>
@@ -242,7 +244,11 @@ export function BatchSchedulesPage() {
                       : <Link className="text-accent [overflow-wrap:anywhere]" to={`/admin/batches/${s.batch_id}`}>{label}</Link>}
                     {childWarn !== null && <span role="note" className="block break-keep text-xs text-attn">{childWarn}</span>}
                   </td>
-                  <td className="py-2 pr-2 whitespace-nowrap">{s.batch?.operation ?? "—"}{s.batch?.auto_confirm === true && (
+                  {/* 미리보기 생략 배치(2026-12-09 이식)는 「자동」 대신 「생략」(배치 목록과 같은 칩). */}
+                  <td className="py-2 pr-2 whitespace-nowrap">{s.batch?.operation ?? "—"}{s.batch !== null && isSkipPreview(s.batch) ? (
+                    <span className={`ml-1 text-xs ${s.batch.operation === "rm" ? "text-bad" : "text-accent"}`}
+                          title={s.batch.operation === "rm" ? "미리보기·확인 없이 삭제" : "미리보기·확인 없이 실행"}>생략</span>
+                  ) : s.batch?.auto_confirm === true && (
                     <span className={`ml-1 text-xs ${s.batch.operation === "rm" ? "text-bad" : "text-accent"}`}
                           title={s.batch.operation === "rm" ? "미리보기가 끝나면 「배치 확인」 없이 삭제"
                             : "미리보기가 끝나면 「배치 확인」 없이 실행"}>자동</span>

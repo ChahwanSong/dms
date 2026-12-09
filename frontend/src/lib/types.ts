@@ -236,6 +236,13 @@ export interface DataJob {
   exec_submitted_at?: string | null;
   sched_wait_seconds?: number | null;
   submit_wait_seconds?: number | null;
+  // 미리보기 생략 승인(2026-12-09 ssc 이식, data_jobs.skip_preview_grant): 생략 배치의 자식이 사전 점검 직후 배치 행과 원자적으로 묶여
+  // 미리보기·컨펌 없이 실행으로 간 기록. null/부재 = 승인 없음(보통 흐름·단건). DB 가 신뢰 경계라 화면은 모양을 확인하고 읽는다.
+  skip_preview_grant?: SkipPreviewGrant | null;
+}
+/** 생략 승인 기록 -- 누가(by·env_listed)·언제(at)·어느 배치(batch_id)·어느 회차(round_seq, 생성 회차 0). */
+export interface SkipPreviewGrant {
+  batch_id?: string; by?: string; at?: string; round_seq?: number; env_listed?: boolean;
 }
 export interface ArtifactEntry { phase: string; name: string; size: number; modified_at: number }
 // 목록은 상한(MAX_ENTRIES)이 있어 배열이 아니라 truncated 플래그를 동반한 객체다.
@@ -384,6 +391,15 @@ export interface Batch {
   // 상세 GET 만: 자동 확인이 켜진 진행 중 sync·rm 배치가 지금 확인하면 보류될 사유 코드(null = 곧 자동 실행). 서버가
   // orchestrator 와 같은 술어로 판정한다(batch_orchestrator.auto_confirm_hold).
   auto_confirm_hold?: string | null;
+  // 미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 ssc 이식 -- 「미리보기 후 자동 실행」의 상위 단계, sync·rm 만): 켜져 있으면 자식이
+  // 사전 점검 뒤 미리보기·확인 없이 실행으로 간다(서버 stepper 의 원자 승인). skip_preview_by = 켠 관리자(늘 auto_confirm_by 와 같은
+  // 사람 -- 서버 불변식). 부재(옛 서버·fixture)는 꺼짐으로 읽는다(=== true 로만 켜짐 판정 -- auto_confirm 관례). 서버가 함께 싣는
+  // skip_preview_binding(켤 때의 스토리지 경로)은 화면이 쓰지 않아 타입에 두지 않는다.
+  skip_preview?: boolean;
+  skip_preview_by?: string | null;
+  // 상세 GET 만(Previewing·PreviewReady·Running 에서 계산): 생략이 켜졌는데 지금은 생략하지 않을 사유 코드(null = 생략이 유효).
+  // 서버가 orchestrator·stepper 와 같은 술어(skip_preview.skip_preview_hold)로 판정한다.
+  skip_preview_hold?: string | null;
   // 대상 스토리지(2026-11-16, 목록·summary): 첫 항목(MIN(seq)) payload 에서 서버가 뽑은 값 -- 배치는 스토리지 한 종류(sync 는 한
   // 쌍)라 첫 항목이 배치의 스토리지다. scan/rm 은 storage, sync 는 source_storage·destination_storage. null = 모름(항목 0개·깨진
   // payload·문자열 아님). 옵션(?) = 옛 서버·기존 fixture 호환.
@@ -483,6 +499,8 @@ export interface BatchScheduleBatch {
   // item_count null = 모름(변조된 값) — 0(항목 없음)과 다르다.
   name: string | null; operation: string; status: string; item_count: number | null;
   auto_confirm?: boolean;
+  // 미리보기 생략(2026-12-09 -- 서버 스케줄 요약의 skip_preview, auto_confirm 처럼 bool 만 -- 켠 사람은 싣지 않는다). 부재 = 꺼짐(옛 서버).
+  skip_preview?: boolean;
   options?: Record<string, unknown> | null;
   // 대상 스토리지(첫 항목 payload — 서버가 모양 투영). null = 모름.
   storage?: string | null; source_storage?: string | null; destination_storage?: string | null;

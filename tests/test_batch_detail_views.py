@@ -303,7 +303,10 @@ def test_detail_without_view_is_unchanged_and_all_is_the_same_response(client):
     for key in ("item_total", "status_counts", "first_payload", "executing_count", "direct_tools", "storage"):
         assert key not in body
     assert client.get(f"/api/admin/batches/{bid}?view=all").json() == body
-    assert list(body)[-2:] == ["items", "auto_confirm_hold"]          # 키 순서까지 지금과 같다
+    # 키 순서까지 지금과 같다 -- 2026-12-09 미리보기 생략 이식으로 skip_preview_hold 한 키만 끝에 더해졌다(덧붙이기라 옛 탭은 모른 채
+    # 무시한다; 꺼진 배치는 null).
+    assert list(body)[-3:] == ["items", "auto_confirm_hold", "skip_preview_hold"]
+    assert body["skip_preview_hold"] is None
 
 
 def test_view_all_reads_the_batch_row_before_the_items(client, monkeypatch):

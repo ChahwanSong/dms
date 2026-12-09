@@ -391,3 +391,33 @@ test("?batch= 도 자격이 없으면 창을 열지 않는다(버튼과 같은 �
   await waitFor(() => expect(screen.getByTestId("where")).toHaveTextContent(/^\/admin\/batch-schedules$/));
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+// 미리보기 생략(2026-12-09 dms-k8s 이식): 머리 안내가 생략 배치의 회차·일시정지 조건을 말하고, 작업 칸은 「자동」 대신 「생략」.
+test("미리보기 생략 배치: 작업 칸 「생략」(rm 빨강·「미리보기·확인 없이 삭제」) -- 안내는 회차마다 사전 점검 뒤 바로 실행·실행 확인 방식 변경 일시정지", async () => {
+  serve([sched({ destructive: true, batch: { batch_id: ID1, name: "정리 rm", operation: "rm", status: "Completed",
+                                             item_count: 2, storage: "ceph", auto_confirm: true, skip_preview: true,
+                                             options: { recursive: true } } })]);
+  renderPage();
+  const tr = (await screen.findByRole("link", { name: "정리 rm" })).closest("tr")!;
+  const chip = within(tr).getByTitle("미리보기·확인 없이 삭제");
+  expect(chip).toHaveTextContent("생략");
+  expect(chip).toHaveClass("text-bad");
+  expect(within(tr).queryByText("자동")).toBeNull();
+  expect(screen.getByText(/미리보기 없이 실행 배치는 회차마다 사전 점검 뒤 바로 실행합니다/)).toBeInTheDocument();
+  expect(screen.getByText(/삭제 배치의 실행 확인 방식\(자동 실행·미리보기 생략\)을 바꾸면/)).toBeInTheDocument();
+});
+
+test("미리보기 생략 sync 배치: 작업 칸 「생략」(강조색·「미리보기·확인 없이 실행」) -- 생략이 꺼진 자동 배치는 「자동」 그대로", async () => {
+  serve([sched({ batch: { batch_id: ID1, name: "생략 sync", operation: "sync", status: "Completed", item_count: 1,
+                          auto_confirm: true, skip_preview: true, source_storage: "a", destination_storage: "b" } }),
+         sched({ schedule_id: "s2", batch_id: ID2, batch: { batch_id: ID2, name: "자동 sync", operation: "sync",
+                                                            status: "Completed", item_count: 1, auto_confirm: true,
+                                                            skip_preview: false, source_storage: "a",
+                                                            destination_storage: "b" } })]);
+  renderPage();
+  const tr = (await screen.findByRole("link", { name: "생략 sync" })).closest("tr")!;
+  expect(within(tr).getByTitle("미리보기·확인 없이 실행")).toHaveClass("text-accent");
+  const tr2 = rowOf("자동 sync");
+  expect(within(tr2).getByText("자동")).toBeInTheDocument();
+  expect(within(tr2).queryByText("생략")).toBeNull();
+});

@@ -2,12 +2,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, StrictBool
 from ..batch_orchestrator import auto_confirm_hold, direct_tool_counts, preview_files
 from ..batch_cancel import mark_cancel_reached, record_item_terminal, settle_child
+from ..batch_scheduler import is_destructive, item_storage_names, storage_binding
 from ..domain import (DataJobState, DomainValidationError, Operation, auto_confirmable, build_data_payload,
-                      confirm_gated, validate_batch, validate_batch_controls,
+                      confirm_gated, skip_previewable, validate_batch, validate_batch_controls,
                       validate_batch_options, validate_owner_username)
 from ..execution import ExecutionError
 from ..privileged import privileged_names
-from ..repositories.batches import DELETING
+from ..repositories.batches import DELETING, SETTINGS_CHANGED
+from ..skip_preview import binding_names, skip_preview_hold
 from .auth import Identity, audit_actor, require_admin
 from .cancel import terminate_job
 from .routes_requests import reject_when_maintenance
@@ -57,6 +59,13 @@ class BatchBody(BaseModel):
     # 켜는 순간으로 당겨 받는다 -- 켜면 그 뒤 모든 회차의 삭제를 사람이 다시 보지 않기 때문이다. sync·끈 생성은 이 키를 보지
     # 않는다(실어도 무시).
     acknowledge_irreversible: StrictBool | None = None
+    # 미리보기 생략(2026-12-08 dms-k8s 사용자 요청, 2026-12-09 ssc 이식 -- 옵션, 기본 false): true 면 sync·rm 자식이 사전 점검 뒤
+    # 미리보기·확인 대기를 건너뛰어 실행된다(skip_preview 모듈). 자동 확인의 상위 단계라 auto_confirm 도 true 여야 한다(422
+    # batch_skip_preview_requires_auto_confirm). **명시 true 만**(StrictBool).
+    skip_preview: StrictBool = False
+    # 파괴적 배치(rm·delete 켠 sync -- batch_scheduler.is_destructive)에서 생략을 켤 때의 「미리보기 없이 실행」 동의 -- 명시 true 만
+    # (422 batch_skip_preview_ack_required). 생략을 켜지 않으면 보지 않는다.
+    acknowledge_skip_preview: StrictBool | None = None
 
 
 def _check_auto_confirm_enable(operation: str, acknowledge_irreversible: bool | None) -> None:
@@ -81,6 +90,48 @@ def _auto_confirm_audit(operation: str) -> dict | None:
     """켤 때 감사 행 after 에 덧붙일 사실 -- rm 은 「되돌릴 수 없음」 동의(_check_auto_confirm_enable 이 방금 True 를
     확인했다). sync 는 덧붙일 것이 없다."""
     return {"acknowledged_irreversible": True} if operation == Operation.RM.value else None
+
+
+def _check_skip_preview_enable(operation, options, *, auto_on, ack_irreversible, ack_skip_preview,
+                               auto_owner_changes) -> dict:
+    """미리보기 생략을 **켜는** 요청(생성 skip_preview true, 실행 설정 변경의 꺼짐 → 켜짐)의 검사 -- 켜는 두 라우트가 이 함수
+    하나를 쓴다(2026-12-08 dms-k8s, 2026-12-09 이식). 특권 3중 게이트는 호출자가 먼저 통과했다. 돌려주는 dict = 감사 행 after 에
+    덧붙일 받은 동의.
+      - 자동 확인이 켜진 결과여야 한다(auto_on -- 생략은 자동 확인의 상위 단계): 422 batch_skip_preview_requires_auto_confirm.
+      - 연산이 생략 집합(domain.skip_previewable): 422 skip_preview_sync_rm_only(생성의 scan 은 auto_confirm_sync_only 가 먼저).
+      - rm 은 자동 실행의 주인이 이 사람으로 바뀌는 순간(생성·넘겨받기 -- auto_owner_changes) 「되돌릴 수 없음」 동의:
+        422 batch_rm_auto_confirm_ack_required(자동 확인을 켤 때와 같은 동의 -- 넘겨받는 사람은 아직 동의한 적이 없다).
+      - 파괴적 배치(rm·delete 켠 sync)는 「미리보기 없이 실행」 동의: 422 batch_skip_preview_ack_required. 동의 문구는 새 포탈에만
+        있으므로 서버가 본다(rm 자동 확인 동의와 같은 이유)."""
+    if auto_on is not True:
+        raise HTTPException(status_code=422, detail="batch_skip_preview_requires_auto_confirm")
+    if not skip_previewable(operation):
+        raise HTTPException(status_code=422, detail="skip_preview_sync_rm_only")
+    extra = {}
+    if operation == Operation.RM.value and auto_owner_changes:
+        if ack_irreversible is not True:
+            raise HTTPException(status_code=422, detail="batch_rm_auto_confirm_ack_required")
+        extra["acknowledged_irreversible"] = True
+    if is_destructive(operation, options):
+        if ack_skip_preview is not True:
+            raise HTTPException(status_code=422, detail="batch_skip_preview_ack_required")
+        extra["acknowledged_skip_preview"] = True
+    return extra
+
+
+def _skip_preview_binding(repos, items) -> dict:
+    """(ssc 고유, 이식 설계 §2-7) 생략을 켜는 순간의 스토리지 경로 바인딩 = batch_scheduler.storage_binding(items -- [{"payload":
+    dict}]) -- 생략 칸과 같은 쓰기에 batches.skip_preview_binding 으로 찍는다. auto_confirm_hold 가 생략 배치의 확인·건너뛰기 직전에
+    지금 경로와 대조한다(공유 토큰도 종단 배치의 스토리지 경로를 바꿀 수 있다 -- 동의한 사람이 본 적 없는 절대 경로를 미리보기 없이
+    root 로 쓰지 않게). 항목이 가리키는 스토리지 행이 없으면 묶을 경로가 없다 -- 422 storage_missing(스케줄 무장과 같은 이유: 같은
+    이름으로 다시 만든 경로를 그대로 믿게 된다). 항목이 하나도 없으면(삭제로 비운 배치) 묶을 것이 없다 -- 422 empty_batch(빈
+    바인딩은 hold 가 늘 보류로 읽으므로 켜 두는 것이 거짓 설정이다)."""
+    binding = storage_binding(repos, items)
+    if not binding:
+        raise HTTPException(status_code=422, detail="empty_batch")
+    if any(path is None for path in binding.values()):
+        raise HTTPException(status_code=422, detail="storage_missing")
+    return binding
 
 
 def _require_batch_privilege(request: Request, identity: Identity) -> None:
@@ -126,6 +177,17 @@ def create_batch(body: BatchBody, request: Request, identity: Identity = Depends
         raise HTTPException(status_code=422, detail=getattr(e, "reason_code", "invalid_batch"))
     if body.auto_confirm:
         _check_auto_confirm_enable(body.operation, body.acknowledge_irreversible)
+    skip_audit = skip_binding = None
+    if body.skip_preview:
+        # 생성은 늘 자동 실행의 주인이 생기는 순간이다(auto_owner_changes) -- rm 의 「되돌릴 수 없음」 동의는 위 자동 확인 검사가
+        # 이미 봤다(같은 키). 감사 행에는 파괴 여부와 받은 동의만 -- 받지 않은 동의를 지어 쓰지 않는다.
+        acks = _check_skip_preview_enable(body.operation, body.options, auto_on=body.auto_confirm,
+                                          ack_irreversible=body.acknowledge_irreversible,
+                                          ack_skip_preview=body.acknowledge_skip_preview, auto_owner_changes=True)
+        skip_audit = {"destructive": is_destructive(body.operation, body.options)}
+        if acks.get("acknowledged_skip_preview") is True:
+            skip_audit["acknowledged_skip_preview"] = True
+        skip_binding = _skip_preview_binding(request.app.state.repos, [{"payload": p} for p in body.items])
     status = "Previewing" if confirm_gated(body.operation) else "Running"
     bid = request.app.state.repos.batches.create(
         operation=body.operation, requester_id=identity.actor, actor=identity.actor,
@@ -139,7 +201,11 @@ def create_batch(body: BatchBody, request: Request, identity: Identity = Depends
         # 자동 확인은 켠 사람으로 남긴다 -- 확인 직전 그 사람의 자격을 다시 본다(batch_orchestrator.auto_confirm_hold).
         # 이 줄에 오기 전에 특권 3중 게이트(세션 포함)를 통과했다. 켰으면 같은 트랜잭션에 감사 행(auto_confirm_on, rm 은 동의).
         auto_confirm_by=identity.actor if body.auto_confirm else None,
-        auto_confirm_audit=_auto_confirm_audit(body.operation) if body.auto_confirm else None)
+        auto_confirm_audit=_auto_confirm_audit(body.operation) if body.auto_confirm else None,
+        # 미리보기 생략은 자동 확인과 같은 사람(불변식). 생성 상태는 바꾸지 않는다(Previewing -- orchestrator 가 생략 hold 를 보고
+        # 넘긴다). 켰으면 같은 트랜잭션에 감사 행(skip_preview_on)과 그 순간의 스토리지 경로(ssc).
+        skip_preview_by=identity.actor if body.skip_preview else None,
+        skip_preview_binding=skip_binding, skip_preview_audit=skip_audit)
     return {"batch_id": bid, "status": status}
 
 
@@ -221,6 +287,10 @@ class BatchExecutionBody(BaseModel):
     # rm 배치의 꺼짐 → 켜짐에만 필요한 「되돌릴 수 없음」 동의(BatchBody 와 같은 계약 -- 명시 true 만). 끄기·이미 켜짐·sync 는
     # 보지 않는다.
     acknowledge_irreversible: StrictBool | None = None
+    # 미리보기 생략 켜기·끄기(2026-12-09 dms-k8s 이식). null 은 뜻이 없어 422. 이미 유효하게 켜져 있으면 변경 없음(_skip_preview_change).
+    skip_preview: StrictBool | None = None
+    # 파괴적 배치의 생략 꺼짐 → 켜짐, 또는 생략 배치를 파괴적으로 바꾸는 옵션 변경에 필요한 「미리보기 없이 실행」 동의(명시 true 만).
+    acknowledge_skip_preview: StrictBool | None = None
 
 
 @router.patch("/api/admin/batches/{batch_id}/execution")
@@ -236,7 +306,9 @@ def patch_batch_execution(batch_id: str, body: BatchExecutionBody, request: Requ
     바꾸는 것이 동선이다. 바꿀 수 없는 것: 실행 신원(owner_username)·연산·항목(항목은 항목 편집 라우트 몫).
     자동 확인(auto_confirm -- sync 2026-10-11, rm 2026-10-21)도 여기서 켜고 끈다 -- 켜기는 이 특권 게이트를 통과한 관리자만
     (켠 사람으로 남는다, rm 은 「되돌릴 수 없음」 동의까지 -- 감사 행 after 에 남는다), 진행 중에 끄기만은
-    :auto-confirm-off(어느 상태에서나).
+    :auto-confirm-off(어느 상태에서나). 미리보기 생략(skip_preview, 2026-12-09 dms-k8s 이식)도 여기서 켜고 끈다(_skip_preview_change
+    -- 켤 때 자동 실행의 주인도 이 사람으로, ssc 는 그 순간의 스토리지 경로도 찍는다), 진행 중 끄기는 :skip-preview-off. 쓰기는
+    읽은 자동 실행·생략 소유와 옵션을 다시 대조한다(expect -- 그사이 바뀌었으면 409 batch_settings_changed).
 
     특권: 생성과 같은 3중 게이트(_require_batch_privilege). 검증: 생성과 같은 규칙(validate_batch_controls +
     validate_batch_options -- rm 은 recursive 동의까지) -- 옛 규칙의 옵션(이름 chown 등)이 남은 배치도 여기서 고치면
@@ -261,6 +333,8 @@ def patch_batch_execution(batch_id: str, body: BatchExecutionBody, request: Requ
         turning_on = sent["auto_confirm"] is True and b["auto_confirm"] is not True
         if turning_on:
             _check_auto_confirm_enable(b["operation"], body.acknowledge_irreversible)
+    if "skip_preview" in sent and sent["skip_preview"] is None:
+        raise HTTPException(status_code=422, detail="invalid_option")
     merged = {k: (sent[k] if k in sent else b[k]) for k in _EXECUTION_SETTINGS}
     try:
         # 보내지 않은 키도 DB 값으로 다시 검증한다(DB 가 신뢰 경계) -- 결과로 남을 설정 전체가 지금 규칙에 맞아야 한다.
@@ -274,12 +348,75 @@ def patch_batch_execution(batch_id: str, body: BatchExecutionBody, request: Requ
     if "auto_confirm" in sent and sent["auto_confirm"] != b["auto_confirm"]:
         # 켜면 켠 사람(특권 게이트를 통과한 이 세션 관리자 -- 확인 직전 이 사람의 자격을 다시 본다), 끄면 NULL.
         changed["auto_confirm_by"] = identity.actor if sent["auto_confirm"] else None
-    if changed and not repo.update_execution_settings(
-            batch_id, changed, before={k: b[k] for k in changed}, actor=identity.actor,
-            audit_extra=_auto_confirm_audit(b["operation"]) if turning_on else None):
+    audit_extra = dict(_auto_confirm_audit(b["operation"]) or {}) if turning_on else {}
+    audit_extra.update(_skip_preview_change(request.app.state.repos, b, sent, body, merged_options=merged["options"],
+                                            actor=identity.actor, changed=changed))
+    if not changed:
+        return repo.get(batch_id)
+    # expect: 위 판정(켜기 검사·동의·파괴적 전환)이 기댄 칸을 쓰기 트랜잭션에서 다시 대조한다 -- 겹친 브레이크·다른 PATCH 가
+    # 그사이 바꿨으면 아무것도 쓰지 않는다(409 batch_settings_changed, repo docstring).
+    result = repo.update_execution_settings(
+        batch_id, changed, before={k: b.get(k) for k in changed}, actor=identity.actor,
+        audit_extra=audit_extra or None,
+        expect={k: b.get(k) for k in ("auto_confirm_by", "skip_preview_by", "options")})
+    if result == SETTINGS_CHANGED:
+        raise HTTPException(status_code=409, detail="batch_settings_changed")
+    if result is not True:
         # 위에서 종단을 봤는데 가드가 0 행 = 그 사이 재실행이 시작됐다(또는 동시 삭제의 극소 창).
         raise HTTPException(status_code=409, detail="batch_settings_locked")
     return repo.get(batch_id)
+
+
+def _skip_preview_change(repos, b, sent, body, *, merged_options, actor, changed) -> dict:
+    """실행 설정 변경의 미리보기 생략 몫(2026-12-08 dms-k8s, 55f72f3e 리뷰 후속, 2026-12-09 이식) -- changed 를 고치고 감사 행 after
+    에 덧붙일 받은 동의를 돌려준다.
+
+    「켜진 생략」 = **지금 유효한** 생략(skip_preview_by == auto_confirm_by). skip_preview_by 만 남은 낡은 행(롤링 배포 중 옛 파드의
+    자동 확인 끄기·겹친 PATCH·변조)을 켜짐으로 보면, 같은 사람이 자동 실행만 다시 켜는 요청이 생략 동의·감사 없이 rm·delete sync 의
+    생략을 되살린다 -- 그래서 낡은 칸은 꺼짐으로 다루고, 본문이 생략을 켜지 않으면 그 칸을 지운다(감사 before·after 에 남는다).
+      - 생략 true 인데 결과 자동 실행이 꺼짐: 422 batch_skip_preview_requires_auto_confirm(모순).
+      - 꺼짐(낡은 칸 포함) → 켜짐: _check_skip_preview_enable(동의) + 두 칸 모두 이 사람(넘겨받기면 rm 은 「되돌릴 수 없음」 동의도).
+      - 켜짐 → 꺼짐(skip_preview false 또는 자동 실행 끄기): 생략 칸 NULL(자동 실행 끄기는 위에서 이미 넣었다).
+      - 켜진 채 옵션이 비파괴 → 파괴적(sync delete): 「미리보기 없이」 동의를 다시 받는다(그때 동의한 것은 비파괴 배치였다).
+    (ssc 고유) 생략 칸을 쓰는 모든 갈래가 경로 바인딩도 같이 쓴다 -- 켜면 그 순간의 경로(_skip_preview_binding), 지우면 NULL
+    (이미 NULL 이면 changed 에 넣지 않는다 -- 거짓 변경 기록 없음). 이미 켜진 생략에 true 를 다시 보내면 다시 묶지 않는다(다시
+    묶으려면 끄고 켠다)."""
+    auto_result = sent["auto_confirm"] if "auto_confirm" in sent else b["auto_confirm"]
+    skip_by = b.get("skip_preview_by")
+    skip_now = skip_by is not None and b.get("auto_confirm_by") == skip_by
+    stale = skip_by is not None and not skip_now
+    want = sent.get("skip_preview")
+    if want is True and auto_result is not True:
+        raise HTTPException(status_code=422, detail="batch_skip_preview_requires_auto_confirm")
+    op = b["operation"]
+
+    def clear():
+        changed["skip_preview_by"] = None
+        if b.get("skip_preview_binding") is not None:
+            changed["skip_preview_binding"] = None
+        return {}
+
+    if stale and want is not True:
+        return clear()
+    if want is True and not skip_now:
+        owner_changes = b.get("auto_confirm_by") != actor
+        extra = _check_skip_preview_enable(op, merged_options, auto_on=auto_result,
+                                           ack_irreversible=body.acknowledge_irreversible,
+                                           ack_skip_preview=body.acknowledge_skip_preview,
+                                           auto_owner_changes=owner_changes)
+        binding = _skip_preview_binding(repos, repos.batches.list_items(b["batch_id"]))
+        changed["skip_preview_by"] = actor
+        changed["skip_preview_binding"] = binding
+        if owner_changes:
+            changed["auto_confirm_by"] = actor
+        return extra
+    if skip_now and (want is False or auto_result is not True):
+        return clear()
+    if skip_now and not is_destructive(op, b["options"]) and is_destructive(op, merged_options):
+        if body.acknowledge_skip_preview is not True:
+            raise HTTPException(status_code=422, detail="batch_skip_preview_ack_required")
+        return {"acknowledged_skip_preview": True}
+    return {}
 
 
 @router.delete("/api/admin/batches/{batch_id}")
@@ -329,6 +466,19 @@ def _auto_confirm_hold_for(request, b):
     「곧 자동 실행」과 「보류 — 직접 확인 필요」를 실제 동작대로 말한다. 꺼졌거나 끝난 배치는 null(판정할 확인이 없다)."""
     return (auto_confirm_hold(request.app.state.repos, request.app.state.settings, b)
             if b["auto_confirm"] and b["status"] in _PREVIEW_STATES else None)
+
+
+# 미리보기 생략 판정이 화면에 뜻을 갖는 상태(2026-12-09 dms-k8s 이식): 넘김(Previewing)·확인 대기(PreviewReady -- 생략이 보류돼
+# 미리보기로 물러선 회차)·Running(새 Queued 항목의 넘김·자식 승인). 종단·취소 중은 판정할 다음 자식이 없다.
+_SKIP_HOLD_STATES = ("Previewing", "PreviewReady", "Running")
+
+
+def _skip_preview_hold_for(request, b):
+    """생략 칸이 있는 진행 중 배치가 지금 미리보기를 건너뛰면 보류될 사유(없으면 null) -- orchestrator·stepper 와 같은 술어
+    (skip_preview.skip_preview_hold)라 화면이 「미리보기 없이 실행」과 「보류 — 미리보기를 거침」을 실제 동작대로 말한다. 칸이 없거나
+    끝난 배치는 null(skip_preview_off 는 화면에 나오지 않는다)."""
+    return (skip_preview_hold(request.app.state.repos, request.app.state.settings, b)
+            if b["skip_preview"] and b["status"] in _SKIP_HOLD_STATES else None)
 
 
 def _item_matches(head, q, status) -> bool:
@@ -395,6 +545,7 @@ def get_batch(batch_id: str, request: Request,
                           for it in repo.list_items(batch_id)]}
     if view == "summary":
         b["auto_confirm_hold"] = _auto_confirm_hold_for(request, b)
+        b["skip_preview_hold"] = _skip_preview_hold_for(request, b)
         b.update(repo.item_overview(batch_id))
         b["executing_count"] = (repo.count_executing_items(batch_id)
                                 if confirm_gated(b["operation"]) and b["status"] in _PREVIEW_STATES else None)
@@ -406,6 +557,7 @@ def get_batch(batch_id: str, request: Request,
     # list_items 와 분리돼 있다(repo docstring 참고).
     b["items"] = repo.list_items_detail(batch_id)
     b["auto_confirm_hold"] = _auto_confirm_hold_for(request, b)
+    b["skip_preview_hold"] = _skip_preview_hold_for(request, b)
     return b
 
 
@@ -417,14 +569,31 @@ def disable_batch_auto_confirm(batch_id: str, request: Request,
     require_admin 그대로다(항목 삭제·취소와 같은 블록 주석의 규칙). 유지보수 중에도 받는다 -- 취소처럼 멈추는 쪽의
     동작이다. 이미 꺼져 있으면 아무것도 쓰지 않고 지금 배치를 돌려준다(멱등). 이미 확인된 회차(Running)는 되돌리지
     않는다 -- 다음 확인(항목 추가·재실행 뒤)부터 사람이 한다. 삭제 중(묘비) 배치는 409 batch_deleting -- 다시 확인할 일이 없고
-    (되살릴 수 없다), 쓰면 사라질 배치에 감사 행만 남는다(_reject_frozen docstring 목록과 맞춘다)."""
+    (되살릴 수 없다), 쓰면 사라질 배치에 감사 행만 남는다(_reject_frozen docstring 목록과 맞춘다). 미리보기 생략(2026-12-09
+    dms-k8s 이식)도 함께 끈다(생략은 자동 확인의 상위 단계 -- 결과는 「직접 확인」, ssc 는 경로 바인딩도). 라우트가 읽은 뒤 묘비가
+    서는 경합은 저장소 원자 가드가 sentinel DELETING 으로 접는다(같은 409). 취소 중(Cancelling)은 브레이크라 받는다."""
     repo = request.app.state.repos.batches
-    cur = repo.get(batch_id)
-    if cur is None:
-        raise HTTPException(status_code=404, detail="batch_not_found")
-    if cur["status"] == DELETING:
+    _reject_frozen(_get_batch_or_404(request, batch_id), cancelling=False)
+    if repo.disable_auto_confirm(batch_id, actor=identity.actor) == DELETING:
         raise HTTPException(status_code=409, detail="batch_deleting")
-    repo.disable_auto_confirm(batch_id, actor=identity.actor)
+    b = repo.get(batch_id)
+    if b is None:
+        raise HTTPException(status_code=404, detail="batch_not_found")
+    return b
+
+
+@router.post("/api/admin/batches/{batch_id}:skip-preview-off")
+def disable_batch_skip_preview(batch_id: str, request: Request,
+                               identity: Identity = Depends(require_admin)):
+    """미리보기 생략 끄기(2026-12-08 dms-k8s, 2026-12-09 이식) -- 어느 상태에서나. 결과는 「미리보기 후 자동 실행」이다(자동 확인은
+    그대로 -- 모두 끄려면 :auto-confirm-off). 실행을 줄이기만 하므로 require_admin(공유 토큰도 끌 수 있다 -- 감사 actor 는
+    audit_actor 로 출처를 남긴다), 유지보수 중에도 받는다. 이미 꺼져 있으면 쓰지 않고 지금 배치(멱등). 자동 확인 칸 없이 생략 칸만
+    남은 행(변조·옛 행 -- 보류 skip_preview_without_auto_confirm)도 이 라우트가 지운다. ssc 는 경로 바인딩도 같은 UPDATE 에서
+    지운다. 감사 batch/skip_preview_off. 묘비(Deleting)만 409 batch_deleting(라우트가 읽은 뒤 서면 저장소 원자 가드가 같은 사유)."""
+    repo = request.app.state.repos.batches
+    _reject_frozen(_get_batch_or_404(request, batch_id), cancelling=False)
+    if repo.disable_skip_preview(batch_id, actor=audit_actor(identity)) == DELETING:
+        raise HTTPException(status_code=409, detail="batch_deleting")
     b = repo.get(batch_id)
     if b is None:
         raise HTTPException(status_code=404, detail="batch_not_found")
@@ -454,10 +623,14 @@ def disable_batch_auto_confirm(batch_id: str, request: Request,
 # 겹이다: ① 라우트의 Previewing 복귀(새 Queued 커밋 **뒤** CAS), ② orchestrator 의 PreviewReady 전이는 Queued 가
 # 없을 때만(mark_preview_ready), Running 확인 게이트 배치에 Queued 가 보이면 materialize 대신 Previewing 복귀, ③ 확인
 # 자체도 Queued 가 있으면 0 행(BatchesRepository.confirm).
+# 예외(2026-12-08 dms-k8s 미리보기 생략, 2026-12-09 ssc 이식): 생략이 유효한 Running 배치는 Running 을 유지하고, 항목 쓰기와 같은
+# 트랜잭션에 감사 batch/skip_preview_items_queued(actor = 그 사람)를 남긴다 -- 새 자식은 stepper 의 원자 승인을 받아 실행되고, 승인이
+# 어긋나면 미리보기로 물러선다(_reopen_after_new_queued docstring).
 
 _TERMINAL_BATCH = ("Completed", "Cancelled")
 # patch_batch_execution 이 바꿀 수 있는 키 = repositories.batches._SETTINGS_COLUMNS 의 거울(repo 가 밖의 키를 거부).
-# 예외 하나: 본문 auto_confirm(bool)은 열 auto_confirm_by(켠 사람 | NULL)로 바꿔 넘긴다 -- 그래서 여기 없다.
+# 예외 둘: 본문 auto_confirm(bool)은 열 auto_confirm_by(켠 사람 | NULL)로, skip_preview(bool, 2026-12-09)는 skip_preview_by(+ ssc 의
+# skip_preview_binding)로 바꿔 넘긴다 -- 그래서 여기 없다.
 _EXECUTION_SETTINGS = ("max_concurrency", "priority", "node_count", "procs_per_node", "options")
 # repositories.batches._ACTIVE 의 거울: orchestrator 가 실제로 굴리는 상태
 # (list_active). PreviewReady 는 여기 없다 — 확인 대기는 루프 밖이다.
@@ -477,16 +650,25 @@ def _reject_frozen(b, *, cancelling: bool = True) -> None:
       굴리지 않는 상태라 그 항목은 영영 돌지 않고, 배치도 Cancelled 로 넘어가지 못한다(남은 Queued). 취소가 끝난(Cancelled) 뒤에는
       종전대로 재활성화가 된다. 그 사이 경합으로 끼어든 Queued 는 컨트롤러 그물이 다시 막는다. cancelling=False 면 보지 않는다.
     - 삭제 중(Deleting, 2026-11-19 -- 백그라운드 배치 단위 삭제의 묘비): 모든 변경(항목 추가·수정·삭제·교체·재실행·메타·실행
-      설정·자동 확인·rescan·기록 삭제)이 409 batch_deleting -- 되돌릴 수 없는 삭제가 진행 중이다(끝나면 배치가 사라진다). 라우트가
-      읽은 뒤 묘비가 서는 경합은 저장소 원자 가드(sentinel DELETING·0행)가 같은 사유로 접는다."""
+      설정·자동 확인·미리보기 생략(브레이크 둘 포함)·rescan·기록 삭제)이 409 batch_deleting -- 되돌릴 수 없는 삭제가 진행
+      중이다(끝나면 배치가 사라진다). 라우트가 읽은 뒤 묘비가 서는 경합은 저장소 원자 가드(sentinel DELETING·0행)가 같은 사유로
+      접는다."""
     if b["status"] == DELETING:
         raise HTTPException(status_code=409, detail="batch_deleting")
     if cancelling and b["status"] == "Cancelling":
         raise HTTPException(status_code=409, detail="batch_cancelling")
 
 
-def _reopen_after_new_queued(repo, batch, *, reactivate: bool = True) -> str:
+def _reopen_after_new_queued(request, batch, *, reactivate: bool = True) -> str:
     """Queued 항목을 새로 만든 변경(추가·수정·재실행)이 **커밋된 뒤** 배치 상태를 맞추고, 지금 상태를 돌려준다.
+
+    미리보기 생략 배치(2026-12-08 dms-k8s, 2026-12-09 ssc 이식 -- skip_preview 모듈)는 예외 하나: 지금 배치 행으로 판정한 생략이
+    유효하면(skip_preview_hold None -- ssc 는 경로 바인딩·배치 요청자 자격까지) **Running 을 유지한다**(PreviewReady·종단만 Previewing
+    으로 -- orchestrator 가 넘긴다). 기존처럼 Previewing 으로 되돌리면 orchestrator 가 다시 넘길 때까지(≤ 한 틱) Preflight 를 마친
+    자식이 「배치 Running 아님」으로 미리보기로 물러서고, 그 자식이 도장 없는 ConfirmPending 이 되면 넘김이 막혀 그 회차의 남은 항목
+    전부가 미리보기 경로로 내려앉는다(항목 하나 추가가 진행 중 회차 전체의 생략을 무른다). 「누가 무엇을 넣었나」는 항목 쓰기와 같은
+    트랜잭션의 감사 batch/skip_preview_items_queued 가 남긴다(라우트가 queued_audit_actor 를 넘긴다 --
+    BatchesRepository._audit_skip_preview_queued). 생략이 보류·꺼짐이면 아래 기존 규칙 그대로다.
 
     scan: 확인 단계가 없다 -- 종단이면 Running(재활성화), 활성이면 무접촉(도는 루프가 Queued 를 집는다).
     sync·rm(확인 게이트 -- domain.confirm_gated): Previewing 으로(종단·PreviewReady·Running 모두) -- 새 항목은
@@ -503,7 +685,9 @@ def _reopen_after_new_queued(repo, batch, *, reactivate: bool = True) -> str:
     - 읽을 때 활성(또는 PreviewReady)이었으면 Completed 도 되살린다 -- 새 항목 커밋 전 스냅샷으로 orchestrator 가
       완료시켰으면 새 항목이 종단 배치에 갇힌다. Cancelled 는 되살리지 않는다(그 사이 취소는 운영자 의도).
     - sync·rm 은 Running·PreviewReady 를 늘 포함한다: 그 사이 확인(PreviewReady→Running)이나 orchestrator 의
-      PreviewReady 전이가 끼어도 새 항목은 다시 확인받는다."""
+      PreviewReady 전이가 끼어도 새 항목은 다시 확인받는다(생략이 유효한 배치의 Running 은 위 예외)."""
+    repos = request.app.state.repos
+    repo = repos.batches
     observed = batch["status"]
     if observed in _TERMINAL_BATCH:
         if not reactivate:
@@ -514,7 +698,12 @@ def _reopen_after_new_queued(repo, batch, *, reactivate: bool = True) -> str:
     if not confirm_gated(batch["operation"]):
         repo.set_status_if(batch["batch_id"], "Running", from_states=revive)
     else:
-        repo.set_status_if(batch["batch_id"], "Previewing", from_states=("Running", "PreviewReady") + revive)
+        # 판정은 커밋 뒤 다시 읽은 행으로 한다(앞에서 읽은 batch 이후 브레이크·자격 변경이 끼었을 수 있다).
+        now_b = repo.get(batch["batch_id"])
+        if now_b is not None and skip_preview_hold(repos, request.app.state.settings, now_b) is None:
+            repo.set_status_if(batch["batch_id"], "Previewing", from_states=("PreviewReady",) + revive)
+        else:
+            repo.set_status_if(batch["batch_id"], "Previewing", from_states=("Running", "PreviewReady") + revive)
     fresh = repo.get(batch["batch_id"])
     return observed if fresh is None else fresh["status"]
 
@@ -531,6 +720,7 @@ def _item_validator(new_item, *, replace_seq=None):
     def check(batch, items):
         prospective = [it["payload"] for it in items if it["seq"] != replace_seq]
         prospective.append(new_item)
+        _check_skip_preview_storages(batch, prospective)
         try:
             build_data_payload(batch["operation"], options=batch["options"], **new_item)
             validate_batch(batch["operation"], batch["max_concurrency"], prospective)
@@ -542,6 +732,7 @@ def _item_validator(new_item, *, replace_seq=None):
 def _items_validator(new_items):
     """항목 전체 교체(replace_batch_items)의 검증 콜백 -- 생성과 같은 두 겹을 잠근 배치 행(연산·옵션·동시 실행 상한)으로."""
     def check(batch, _current):
+        _check_skip_preview_storages(batch, new_items)
         try:
             validate_batch(batch["operation"], batch["max_concurrency"], new_items)
             for item in new_items:
@@ -549,6 +740,21 @@ def _items_validator(new_items):
         except TypeError as e:
             raise DomainValidationError("invalid_batch", str(e)) from e
     return check
+
+
+def _check_skip_preview_storages(batch, payloads) -> None:
+    """(ssc 고유, 이식 설계 §2-7) 미리보기 생략 칸이 있는 배치의 항목 편집(추가·수정·교체) 뒤 목록이 가리키는 스토리지가 켤 때 묶은
+    이름(skip_preview_binding) 안에 있어야 한다 -- 아니면 DomainValidationError("batch_skip_preview_storage_mismatch") → 422. 잠근
+    배치 행(검증 콜백의 batch)으로 같은 트랜잭션에서 본다. 그래서 auto_confirm_hold 는 이름을 다시 세지 않고 묶은 경로만 대조한다
+    (API 경로로는 「생략 켜짐 ⇒ 모든 항목 스토리지 ∈ 바인딩」). 깨진 바인딩은 빈 집합이라 어떤 항목도 받지 않는다(fail-closed).
+    같은 이름의 교체는 통과한다 -- 그 스토리지의 경로가 바뀌었다면 hold 가 잡는다(교체가 다시 묶지 않는다). 동질성 검사
+    (validate_batch)보다 먼저 본다: 바인딩 밖 항목을 섞는 편집이 「스토리지 섞임」이 아니라 이 사유로 거부돼야 화면이 「생략을 끄고
+    다시 켜라」를 말할 수 있다. 생략 칸이 없는 배치는 이 규칙 밖."""
+    if batch.get("skip_preview_by") is None:
+        return
+    names = item_storage_names([{"payload": p} for p in payloads])
+    if not set(names) <= binding_names(batch):
+        raise DomainValidationError("batch_skip_preview_storage_mismatch")
 
 
 def _reject_stale_options(batch) -> None:
@@ -578,7 +784,8 @@ def update_batch_item(batch_id: str, seq: int, body: dict, request: Request,
     try:
         # 검증은 저장소 트랜잭션 안, 배치 잠금 뒤의 목록으로(_item_validator docstring).
         updated = repo.update_item_payload(batch_id, seq, body, only_queued=only_queued,
-                                           validate=_item_validator(body, replace_seq=seq))
+                                           validate=_item_validator(body, replace_seq=seq),
+                                           queued_audit_actor=audit_actor(identity))
     except DomainValidationError as e:
         raise HTTPException(status_code=422, detail=e.reason_code)
     if updated == DELETING:
@@ -589,7 +796,7 @@ def update_batch_item(batch_id: str, seq: int, body: dict, request: Request,
         raise HTTPException(status_code=409, detail="batch_item_not_editable")
     # 활성·확인 대기 sync·rm 배치에서 바꾼 Queued 항목은 새 경로다 -- 미리보기를 다시 확인받는다(블록 주석).
     # 종단 배치의 수정은 재실행이 아니므로(재실행 라우트 몫) 상태를 건드리지 않는다(reactivate=False).
-    _reopen_after_new_queued(repo, b, reactivate=False)
+    _reopen_after_new_queued(request, b, reactivate=False)
     return repo.get_item(batch_id, seq)
 
 
@@ -665,7 +872,7 @@ def add_batch_item(batch_id: str, body: dict, request: Request,
     _reject_frozen(b)
     try:
         # 검증은 저장소 트랜잭션 안, 배치 잠금 뒤의 목록으로(_item_validator docstring).
-        seq = repo.add_item(batch_id, body, validate=_item_validator(body))
+        seq = repo.add_item(batch_id, body, validate=_item_validator(body), queued_audit_actor=audit_actor(identity))
     except DomainValidationError as e:
         raise HTTPException(status_code=422, detail=e.reason_code)
     if seq == DELETING:
@@ -675,8 +882,9 @@ def add_batch_item(batch_id: str, body: dict, request: Request,
         raise HTTPException(status_code=404, detail="batch_not_found")
     # 종단 배치에 추가 = 재활성화. 기존 종단 항목은 무접촉이라 orchestrator 는 신규 Queued 항목만 materialize
     # 한다(_drive 는 종단 항목을 건너뛴다 — 재실행이 아니라 증분 실행). scan 활성 배치는 상태 그대로(도는 루프가
-    # 집는다). sync·rm 은 Running·PreviewReady 여도 Previewing 으로 -- 새 경로의 미리보기를 다시 확인받는다.
-    return {"seq": seq, "status": _reopen_after_new_queued(repo, b)}
+    # 집는다). sync·rm 은 Running·PreviewReady 여도 Previewing 으로 -- 새 경로의 미리보기를 다시 확인받는다(미리보기 생략이
+    # 유효한 Running 배치는 예외 -- _reopen_after_new_queued docstring).
+    return {"seq": seq, "status": _reopen_after_new_queued(request, b)}
 
 
 class RerunItemsBody(BaseModel):
@@ -738,7 +946,7 @@ def rerun_batch_items(batch_id: str, body: RerunItemsBody, request: Request,
             skipped.append({"seq": seq, "reason": _SKIP_NOT_RERUNNABLE})
         else:
             candidates.append(seq)
-    requeued = repo.reset_items_to_queued(batch_id, candidates)
+    requeued = repo.reset_items_to_queued(batch_id, candidates, queued_audit_actor=audit_actor(identity))
     if requeued == DELETING:
         raise HTTPException(status_code=409, detail="batch_deleting")       # 읽은 뒤 묘비가 섰다(원자 가드)
     # 위 스냅샷에선 종단이었는데 UPDATE 가 못 잡은 항목 = 그 사이 상태가 바뀐
@@ -749,7 +957,7 @@ def rerun_batch_items(batch_id: str, body: RerunItemsBody, request: Request,
                                     for s in lost], key=lambda d: d["seq"])
     status = b["status"]
     if len(requeued) > 0:
-        status = _reopen_after_new_queued(repo, b)
+        status = _reopen_after_new_queued(request, b)
     return {"requeued": len(requeued), "skipped": skipped, "status": status}
 
 
@@ -828,7 +1036,7 @@ def rerun_failed(batch_id: str, request: Request, identity: Identity = Depends(r
         raise HTTPException(status_code=404, detail="batch_not_found")
     _reject_frozen(b)
     _reject_stale_options(b)
-    n = repo.reset_failed_items(batch_id)
+    n = repo.reset_failed_items(batch_id, queued_audit_actor=audit_actor(identity))
     if n == DELETING:
         raise HTTPException(status_code=409, detail="batch_deleting")       # 읽은 뒤 묘비가 섰다(원자 가드)
     if n == 0:
@@ -836,7 +1044,7 @@ def rerun_failed(batch_id: str, request: Request, identity: Identity = Depends(r
     # 상태 분기는 items:rerun 과 같다(_reopen_after_new_queued): scan 은 활성이 아니면 Running, sync·rm 은 언제나
     # Previewing. 2026-10-02 에 "종단이면 sync→Previewing" 을 고쳤고(예전엔 무조건 Running 이라 실패분이 확인 없이
     # 자동 컨펌됐다), 2026-10-07 에 Running 중 재실행도 같은 이유로 Previewing 으로 되돌린다.
-    return {"status": _reopen_after_new_queued(repo, b), "requeued": n}
+    return {"status": _reopen_after_new_queued(request, b), "requeued": n}
 
 
 @router.post("/api/admin/batches/{batch_id}:rescan")

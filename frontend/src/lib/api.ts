@@ -230,6 +230,22 @@ export const REASON_MESSAGES: Record<string, string> = {
   auto_confirm_not_privileged: "자동 실행을 켠 관리자가 지금 특권 실행 목록에 없어 자동 실행이 보류됐습니다 — 미리보기를 보고 「배치 확인」을 눌러 주세요",
   auto_confirm_not_admin: "자동 실행을 켠 계정이 지금 관리자가 아니거나 비활성이라 자동 실행이 보류됐습니다 — 미리보기를 보고 「배치 확인」을 눌러 주세요",
   auto_confirm_privileged_disabled: "이 사이트의 특권(root) 실행이 꺼져 있어 자동 실행이 보류됐습니다 — 배치는 root 로 실행되므로 특권 실행을 다시 켜기 전에는 「배치 확인」을 눌러도 항목이 실행되지 않을 수 있습니다",
+  // 배치 미리보기 생략(2026-12-09 dms-k8s 이식 — skip_preview·routes_batches): 켜기 거부와 보류 사유. 보류 중에는 위 auto_confirm_* 사유도
+  // 재사용한다(생략 hold 가 자동 확인 보류를 물려받는다).
+  batch_skip_preview_requires_auto_confirm: "미리보기 없이 실행은 「미리보기 후 자동 실행」을 켠 배치에서만 쓸 수 있습니다 — 자동 실행도 함께 켜세요",
+  skip_preview_sync_rm_only: "미리보기 없이 실행은 sync·rm 배치만 지원합니다 — scan 은 원래 미리보기가 없습니다",
+  batch_skip_preview_ack_required: "미리보기 없이 삭제(rm·미러 삭제)하려면 「미리보기·확인 없이 되돌릴 수 없음」 동의가 필요합니다 — 화면을 새로고침한 뒤 경고를 읽고 동의 체크를 켜세요",
+  skip_preview_without_auto_confirm: "미리보기 생략과 자동 실행을 켠 사람이 맞지 않아 미리보기를 거칩니다 — 「미리보기 생략 끄기」 뒤 실행 설정에서 다시 켜 주세요",
+  skip_preview_off: "미리보기 생략이 꺼져 있습니다",
+  // ssc 고유(요청자 자격 단계 — privileged.batch_requester_problem, 스케줄 arm_problem 과 같은 술어): 자격을 잃은 요청자의 배치 자식은
+  // 조용히 비 root(요청자 LDAP 신원)로 계획되므로 생략하지 않고 미리보기로 권한 문제를 먼저 드러낸다.
+  skip_preview_requester_not_privileged: "배치 요청자(실행 신원)가 지금 root 자격이 없어, 자식이 요청자 LDAP 신원으로 돕니다 — 이번 회차는 미리보기를 거칩니다",
+  // ssc 고유(스토리지 경로 바인딩 — batches.skip_preview_binding): auto_confirm_hold 의 사유라 생략 hold 도 물려받는다(자동 확인도 보류).
+  auto_confirm_storage_changed: "미리보기 생략을 켠 뒤 스토리지 경로가 바뀌었습니다 — 미리보기를 거치고 사람의 「배치 확인」을 기다립니다(미리보기 생략을 끄고 다시 켜면 지금 경로로 묶입니다)",
+  // ssc 고유: 생략 배치의 항목 추가·수정·교체가 바인딩 밖 스토리지를 가리키면 422.
+  batch_skip_preview_storage_mismatch: "미리보기 생략이 켜진 배치는 생략을 켤 때의 스토리지만 쓸 수 있습니다 — 미리보기 생략을 끄고 바꾼 뒤 다시 켜세요",
+  // 실행 설정 저장의 읽은 값 대조(BatchesRepository.update_execution_settings expect): 화면을 연 뒤 자동 실행·생략·옵션이 바뀌었다.
+  batch_settings_changed: "그 사이 이 배치의 자동 실행·미리보기 생략·연산 옵션이 바뀌어 저장하지 않았습니다 — 화면을 새로고침해 지금 설정을 확인한 뒤 다시 저장하세요",
   // 배치 스케줄러(2026-11-16 — batch_scheduler·routes_batch_schedules): 라우트 거부와 회차 결과(건너뜀·놓침·일시정지) 사유.
   invalid_batch_schedule: "실행 주기 설정이 올바르지 않습니다 — 매일·매주(요일 1개 이상)·매월(1~31일)·N시간마다(1·2·3·4·6·8·12) 중 하나와 시각(KST)을 다시 고르세요",
   batch_schedule_not_found: "배치 스케줄을 찾을 수 없습니다 — 그 사이 삭제됐거나 배치와 함께 지워졌습니다(새로고침)",
@@ -242,7 +258,7 @@ export const REASON_MESSAGES: Record<string, string> = {
   batch_schedule_owner_not_privileged: "스케줄을 켠 관리자가 지금 특권 실행 자격이 없거나 비활성이라 스케줄이 일시정지됐습니다 — 자격 있는 관리자가 다시 켜면 그 사람이 새 주체가 됩니다",
   batch_schedule_requester_not_privileged: "배치를 만든 관리자(자식 작업의 실행 신원)가 지금 특권 실행 자격이 없거나 비활성이거나, 배치가 로그인 세션으로 만들어지지 않았습니다 — 스케줄로 돌릴 수 없어 자격 있는 관리자가 배치를 새로 만들어야 합니다",
   batch_schedule_empty: "배치에 항목이 없어 이번 회차를 건너뛰었습니다 — 항목을 추가하면 다음 시각부터 실행됩니다",
-  batch_schedule_batch_changed: "동의한 뒤 배치 내용(항목·옵션·실행 신원·자동 실행) 또는 항목이 가리키는 스토리지의 경로(마운트·관리 루트)가 바뀌어 삭제가 따르는 스케줄이 일시정지됐습니다 — 바뀐 내용을 검토하고 다시 켜면서 동의하세요",
+  batch_schedule_batch_changed: "동의한 뒤 배치 내용(항목·옵션·실행 신원·실행 확인 방식(자동 실행·미리보기 생략)) 또는 항목이 가리키는 스토리지의 경로(마운트·관리 루트)가 바뀌어 삭제가 따르는 스케줄이 일시정지됐습니다 — 바뀐 내용을 검토하고 다시 켜면서 동의하세요",
   batch_schedule_storage_changed: "스케줄을 켠 뒤 배치 항목이 가리키는 스토리지의 경로(마운트·관리 루트)가 바뀌어 스케줄이 일시정지됐습니다 — 켠 사람이 본 경로가 아니므로, 스토리지 설정을 확인하고 다시 켜세요",
   batch_schedule_batch_running: "배치가 아직 실행(또는 미리보기) 중이라 이번 회차를 건너뛰었습니다 — 끝나면 다음 시각부터 다시 실행합니다",
   batch_schedule_awaiting_confirm: "배치가 확인 대기 중이라 이번 회차를 건너뛰었습니다 — 배치 상세에서 미리보기를 보고 「배치 확인」을 눌러 주세요(확인하지 않으면 미리보기 만료 시간(사이트 설정, 기본 24시간)이 지나 실패로 집계됩니다)",

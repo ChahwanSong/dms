@@ -1,6 +1,8 @@
 import uuid
+from ..batch_scheduler import item_storage_names
 from ..db import Database, dump_json, load_json, utc_now_iso
-from ..domain import TERMINAL_REQUEST_STATES, confirm_gated
+from ..domain import SKIP_PREVIEW_OPERATIONS, TERMINAL_REQUEST_STATES, confirm_gated
+from ..skip_preview import SKIP_PREVIEW_ACTOR
 from .data_jobs import DataJobsRepository
 from .requests import batch_match
 
@@ -20,8 +22,16 @@ _ITEM_TERMINAL = ("Succeeded", "Failed", "Rejected", "Cancelled")
 _NO_QUEUED_ITEM = "NOT EXISTS (SELECT 1 FROM batch_items WHERE batch_id = :b AND status = 'Queued')"
 # 종단 배치에서 바꿀 수 있는 실행 설정(update_execution_settings). owner_username·operation·items·auth_method 는
 # 밖이다 -- 실행 신원·특권 재료와 대상은 생성 시점 사실이다(항목은 항목 편집 라우트 몫). auto_confirm_by(sync·rm 자동
-# 확인을 켠 사람, NULL = 꺼짐)는 라우트가 본문 auto_confirm(bool)을 이 값으로 바꿔 넘긴다.
-_SETTINGS_COLUMNS = ("max_concurrency", "priority", "node_count", "procs_per_node", "options", "auto_confirm_by")
+# 확인을 켠 사람, NULL = 꺼짐)는 라우트가 본문 auto_confirm(bool)을 이 값으로 바꿔 넘긴다. skip_preview_by(미리보기 생략을 켠
+# 사람, 2026-12-09 dms-k8s 이식)도 같다 -- 본문 skip_preview(bool). skip_preview_binding(ssc 고유 -- 켜는 순간의 스토리지 경로)은
+# 사람이 고르는 설정이 아니라 라우트가 생략 칸과 함께 찍고 지우는 칸이다(dict 로 받아 JSON 으로 쓴다).
+_SETTINGS_COLUMNS = ("max_concurrency", "priority", "node_count", "procs_per_node", "options", "auto_confirm_by",
+                     "skip_preview_by", "skip_preview_binding")
+# update_execution_settings(expect=...) 가 쓰기 직전에 다시 대조할 수 있는 칸(2026-12-08 dms-k8s 55f72f3e 이식) -- 라우트가 읽은
+# 배치로 동의·소유 판정을 했으므로, 그 판정의 재료(자동 실행·생략 소유와 옵션)가 그사이 바뀌었으면 쓰지 않는다(SETTINGS_CHANGED).
+_SETTINGS_EXPECT_COLUMNS = ("auto_confirm_by", "skip_preview_by", "options")
+# update_execution_settings 의 sentinel -- expect 가 지금 행과 다르다(라우트 409 batch_settings_changed).
+SETTINGS_CHANGED = "settings_changed"
 # batch_id 로 배치에 딸린 행을 담는 테이블 중 **배치 삭제 경로**(BatchesRepository.delete, RequestPurgesRepository.
 # delete_batch, 2026-11-19 부터 RequestPurgesRepository.finish_batch_delete -- 아래)가 같은 트랜잭션에서 함께 지우는 것(2026-11-16
 # 배치 스케줄러). FK 가 0건이라 빠지면 지운 배치의 스케줄이 고아로 남아 컨트롤러가 batch_not_found 로 일시정지를 쓴다.
@@ -47,6 +57,9 @@ ROUND_VIAS = ("rescan", "schedule")
 # batch_id 를 담지만 배치 기록 삭제(delete)가 지우지 않는 테이블: requests -- 자식 요청은 실행 감사 이력이라 보존하고(delete
 # docstring), 배치 단위 삭제(delete_batch)는 요청 삭제 몸통(_purge_locked)이 batch_id 로 전부 지운다.
 BATCH_DELETE_EXEMPT_TABLES = ("requests",)
+# 미리보기 생략 배치의 대기열 감사(batch/skip_preview_items_queued, 2026-12-08 dms-k8s, 2026-12-09 ssc 이식)에 싣는 seq 목록
+# 상한(실패분 재실행 수천 건에서 감사 행이 커지지 않게 -- count 는 전체 수다).
+_QUEUED_AUDIT_SEQS = 200
 
 # 배치 항목 상태(라우트·orchestrator 가 쓰는 전부). 상세 요약(view=summary)의 status_counts 가 이 키를 0 으로 먼저 깐다 --
 # 화면의 상태 칩이 「0개」를 「모름」과 구별해 보이게(0 은 정상값). 밖의 값(DB 변조)은 그 이름 그대로 센다.
@@ -126,6 +139,12 @@ def _hydrate(row):
     row["options"] = load_json(row["options"])
     # 자동 확인 여부는 켠 사람이 있느냐다(NULL = 꺼짐 -- 구형 행·기본). 화면·API 는 bool 로 읽는다.
     row["auto_confirm"] = row.get("auto_confirm_by") is not None
+    # 미리보기 생략도 켠 사람이 있느냐다(NULL = 꺼짐). 이 bool 은 칸이 있다는 표시일 뿐이다 -- 유효한 생략(skip_preview_by ==
+    # auto_confirm_by)과 그 순간의 자격은 skip_preview.skip_preview_hold 가 가른다(화면은 skip_preview_hold 를 함께 받는다).
+    row["skip_preview"] = row.get("skip_preview_by") is not None
+    # 생략 경로 바인딩(ssc 고유): dict 로 읽는다. 깨진 JSON·dict 아님(DB 변조)은 None -- 판정(skip_preview.binding_problem)이 None 을
+    # 「바인딩 없음 → 보류」로 다룬다(행 하나 때문에 상세 GET 이 500 이 되지 않게).
+    row["skip_preview_binding"] = _payload_or_none(row.get("skip_preview_binding"))
     # 확인 회차 NULL = 업그레이드 전 행·아직 확인 대기가 된 적 없는 배치 = 0회차(모름이 아니라 정의된 시작값이다 --
     # mark_preview_ready 와 confirm 의 SQL 도 COALESCE(preview_round, 0) 로 같은 규칙을 쓴다).
     if row.get("preview_round") is None:
@@ -144,7 +163,8 @@ class BatchesRepository:
     def create(self, *, operation, requester_id, actor, max_concurrency, options,
                note, items, status, priority=None, node_count=None,
                procs_per_node=None, owner_username=None, auth_method=None,
-               name=None, auto_confirm_by=None, auto_confirm_audit=None) -> str:
+               name=None, auto_confirm_by=None, auto_confirm_audit=None, skip_preview_by=None,
+               skip_preview_binding=None, skip_preview_audit=None) -> str:
         # priority/node_count/procs_per_node NULL = 미지정(정책 기본) — null≠0
         # (0은 유효값이 아님).
         # owner_username NULL = 비특권 현행. auth_method 기본 None(모름) — 라우트가
@@ -153,6 +173,9 @@ class BatchesRepository:
         # name NULL = 이름 없음 — 라우트가 trim·빈값 접기를 끝낸 값만 넘긴다.
         # auto_confirm_by NULL = 자동 확인 꺼짐(기본) — 라우트가 특권 게이트를 통과한 sync·rm 배치에만 켠 사람을 넘긴다.
         # auto_confirm_audit: 켤 때 감사 행 after 에 덧붙일 사실(rm 의 {"acknowledged_irreversible": True}) — 켰을 때만 본다.
+        # skip_preview_by NULL = 미리보기 생략 꺼짐(기본) — 라우트가 자동 확인과 같은 사람(불변식)으로만 넘긴다. skip_preview_binding
+        # (ssc) = 그 순간의 스토리지 경로 dict(batch_scheduler.storage_binding) — 생략을 켤 때만. skip_preview_audit = 생략 감사
+        # 행 after 에 덧붙일 사실({"destructive", "acknowledged_skip_preview"}).
         bid = uuid.uuid4().hex
         now = utc_now_iso()
         with self._db.transaction():
@@ -160,15 +183,17 @@ class BatchesRepository:
                 """INSERT INTO batches (batch_id, operation, requester_id, actor, status,
                        max_concurrency, options, note, item_count, succeeded_count,
                        failed_count, created_at, updated_at, priority, node_count,
-                       procs_per_node, owner_username, auth_method, name, auto_confirm_by)
+                       procs_per_node, owner_username, auth_method, name, auto_confirm_by,
+                       skip_preview_by, skip_preview_binding)
                    VALUES (:id,:op,:req,:actor,:st,:mc,:opt,:note,:n,0,0,:now,:now,:pri,:nc,
-                       :ppn,:own,:auth,:name,:acb)""",
+                       :ppn,:own,:auth,:name,:acb,:spb,:spbind)""",
                 {"id": bid, "op": operation, "req": requester_id, "actor": actor,
                  "st": status, "mc": max_concurrency, "opt": dump_json(options),
                  "note": note, "n": len(items), "now": now,
                  "pri": priority, "nc": node_count, "ppn": procs_per_node,
                  "own": owner_username, "auth": auth_method, "name": name,
-                 "acb": auto_confirm_by})
+                 "acb": auto_confirm_by, "spb": skip_preview_by,
+                 "spbind": None if skip_preview_binding is None else dump_json(skip_preview_binding)})
             if auto_confirm_by is not None:
                 # 생성에서 켠 자동 확인도 감사 행으로 남긴다(2026-10-21, rm 자동 확인과 함께) -- 끄기(auto_confirm_off)와
                 # 종단 배치에서 켜기(execution_settings)는 이미 남는데 생성에서 켠 것만 배치 행 말고는 기록이 없었다. rm 은 켠
@@ -181,6 +206,19 @@ class BatchesRepository:
                     {"key": bid, "actor": actor, "b": dump_json({"auto_confirm_by": None}),
                      "a": dump_json({"auto_confirm_by": auto_confirm_by, "operation": operation,
                                      **(auto_confirm_audit or {})}), "at": now})
+            if skip_preview_by is not None:
+                # 생성에서 켠 미리보기 생략(2026-12-09 dms-k8s 이식) -- 자동 확인 감사 행 다음에. 파괴적 배치(rm·delete sync)는 켠
+                # 사람이 「미리보기 없이」에 동의했다는 사실(acknowledged_skip_preview)이 여기 남는다. ssc 는 켠 사람이 동의한 스토리지
+                # 경로(skip_preview_binding)도 남긴다 -- 경로가 바뀌어 보류됐을 때 무엇에 동의했었는지 보이게.
+                after = {"skip_preview_by": skip_preview_by, "operation": operation, **(skip_preview_audit or {})}
+                if skip_preview_binding is not None:
+                    after["skip_preview_binding"] = skip_preview_binding
+                self._db.execute(
+                    """INSERT INTO audit_log (mutation_class, operation, target_key, actor,
+                           before_state, after_state, at)
+                       VALUES ('batch', 'skip_preview_on', :key, :actor, :b, :a, :at)""",
+                    {"key": bid, "actor": actor, "b": dump_json({"skip_preview_by": None}),
+                     "a": dump_json(after), "at": now})
             for seq, item in enumerate(items):
                 self._db.execute(
                     """INSERT INTO batch_items (batch_id, seq, payload, status, request_id,
@@ -566,7 +604,28 @@ class BatchesRepository:
             return None, None
         return _hydrate(row), (self.list_items(batch_id) if with_items else [])
 
-    def update_item_payload(self, batch_id, seq, payload, *, only_queued: bool, validate=None) -> bool:
+    def _audit_skip_preview_queued(self, batch, *, actor, via, seqs, now) -> None:
+        """미리보기 생략이 켜진 배치에 항목이 새로 대기열에 들어간 사실의 감사 행(2026-12-08 dms-k8s, 2026-12-09 ssc 이식) -- 항목
+        쓰기와 **같은 트랜잭션**에서 부른다(add_item·update_item_payload·reset_items_to_queued·reset_failed_items). 생략 배치는 진행 중
+        Running 을 유지하므로(routes_batches._reopen_after_new_queued) Previewing → Running 넘김 감사(batch/skip_preview_run)가 남지
+        않는다 -- 그 공백을 「누가 무엇을 넣었나」로 메운다. actor = 라우트의 사람(audit_actor) -- None(시험 픽스처·다른 호출자)이면
+        쓰지 않는다. batch = 그 트랜잭션 첫머리에서 _lock_items_then_batch 로 잠근 배치 행(ssc 의 네 함수가 모두 잠그므로 따로 다시
+        읽지 않는다 -- 잠금 순서 batch_items → batches 그대로). 생략이 유효한지(보류 여부)와 무관하게 「생략이 켜진 배치에 실행
+        대상이 들어갔다」로 남긴다(보류였으면 그 항목은 미리보기를 거친다 -- 판정은 orchestrator 몫). after = {via, seqs(앞
+        _QUEUED_AUDIT_SEQS 개), count, operation, skip_preview_by, status(잠근 행의 상태)}."""
+        if actor is None or batch is None or batch.get("skip_preview_by") is None or not seqs:
+            return
+        ordered = sorted(seqs)
+        self._db.execute(
+            """INSERT INTO audit_log (mutation_class, operation, target_key, actor, before_state, after_state, at)
+               VALUES ('batch', 'skip_preview_items_queued', :key, :actor, NULL, :a, :at)""",
+            {"key": batch["batch_id"], "actor": actor, "at": now,
+             "a": dump_json({"via": via, "seqs": ordered[:_QUEUED_AUDIT_SEQS], "count": len(ordered),
+                             "operation": batch.get("operation"), "skip_preview_by": batch.get("skip_preview_by"),
+                             "status": batch.get("status")})})
+
+    def update_item_payload(self, batch_id, seq, payload, *, only_queued: bool, validate=None,
+                            queued_audit_actor=None) -> bool:
         """항목 편집 = payload 교체 + **Queued 리셋**(request_id/reason_code NULL).
         종단 항목의 payload 만 바꾸면 "이 payload 가 그 결과를 냈다"는 거짓 기록이
         된다(실행 기록 위조 금지) — 편집된 항목은 항상 미실행으로 되돌린다(리셋
@@ -578,7 +637,9 @@ class BatchesRepository:
 
         validate(batch, items)(2026-10-21): 잠근 배치 행과 지금 항목 목록으로 편집 뒤 배치 규칙을 판정하는 콜백
         (_lock_items_then_batch docstring). 던지면 트랜잭션째 롤백되고 예외가 호출자로 간다(라우트 422). 배치 행이
-        없으면(그 사이 삭제) False -- 아무것도 쓰지 않는다."""
+        없으면(그 사이 삭제) False -- 아무것도 쓰지 않는다.
+        queued_audit_actor(2026-12-09 ssc 이식): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via update --
+        _audit_skip_preview_queued)."""
         guard = " AND status = 'Queued'" if only_queued else ""
         with self._db.transaction():
             batch, items = self._lock_items_then_batch(batch_id)
@@ -597,6 +658,8 @@ class BatchesRepository:
             if n == 0:
                 return False
             self._recount(batch_id)
+            self._audit_skip_preview_queued(batch, actor=queued_audit_actor, via="update", seqs=[seq],
+                                            now=utc_now_iso())
         return True
 
     def delete_item(self, batch_id, seq, *, only_queued: bool) -> bool:
@@ -618,7 +681,7 @@ class BatchesRepository:
             self._recount(batch_id)
         return True
 
-    def add_item(self, batch_id, payload, *, validate=None) -> "int | None":
+    def add_item(self, batch_id, payload, *, validate=None, queued_audit_actor=None) -> "int | None":
         """항목 추가: seq = MAX(seq)+1(빈 배치는 0). COUNT 가 아닌 이유: 중간
         삭제로 구멍이 있으면 COUNT 는 살아있는 꼬리 seq 와 PK 충돌하거나 구멍을
         재사용해 "seq = 등록 순서" 의미가 흐려진다(releases.seq 의 MAX+1 관례와
@@ -629,7 +692,8 @@ class BatchesRepository:
         배치가 지워지면(배치 단위 삭제·배치 기록 삭제) 배치 없는 고아 항목이 생겼다(2026-10-10) -- 트랜잭션 첫 문장들에서
         배치 행을 다시 본다(_lock_items_then_batch -- PG 는 항목 행 → 배치 행 잠금).
         validate(batch, items)(2026-10-21): 추가 뒤 배치 규칙(rm 겹침·스토리지 동질성) 판정 콜백 -- 잠금 뒤 읽은 목록으로
-        보므로 동시 추가·수정이 서로의 항목을 못 본 채 둘 다 통과하지 않는다. 던지면 롤백 + 호출자로(라우트 422)."""
+        보므로 동시 추가·수정이 서로의 항목을 못 본 채 둘 다 통과하지 않는다. 던지면 롤백 + 호출자로(라우트 422).
+        queued_audit_actor(2026-12-09 ssc 이식): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via add)."""
         now = utc_now_iso()
         with self._db.transaction():
             batch, items = self._lock_items_then_batch(batch_id)
@@ -649,6 +713,7 @@ class BatchesRepository:
                    VALUES (:b,:s,:p,'Queued',NULL,NULL,:now,:now)""",
                 {"b": batch_id, "s": seq, "p": dump_json(payload), "now": now})
             self._recount(batch_id)
+            self._audit_skip_preview_queued(batch, actor=queued_audit_actor, via="add", seqs=[seq], now=now)
         return seq
 
     def replace_items(self, batch_id, items, *, validate=None) -> "bool | None":
@@ -864,7 +929,8 @@ class BatchesRepository:
             f"UPDATE batches SET {sets} WHERE batch_id = :b AND (status IS NULL OR status <> 'Deleting')",
             {**fields, "b": batch_id})
 
-    def update_execution_settings(self, batch_id, fields, *, before, actor, audit_extra=None) -> bool:
+    def update_execution_settings(self, batch_id, fields, *, before, actor, audit_extra=None,
+                                  expect=None) -> "bool | str":
         """종단 배치의 실행 설정(_SETTINGS_COLUMNS) 부분 갱신 + 감사 행, 한 트랜잭션.
 
         가드는 SQL 한 문장(WHERE status IN 종단)이다 -- 라우트가 읽은 뒤 :rescan·항목 추가가 배치를 다시 돌리기
@@ -873,15 +939,50 @@ class BatchesRepository:
         감사: 메타(name/note) 수정과 달리 audit_log 에 남긴다(mutation_class 'batch') -- 옵션(delete·chown)·노드
         수는 root 로 도는 다음 재실행이 무엇을 하는지를 바꾸므로 누가 무엇을 바꿨는지가 남아야 한다. before/after 는
         바뀐 키만 담는다(호출자가 실제로 달라진 키만 넘긴다). audit_extra 는 열이 아닌 사실을 after 에만 덧붙인다(rm 자동
-        확인을 켤 때의 {"acknowledged_irreversible": True} -- 2026-10-21; SQL 에는 들어가지 않는다)."""
+        확인을 켤 때의 {"acknowledged_irreversible": True} -- 2026-10-21; SQL 에는 들어가지 않는다). options·
+        skip_preview_binding(ssc -- dict)은 JSON 으로 쓴다(감사 행에는 dict 그대로).
+
+        expect(2026-12-08 dms-k8s 리뷰, 2026-12-09 이식 -- _SETTINGS_EXPECT_COLUMNS 의 부분집합 → 호출자가 읽은 값, options 는 풀어 낸
+        dict): 쓰기 전에 같은 트랜잭션에서 배치 행을 잠가(PG FOR UPDATE) 지금 값과 대조하고, 하나라도 다르면 아무것도 쓰지 않고
+        SETTINGS_CHANGED 를 돌려준다(호출자 409 batch_settings_changed). 상태 가드만으로는 종단 배치에서 겹친 두 변경(또는 어느
+        상태에서나 받는 브레이크 :auto-confirm-off·:skip-preview-off)을 못 가른다 -- 「자동 실행 끄기」와 「생략 켜기」가 겹치면 자동
+        실행 NULL·생략만 남고, 「delete 켜기」와 비파괴 sync 의 「생략 켜기」가 겹치면 아무도 동의하지 않은 파괴적 생략이 남는다.
+        바인딩은 대조하지 않는다(생략 칸과 함께 움직일 뿐인 파생 값이다) -- 대신 바인딩을 찍는 쓰기는 지금 항목의 스토리지가 그
+        안에 드는지 잠근 항목으로 다시 본다(아래 주석). 반환 = True(썼다) | False(행 없음·종단 아님) | SETTINGS_CHANGED."""
         unknown = set(fields) - set(_SETTINGS_COLUMNS)
         if unknown or not fields:
             # 컬럼명은 SQL 문자열로 조립되므로 허용 목록 밖 키는 여기서 끊는다(호출자 버그 = 조용한 무시 금지).
             raise ValueError(f"bad execution settings fields: {sorted(unknown) or 'empty'}")
-        params = {k: (dump_json(v) if k == "options" else v) for k, v in fields.items()}
+        bad_expect = set(expect or ()) - set(_SETTINGS_EXPECT_COLUMNS)
+        if bad_expect:
+            raise ValueError(f"bad execution settings expect: {sorted(bad_expect)}")
+        params = {k: (dump_json(v) if k in ("options", "skip_preview_binding") and v is not None else v)
+                  for k, v in fields.items()}
         sets = ", ".join(f"{k} = :{k}" for k in fields)
         now = utc_now_iso()
         with self._db.transaction():
+            binding = fields.get("skip_preview_binding")
+            if binding is not None:
+                # (ssc) 생략 경로 바인딩을 찍는 쓰기: 라우트가 항목을 읽어 묶은 뒤 그 사이 항목 전체 교체(생략이 아직 꺼져 있어 항목
+                # 검증의 이름 범위 밖)가 커밋됐으면 바인딩 밖 스토리지 항목을 가진 생략 배치가 남는다(auto_confirm_hold 는 묶은 경로만
+                # 대조하고 이름을 다시 세지 않는다). 항목 → 배치 순으로 잠그고(_lock_items_then_batch -- 항목 쓰기와 같은 방향) 지금
+                # 항목의 스토리지 ⊆ 바인딩을 다시 본다. 아니면 SETTINGS_CHANGED.
+                locked, items = self._lock_items_then_batch(batch_id)
+                if locked is None:
+                    return False
+                if not set(item_storage_names(items)) <= set(binding):
+                    return SETTINGS_CHANGED
+                cur = locked
+            elif expect:
+                lock = " FOR UPDATE" if self._db.dialect == "postgresql" else ""
+                cur = self._db.query_one(
+                    f"SELECT auto_confirm_by, skip_preview_by, options FROM batches WHERE batch_id = :b{lock}",
+                    {"b": batch_id})
+                if cur is None:
+                    return False
+                cur = {**cur, "options": load_json(cur["options"])}
+            if expect and any(cur[k] != v for k, v in expect.items()):
+                return SETTINGS_CHANGED
             n = self._db.execute_count(
                 f"""UPDATE batches SET {sets}, updated_at = :now
                       WHERE batch_id = :b AND status IN ('Completed', 'Cancelled')""",
@@ -896,31 +997,96 @@ class BatchesRepository:
                  "a": dump_json({**fields, **(audit_extra or {})}), "at": now})
         return True
 
-    def disable_auto_confirm(self, batch_id, *, actor) -> bool:
+    def _deleting_or_false(self, batch_id) -> "bool | str":
+        """브레이크 UPDATE 가 0 행일 때(읽은 뒤 그 사이 바뀜): 묘비가 섰으면 DELETING, 아니면 False -- 라우트가 409 batch_deleting 과
+        멱등 200 을 가른다(PG READ COMMITTED 는 문장마다 새 스냅숏이라 0 행을 만든 묘비 커밋이 여기서 보인다)."""
+        row = self._db.query_one("SELECT status FROM batches WHERE batch_id = :b", {"b": batch_id})
+        return DELETING if row is not None and row["status"] == DELETING else False
+
+    def disable_auto_confirm(self, batch_id, *, actor) -> "bool | str":
         """자동 확인(sync·rm) 끄기 -- **어느 상태에서나**(실행 설정 변경과 달리 종단 한정이 아니다), 감사 행과 한 트랜잭션.
 
         끄기는 실행을 줄이기만 한다(다음 확인을 사람이 한다) -- 미리보기 중에 "결과를 보고 직접 확인하겠다" 는 운영자의
         브레이크라 진행 중에 쓸 수 있어야 한다. 켜기는 여기 없다: 생성·실행 설정 변경(특권 게이트, 종단 한정)뿐이다.
         켠 사람(before)을 같은 문장의 조건으로 쓴다 -- 읽은 뒤 그 사이 다른 쓰기가 바꿨으면 0 행이라 감사 행이 거짓
-        before 를 남기지 않는다. 이미 꺼져 있으면 False(쓰지 않는다 -- updated_at 만 튀는 것도 거짓 변경 기록)."""
+        before 를 남기지 않는다. 이미 꺼져 있으면 False(쓰지 않는다 -- updated_at 만 튀는 것도 거짓 변경 기록).
+
+        미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 이식)도 같은 UPDATE 에서 끈다 -- 생략은 자동 확인의 상위 단계라(skip_preview
+        모듈) 자동 확인 없이 남은 생략은 뜻이 없다. 결과는 「직접 확인」이다. ssc 의 생략 경로 바인딩(skip_preview_binding)도 같은
+        UPDATE 에서 지운다(생략 칸을 지우는 모든 곳의 규칙). 감사 before·after 에는 **skip_preview_by 가 NULL 이 아니었을 때만** 그
+        키를 더한다: 생략이 꺼진 배치의 감사 모양은 이 기능 전과 바이트 단위로 같다(tests/test_batch_auto_confirm.py 의 골든). 읽은
+        skip_preview_by 도 같은 문장의 조건이다(그 사이 바뀌었으면 0 행 -- 거짓 before 를 남기지 않는다). auto_confirm_by 가 NULL 인데
+        skip_preview_by 만 남은 행(변조·옛 행)은 여기서 일찍 돌아간다 -- 그 칸은 disable_skip_preview(:skip-preview-off)가 지운다.
+
+        묘비가 선 배치(Deleting -- 2026-11-19 백그라운드 배치 단위 삭제)는 쓰지 않고 sentinel DELETING 을 돌려준다(라우트 409
+        batch_deleting). UPDATE 의 상태 조건이 원자 가드다(읽은 뒤 묘비가 서면 0 행 -- 그때 다시 읽어 같은 sentinel 로 접는다)."""
         now = utc_now_iso()
         with self._db.transaction():
-            row = self._db.query_one("SELECT auto_confirm_by FROM batches WHERE batch_id = :b", {"b": batch_id})
-            if row is None or row["auto_confirm_by"] is None:
+            row = self._db.query_one("SELECT auto_confirm_by, skip_preview_by, status FROM batches WHERE batch_id = :b",
+                                     {"b": batch_id})
+            if row is None:
                 return False
+            if row["status"] == DELETING:
+                return DELETING
+            if row["auto_confirm_by"] is None:
+                return False
+            skip_was = row["skip_preview_by"]
+            params = {"now": now, "b": batch_id, "was": row["auto_confirm_by"]}
+            if skip_was is None:
+                skip_guard = " AND skip_preview_by IS NULL"
+            else:
+                skip_guard = " AND skip_preview_by = :skip_was"
+                params["skip_was"] = skip_was
             n = self._db.execute_count(
-                """UPDATE batches SET auto_confirm_by = NULL, updated_at = :now
-                      WHERE batch_id = :b AND auto_confirm_by = :was""",
-                {"now": now, "b": batch_id, "was": row["auto_confirm_by"]})
+                f"""UPDATE batches SET auto_confirm_by = NULL, skip_preview_by = NULL, skip_preview_binding = NULL,
+                           updated_at = :now
+                      WHERE batch_id = :b AND auto_confirm_by = :was{skip_guard}
+                        AND (status IS NULL OR status <> 'Deleting')""", params)
             if n == 0:
-                return False
+                return self._deleting_or_false(batch_id)
+            before = {"auto_confirm_by": row["auto_confirm_by"]}
+            after = {"auto_confirm_by": None}
+            if skip_was is not None:
+                before["skip_preview_by"] = skip_was
+                after["skip_preview_by"] = None
             self._db.execute(
                 """INSERT INTO audit_log (mutation_class, operation, target_key, actor,
                        before_state, after_state, at)
                    VALUES ('batch', 'auto_confirm_off', :key, :actor, :b, :a, :at)""",
-                {"key": batch_id, "actor": actor,
-                 "b": dump_json({"auto_confirm_by": row["auto_confirm_by"]}),
-                 "a": dump_json({"auto_confirm_by": None}), "at": now})
+                {"key": batch_id, "actor": actor, "b": dump_json(before), "a": dump_json(after), "at": now})
+        return True
+
+    def disable_skip_preview(self, batch_id, *, actor) -> "bool | str":
+        """미리보기 생략 끄기(2026-12-08 dms-k8s, 2026-12-09 이식, :skip-preview-off) -- **어느 상태에서나**, 감사 행과 한
+        트랜잭션. 결과는 「미리보기 후 자동 실행」이다(auto_confirm_by 는 그대로 -- 모두 끄려면 :auto-confirm-off). 실행을 줄이기만
+        하므로 켜기와 달리 진행 중에도 받는다: 끈 뒤 Preflight 를 마치는 자식은 stepper 의 원자 승인(batches FOR SHARE 아래 CAS)이
+        0 행이라 미리보기로 물러서고, Queued 항목은 orchestrator Running 분기가 Previewing 으로 되돌린다. 이미 Executing 인 자식은
+        끝까지 돈다(자동 확인 끄기와 같은 규칙). auto_confirm_by 가 NULL 인데 이 칸만 남은 행(변조·옛 행 -- 보류
+        skip_preview_without_auto_confirm)도 지운다. ssc 의 생략 경로 바인딩도 같은 UPDATE 에서 지운다(감사 모양은 k8s 와 같다 --
+        켤 때의 경로는 켠 감사 행에 남아 있다). 읽은 값을 같은 문장의 조건으로 쓴다(그 사이 바뀌었으면 0 행 -- 감사 행이 거짓
+        before 를 남기지 않는다). 이미 꺼져 있으면 False(쓰지 않는다). 묘비가 선 배치(Deleting)는 쓰지 않고 sentinel
+        DELETING(disable_auto_confirm 과 같은 원자 가드)."""
+        now = utc_now_iso()
+        with self._db.transaction():
+            row = self._db.query_one("SELECT skip_preview_by, status FROM batches WHERE batch_id = :b", {"b": batch_id})
+            if row is None:
+                return False
+            if row["status"] == DELETING:
+                return DELETING
+            if row["skip_preview_by"] is None:
+                return False
+            n = self._db.execute_count(
+                """UPDATE batches SET skip_preview_by = NULL, skip_preview_binding = NULL, updated_at = :now
+                      WHERE batch_id = :b AND skip_preview_by = :was AND (status IS NULL OR status <> 'Deleting')""",
+                {"now": now, "b": batch_id, "was": row["skip_preview_by"]})
+            if n == 0:
+                return self._deleting_or_false(batch_id)
+            self._db.execute(
+                """INSERT INTO audit_log (mutation_class, operation, target_key, actor,
+                       before_state, after_state, at)
+                   VALUES ('batch', 'skip_preview_off', :key, :actor, :b, :a, :at)""",
+                {"key": batch_id, "actor": actor, "b": dump_json({"skip_preview_by": row["skip_preview_by"]}),
+                 "a": dump_json({"skip_preview_by": None}), "at": now})
         return True
 
     def delete(self, batch_id, *, require_terminal: bool = False, actor=None) -> bool:
@@ -1020,6 +1186,53 @@ class BatchesRepository:
                                      WHERE batch_id = :b AND status NOT IN ({ph}))""",
             {"now": utc_now_iso(), "b": batch_id, "cur": from_status}) == 1
 
+    def current_round_seq(self, batch_id) -> int:
+        """이 배치의 지금 회차 = MAX(batch_rounds.round_seq), 행이 없으면 0(생성 회차 -- 회차 경계는 _rescan_locked 만 남긴다).
+        미리보기 생략의 승인 기록(data_jobs.skip_preview_grant.round_seq)·보류 경고 키(batch_orchestrator._SKIP_HELD_ROUND)·넘김
+        감사(skip_preview_run)·orchestrator 이벤트 문구의 「round N」이 같은 값을 쓴다(2026-12-08 dms-k8s, 2026-12-09 ssc 이식).
+        실패분·선택 재실행·항목 추가는 회차를 만들지 않는다."""
+        row = self._db.query_one("SELECT COALESCE(MAX(round_seq), 0) AS n FROM batch_rounds WHERE batch_id = :b",
+                                 {"b": batch_id})
+        return int(row["n"])
+
+    def enter_running_skipping_preview(self, batch_id, *, by, env_listed, summary) -> bool:
+        """미리보기 생략 배치의 Previewing → Running 넘김(2026-12-08 dms-k8s, 2026-12-09 ssc 이식 --
+        batch_orchestrator._enter_running_skipping_preview) + 감사 행, 한 트랜잭션. 이 감사 행(batch/skip_preview_run, actor
+        skip_preview.SKIP_PREVIEW_ACTOR)이 그 회차의 기존 batch/confirm 을 대신한다(「실행이 시작됐다」는 배치 쪽 기록).
+
+        동의 절은 confirm 의 자동 확인 절과 같은 모양이다: 같은 문장에서 skip_preview_by = auto_confirm_by = by 이고 연산이 생략
+        집합이며, 그 계정이 지금 활성 관리자이고 env 특권 목록(호출자가 env_listed 로 넘긴다)이거나 root 부여가 있을 때만 통과한다.
+        batches 행 자체를 UPDATE 하므로 브레이크(:skip-preview-off·:auto-confirm-off)·취소와 행 잠금이 충돌해 PG 가 다시 평가한다 --
+        「브레이크 200 을 받았는데 옛 읽기로 넘어가는」 창이 없다. (ssc) 스토리지 경로 바인딩·배치 요청자 자격은 호출자가 바로 앞에서
+        본 skip_preview_hold 몫이다(SQL 밖). **자식 상태는 넣지 않는다**(1차 설계의 「미리보기 단계 자식 없음」 NOT EXISTS 는 요청의
+        모든 잡을 보고 Python 은 최신 잡 하나만 봐서, 옛 잡 행이 남은 요청 하나로 영원히 갈렸다): 자식 상태는 안전 조건이 아니다 --
+        넘긴 직후 미리보기 자식이 보이면 Running 분기의 기존 그물이 Previewing 으로 되돌린다(실행된 것은 없다). 자식의 실행 근거는
+        자식마다의 원자 승인(DataJobsRepository.enter_execution_skipping_preview)이다.
+        반환 True = 넘겼다, False = 0 행(그 사이 동의·상태가 바뀜 -- 아무것도 쓰지 않았다). after = {status, skip_preview_by,
+        round_seq(같은 트랜잭션의 current_round_seq), **summary(items·queued·options)}."""
+        ops = sorted(SKIP_PREVIEW_OPERATIONS)
+        params = {"now": utc_now_iso(), "b": batch_id, "by": by, "env": 1 if env_listed is True else 0,
+                  **{f"o{i}": o for i, o in enumerate(ops)}}
+        op_in = ", ".join(f":o{i}" for i in range(len(ops)))
+        with self._db.transaction():
+            n = self._db.execute_count(
+                f"""UPDATE batches SET status = 'Running', updated_at = :now
+                      WHERE batch_id = :b AND status = 'Previewing'
+                        AND skip_preview_by = :by AND auto_confirm_by = :by AND operation IN ({op_in})
+                        AND EXISTS (SELECT 1 FROM accounts WHERE username = :by AND role = 'admin' AND disabled = 0
+                                      AND (:env = 1 OR root_granted = 1))""", params)
+            if n == 0:
+                return False
+            after = {"status": "Running", "skip_preview_by": by, "round_seq": self.current_round_seq(batch_id),
+                     **summary}
+            self._db.execute(
+                """INSERT INTO audit_log (mutation_class, operation, target_key, actor,
+                       before_state, after_state, at)
+                   VALUES ('batch', 'skip_preview_run', :key, :actor, :b, :a, :at)""",
+                {"key": batch_id, "actor": SKIP_PREVIEW_ACTOR, "b": dump_json({"status": "Previewing"}),
+                 "a": dump_json(after), "at": params["now"]})
+        return True
+
     def confirm(self, batch_id, *, actor, summary, expected_round, expected_auto_confirm_by=None,
                 auto_confirm_env_listed=False) -> bool:
         """확인 게이트 배치(sync·rm -- domain.confirm_gated) 확인(PreviewReady → Running) + 감사 행, 한 트랜잭션
@@ -1046,7 +1259,11 @@ class BatchesRepository:
         SQL 밖이라 호출자가 auto_confirm_env_listed 로 넘긴다, 재시작 전엔 바뀌지 않는다)이거나 **지금** 계정 화면 부여
         (root_granted = 1)가 서 있어야 한다 -- 부여가 DB 로 옮겨 온 뒤(2026-10-12)에도 이 절은 역할·활성만 봐서, 직전
         판정(auto_confirm_hold) 뒤 회수된 부여가 그 틱의 확인(rm 이면 되돌릴 수 없는 root 삭제)을 막지 못했다(2026-10-21 리뷰
-        재현). 사람의 확인 라우트는 None(조건 없음)."""
+        재현). 사람의 확인 라우트는 None(조건 없음).
+
+        도장(confirmed_fingerprint)은 미리보기 생략의 승인(data_jobs.skip_preview_grant, 2026-12-09 ssc 이식)과 **다른 칸**이다 --
+        도장은 「사람이(또는 자동 확인이) 본 미리보기 지문」이고, 승인은 「미리 동의한 사람의 동의가 그 순간 유효했다」는 기록이다.
+        생략 배치에서 물러선 자식(미리보기를 거친 자식)은 이 확인과 도장으로 실행된다."""
         now = utc_now_iso()
         consent = ""
         params = {"now": now, "b": batch_id, "r": expected_round}
@@ -1215,7 +1432,7 @@ class BatchesRepository:
     # 반환 annotation 이 문자열인 이유: 클래스 본문 스코프에서 `list` 는 이 클래스의
     # list() 메서드라, 따옴표 없이 쓰면 def 시점에 'function' object is not
     # subscriptable 로 죽는다(실측).
-    def reset_items_to_queued(self, batch_id, seqs) -> "list[int] | str":
+    def reset_items_to_queued(self, batch_id, seqs, *, queued_audit_actor=None) -> "list[int] | str":
         """선택 재실행: 호출자가 준 seq 목록 중 **종단 항목만** Queued 로 되돌리고
         실제로 되돌린 seq 를 돌려준다(부분 성공 모델 — 나머지의 사유 분류는
         라우트 몫).
@@ -1233,7 +1450,9 @@ class BatchesRepository:
         무접촉의 정의고, updated_at 만 튀는 것도 거짓 변경 기록이다.
         묘비(Deleting, 2026-11-19)가 선 배치면 아무것도 쓰지 않고 DELETING 을 돌려준다(라우트 409 batch_deleting) -- 라우트가
         Completed 를 읽은 뒤 묘비가 서면 항목만 Queued·request_id NULL 로 바뀌고 카운터가 흔들린 채 마무리 감사에 남았다(이식 리뷰).
-        항목 → 배치 잠금(다른 쓰기와 같은 순서) 뒤에 판정한다."""
+        항목 → 배치 잠금(다른 쓰기와 같은 순서) 뒤에 판정한다.
+        queued_audit_actor(2026-12-09 ssc 이식): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via rerun --
+        되돌린 것이 있을 때만, 잠근 배치 행으로)."""
         done = []
         with self._db.transaction():
             batch, _ = self._lock_items_then_batch(batch_id, with_items=False)
@@ -1251,10 +1470,14 @@ class BatchesRepository:
                     done.append(seq)
             if len(done) > 0:
                 self._recount(batch_id)
+                self._audit_skip_preview_queued(batch, actor=queued_audit_actor, via="rerun", seqs=done,
+                                                now=utc_now_iso())
         return done
 
-    def reset_failed_items(self, batch_id) -> "int | str":
+    def reset_failed_items(self, batch_id, *, queued_audit_actor=None) -> "int | str":
         # 묘비(Deleting) 원자 가드 -- reset_items_to_queued 와 같은 이유·같은 sentinel(라우트 409 batch_deleting).
+        # queued_audit_actor(2026-12-09 ssc 이식): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via
+        # rerun_failed -- _audit_skip_preview_queued, 잠근 배치 행으로).
         with self._db.transaction():
             batch, _ = self._lock_items_then_batch(batch_id, with_items=False)
             if batch is not None and batch["status"] == DELETING:
@@ -1266,4 +1489,6 @@ class BatchesRepository:
                 self.reset_item_to_queued(batch_id, r["seq"])
             if rows:
                 self.bump_counts(batch_id, failed=-len(rows))
+                self._audit_skip_preview_queued(batch, actor=queued_audit_actor, via="rerun_failed",
+                                                seqs=[r["seq"] for r in rows], now=utc_now_iso())
         return len(rows)

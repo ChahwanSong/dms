@@ -95,8 +95,8 @@ def test_create_scan_schedule_returns_the_row_with_batch_summary(client, db):
     nxt = parse_utc(row["next_run_at"])
     assert (nxt.hour, nxt.minute, nxt.second) == (17, 0, 0)
     assert row["batch"] == {"batch_id": bid, "name": None, "operation": "scan", "status": "Completed", "item_count": 1,
-                            "auto_confirm": False, "options": {}, "storage": "s1", "source_storage": None,
-                            "destination_storage": None}
+                            "auto_confirm": False, "skip_preview": False, "options": {}, "storage": "s1",
+                            "source_storage": None, "destination_storage": None}
     # 회차 보존(2026-11-16): 설정값(기본 10)과 정리 결과 -- 아직 정리 없음은 null(0 이 아니다) -- + 배치 단위 삭제 상한(서버 값).
     assert (row["keep_rounds"], row["pruned_at"], row["pruned_total"]) == (10, None, None)
     assert row["child_count_limit"] == MAX_BATCH_DELETE_CHILDREN == 50000

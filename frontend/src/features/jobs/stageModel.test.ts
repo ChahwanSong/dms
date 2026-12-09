@@ -1,7 +1,8 @@
 import { expect, test } from "vitest";
 import type { DataJob, Transition } from "../../lib/types";
 import {
-  annotationsFor, deriveJobStages, outputsByStep, stageAnnouncement, stageSnapshot, stepDuration, submitFailedPhase,
+  annotationsFor, deriveJobStages, isPreviewOmitted, outputsByStep, stageAnnouncement, stageCode, stageSnapshot, stageTitle,
+  stepDuration, submitFailedPhase,
   type StepId, type StepStatus,
 } from "./stageModel";
 
@@ -759,4 +760,96 @@ test("3차 보류 소요: 다음 제출 보류가 풀린 뒤 성공해도 앞 �
     transitions: [...PRE, tm("Preflight", "Running", 17, 20), tm("Running", "Succeeded", 18, 0)] });
   expect(deriveJobStages(scan, [deferredM("execution", 1, 15, 10), checkedM("execution", 17, 19)]).steps[0].end).toBeNull();
   expect(deriveJobStages(scan, []).steps[0].end).toBe("2026-10-08T03:17:20Z");
+});
+
+// 미리보기 생략(2026-12-09 dms-k8s afda35e6·838315de 이식): 생략 승인(skip_preview_grant)을 받은 배치 자식은 사전 점검 직후
+// Preflight → Executing 이다. 미리보기·컨펌 단계는 어느 상태에서나 「생략(배치 설정)」(omitted -- 「실행 안 됨」 skipped 와 다르다),
+// 재점검 시작 = 승인 전이 시각.
+const SKIP_TR = [
+  t(null, "Pending", 0), t("Pending", "Preflight", 2), t("Preflight", "Executing", 8, { actor: "stepper" }),
+  t("Executing", "Executing", 15), t("Executing", "Succeeded", 30),
+];
+const GRANT = { batch_id: "b1", by: "mason", at: "2026-10-08T03:15:08Z", round_seq: 3, env_listed: false };
+
+test("생략 승인 성공: 미리보기·컨펌 omitted, 사전 점검 끝 = 재점검 시작 = 승인 전이, 구획 ① 은 사전 점검의 완료", () => {
+  const j = job({ state: "Succeeded", transitions: SKIP_TR, skip_preview_grant: GRANT, sched_wait_seconds: 0,
+                  phase_refs: { preflight: "pod/a", exec_preflight: "pod/c", execution: "vcjob/j1" } });
+  const m = deriveJobStages(j);
+  expect(statuses(j)).toEqual({ preflight: "done", preview: "omitted", confirm: "omitted", exec_preflight: "done",
+                                execution: "done" });
+  expect(m.skipGrant).toEqual({ by: "mason", roundSeq: 3 });
+  expect(step(j, "preflight").end).toBe("2026-10-08T03:15:08Z");
+  expect(step(j, "exec_preflight").start).toBe("2026-10-08T03:15:08Z");
+  expect(step(j, "preview").start).toBeNull();
+  expect(m.pre.status).toBe("done");
+  expect(m.gate?.status).toBe("omitted");
+  expect(m.gate?.actor).toBeNull();
+});
+
+test("생략 승인 진행 중·실패: 미리보기·컨펌은 그대로 omitted(돈 적이 없다 -- 실패·실행 안 됨으로 칠하지 않는다)", () => {
+  const running = job({ state: "Executing", transitions: SKIP_TR.slice(0, 3), skip_preview_grant: GRANT,
+                        phase_refs: { preflight: "pod/a", exec_preflight: "pod/c" } });
+  expect(statuses(running)).toEqual({ preflight: "done", preview: "omitted", confirm: "omitted", exec_preflight: "running",
+                                      execution: "waiting" });
+  const failed = job({ state: "Failed", reason_code: "execution_failed", skip_preview_grant: GRANT,
+                       transitions: [...SKIP_TR.slice(0, 4), t("Executing", "Failed", 30)],
+                       phase_refs: { preflight: "pod/a", exec_preflight: "pod/c", execution: "vcjob/j1" } });
+  expect(statuses(failed)).toEqual({ preflight: "done", preview: "omitted", confirm: "omitted", exec_preflight: "done",
+                                     execution: "failed" });
+});
+
+test("ssc D2 보류(a): 생략 승인 뒤 재점검 제출이 보류되면 재점검 행 시작은 모름, ② 구획 시작은 승인 전이 시각으로 메운다", () => {
+  // ssc 고유(dms-k8s 엔 보류 로직이 없다): stageModel 의 보류 표시 자리가 둘(재점검 행 시작·② 구획 시작 메움) -- 둘 다 confirmT ?? grantT.
+  const j = job({ state: "Executing", transitions: SKIP_TR.slice(0, 3), skip_preview_grant: GRANT,
+                  phase_refs: { preflight: "pod/a" } });
+  const m = deriveJobStages(j, [deferredEv("exec_preflight", 1, 20)]);
+  expect(m.hold).toMatchObject({ phase: "exec_preflight", attempt: 1, max: 4 });
+  const ep = m.steps.find((s) => s.id === "exec_preflight")!;
+  expect(ep.held).toEqual({ attempt: 1, max: 4 });                  // 보류 표시는 재점검 행
+  expect(ep.start).toBeNull();                                      // 파드 제출 시각은 기록되지 않는다(보류 뒤)
+  expect(m.exec.start).toBe("2026-10-08T03:15:08Z");                // ② 시작 = 승인 전이(컨펌 전이가 없다)
+  expect(m.steps.filter((s) => s.id === "preview" || s.id === "confirm").map((s) => [s.status, s.held]))
+    .toEqual([["omitted", null], ["omitted", null]]);
+});
+
+test("ssc D2 보류(b): 승인 전에 미리보기 제출이 보류됐던 흔적이 있어도 미리보기 행은 omitted 그대로, 보류 표시 없음", () => {
+  // stepper 가 미리보기 제출을 보류(identity_recheck_deferred{phase: preview})한 뒤 다음 시도에서 생략 승인으로 넘어간 모양(T-L4).
+  const j = job({ state: "Executing", transitions: SKIP_TR.slice(0, 3), skip_preview_grant: GRANT,
+                  phase_refs: { preflight: "pod/a", exec_preflight: "pod/c" } });
+  const m = deriveJobStages(j, [deferredEv("preview", 1, 5)]);
+  expect(m.hold).toBeNull();
+  expect(m.steps.every((s) => s.held === null)).toBe(true);
+  expect(statuses(j)).toMatchObject({ preview: "omitted", confirm: "omitted", exec_preflight: "running" });
+  expect(m.steps.find((s) => s.id === "preview")!.status).toBe("omitted");
+  expect(m.steps.find((s) => s.id === "exec_preflight")!.start).toBe("2026-10-08T03:15:08Z");
+});
+
+test("구획 이름: 생략 승인 잡의 ① 은 「사전 점검(미리보기 생략)」·preflight, 낭독도 같은 이름 -- 미리보기를 거친 잡·scan 은 그대로", () => {
+  const skipped = deriveJobStages(job({ state: "Succeeded", transitions: SKIP_TR, skip_preview_grant: GRANT,
+                                        phase_refs: { preflight: "pod/a", exec_preflight: "pod/c", execution: "vcjob/j1" } }));
+  const previewed = deriveJobStages(job({ state: "Succeeded", phase_refs: ALL_REFS, transitions: SYNC_OK_TR }));
+  expect(isPreviewOmitted(skipped)).toBe(true);
+  expect(isPreviewOmitted(previewed)).toBe(false);
+  expect(stageTitle("pre", "previewed", { previewOmitted: true })).toBe("사전 점검(미리보기 생략)");
+  expect(stageCode("pre", "previewed", { previewOmitted: true })).toBe("preflight");
+  expect(stageTitle("pre", "previewed")).toBe("사전 점검·미리보기");
+  expect(stageCode("pre", "previewed")).toBe("preflight · preview");
+  expect(stageTitle("pre", "scan", { previewOmitted: true })).toBe("사전 점검");             // scan 은 원래 미리보기가 없다
+  expect(stageTitle("exec", "previewed", { previewOmitted: true })).toBe("실행");
+  expect(stageCode("exec", "previewed", { previewOmitted: true })).toBe("exec_preflight · execution");
+  expect(stageTitle("gate", "previewed", { previewOmitted: true })).toBe("작업 컨펌");
+  const running = { pre: "running", gate: "omitted", exec: "waiting" } as const;
+  const done = { pre: "done", gate: "omitted", exec: "waiting" } as const;
+  expect(stageAnnouncement(running, done, "previewed", { previewOmitted: true })).toBe("사전 점검(미리보기 생략) 단계: 완료");
+  expect(stageAnnouncement(running, done, "previewed")).toBe("사전 점검·미리보기 단계: 완료");
+});
+
+test("생략 승인 모양 방어: 객체가 아니면 승인 없음, 조각이 이상하면 그 조각만 모름(null) -- scan 엔 해당 없음", () => {
+  const base = job({ state: "Executing", transitions: SKIP_TR.slice(0, 3), phase_refs: { preflight: "pod/a" } });
+  expect(deriveJobStages({ ...base, skip_preview_grant: null }).skipGrant).toBeNull();
+  expect(deriveJobStages({ ...base, skip_preview_grant: "yes" as never }).skipGrant).toBeNull();
+  expect(statuses({ ...base, skip_preview_grant: null }).preview).toBe("done");          // 승인 없으면 옛 판정 그대로
+  expect(deriveJobStages({ ...base, skip_preview_grant: { by: 7, round_seq: -1 } as never }).skipGrant)
+    .toEqual({ by: null, roundSeq: null });
+  expect(deriveJobStages({ ...base, operation: "scan", skip_preview_grant: GRANT }).skipGrant).toBeNull();
 });

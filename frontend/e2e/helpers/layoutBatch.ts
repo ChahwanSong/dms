@@ -6,7 +6,8 @@ import { STORAGE_NAME } from "../harness/env";
 // E3(03-layout)의 배치 생성 화면 흐름. 단일 흐름(layoutSingle)과 따로 둔 이유는 그 파일 머리 주석 -- 03-layout.spec.ts 는
 // batchLayoutFlow 만 부르고, 흐름이 바뀌면 이 파일을 고친다. 2026-11-27 단계별 등록(dms-k8s 46caffe3·7bfa2be3·d7a228f2 이식): 배치는
 // 다섯 단계(작업 종류 → 스토리지 → 항목 → 옵션·실행 제어 → 이름·검토) + 하단 고정 바다. rm 으로 단계마다 L1·L3·L4 를 잰다(rm 이 안내
-// 상자가 가장 많다 -- 삭제 범위 요약·자동 삭제 경고·검토의 삭제 범위 전문·바 위 빨간 줄). dms-k8s 의 ③ 「PV 에서 경로 찾기」 시트(모달이
+// 상자가 가장 많다 -- 삭제 범위 요약·자동 삭제 경고·(2026-12-09 이식) 미리보기 생략 자식 토글과 「미리보기 없는 삭제 경고」·검토의
+// 삭제 범위 전문과 생략 경고 카드·바 위 빨간 줄). dms-k8s 의 ③ 「PV 에서 경로 찾기」 시트(모달이
 // 하단 바를 덮는가) 검사는 없다 -- dms-ssc 배치 생성엔 PV 도, 단계 안 모달도 없다.
 
 async function visit(page: Page, path: string, heading: string): Promise<void> {
@@ -95,9 +96,18 @@ export async function batchLayoutFlow(page: Page, width: number): Promise<void> 
   await expect(page.getByRole("note", { name: "자동 삭제 경고", exact: true })).toBeVisible();
   await assertLayoutSane(page, layout);                                       // ④
   await assertBlockedNextFocusesAck(page);
+  // 미리보기 생략(2026-12-09 dms-k8s afda35e6 이식): 부모 아래 자식 토글 「미리보기도 건너뛰기」를 켜면 「자동 삭제 경고」 대신 「미리보기
+  // 없는 삭제 경고」 상자가 같은 자리에 선다(체크는 하나) -- 들여쓴 자식 토글·더 긴 경고 문장(ssc 는 대상 종류·경로 바인딩 안내가 더
+  // 있다)이 375 에서 넘치지 않는지, 막힌 「다음」이 그 상자의 동의 체크로 포커스하는지 다시 잰다.
+  await page.getByLabel("미리보기도 건너뛰기", { exact: true }).check();
+  await expect(page.getByRole("note", { name: "미리보기 없는 삭제 경고", exact: true })).toBeVisible();
+  await expect(page.getByRole("note", { name: "자동 삭제 경고", exact: true })).toHaveCount(0);
+  await assertLayoutSane(page, layout);                                       // ④ 미리보기 생략
+  await assertBlockedNextFocusesAck(page);
   await page.getByLabel(/되돌릴 수 없다는 것을 이해했습니다/).check();
   await wizardNext(page, "이름·검토");
   await expect(page.getByRole("note", { name: "삭제 범위", exact: true })).toBeVisible();
+  await expect(page.getByRole("note", { name: "미리보기 생략 경고", exact: true })).toBeVisible();
   await assertLayoutSane(page, layout);                                       // ⑤(검토 카드·바 위 빨간 줄)
   if (width >= 1280) {
     await page.setViewportSize({ width: 768, height: 900 });

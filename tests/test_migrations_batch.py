@@ -80,3 +80,30 @@ def test_batch_id_backfilled_on_old_db(tmp_path):
         payload TEXT, state TEXT, created_at TEXT, updated_at TEXT)""")
     migrate(db)
     assert "batch_id" in _cols(db, "requests")
+
+
+def test_skip_preview_columns_on_new_db(tmp_path):
+    # 2026-12-09 미리보기 생략(dms-k8s 이식): 배치의 켠 사람(skip_preview_by)·켤 때의 스토리지 경로(skip_preview_binding -- ssc
+    # 고유)·잡의 생략 승인(skip_preview_grant) -- CREATE 경로.
+    db = Database.connect(f"sqlite:///{tmp_path}/m9.db"); migrate(db)
+    assert {"skip_preview_by", "skip_preview_binding"} <= _cols(db, "batches")
+    assert "skip_preview_grant" in _cols(db, "data_jobs")
+
+
+def test_skip_preview_columns_backfilled_on_old_db(tmp_path):
+    # 구형(자동 확인 시점 형상): 세 열 없이 만든 뒤 migrate 가 ALTER 로 보강하는지 -- 양쪽에 없으면 라이브에서만 컬럼이 없다
+    # (슬라이스 14 교훈). 기배포 행은 NULL = 꺼짐·바인딩 없음·승인 없음(종전 동작).
+    db = Database.connect(f"sqlite:///{tmp_path}/m10.db")
+    db.execute("""CREATE TABLE batches (batch_id TEXT PRIMARY KEY, operation TEXT,
+        requester_id TEXT, actor TEXT, status TEXT, max_concurrency INTEGER,
+        options TEXT, note TEXT, item_count INTEGER, succeeded_count INTEGER,
+        failed_count INTEGER, created_at TEXT, updated_at TEXT,
+        priority TEXT, node_count INTEGER, owner_username TEXT, auth_method TEXT,
+        procs_per_node INTEGER, name TEXT, preview_round INTEGER, auto_confirm_by TEXT)""")
+    db.execute("""INSERT INTO batches VALUES ('b1','sync','ops','ops','Completed',1,'{}',NULL,0,0,0,'t','t',
+        NULL,NULL,NULL,'session',NULL,NULL,NULL,'ops')""")
+    migrate(db)
+    assert {"skip_preview_by", "skip_preview_binding"} <= _cols(db, "batches")
+    assert "skip_preview_grant" in _cols(db, "data_jobs")
+    row = db.query_one("SELECT auto_confirm_by, skip_preview_by, skip_preview_binding FROM batches WHERE batch_id = 'b1'")
+    assert row == {"auto_confirm_by": "ops", "skip_preview_by": None, "skip_preview_binding": None}

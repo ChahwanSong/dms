@@ -179,3 +179,14 @@ def test_build_flow_confirm_exits_of_a_preview_ready_batch_leave_the_confirm_sta
     ]})
     assert flow["exits"] == {**dict.fromkeys(FLOW_EXIT_STAGES, 0), "confirm": 9, "batch": 2}
     assert flow["edges"]["running>batch"] == 4 and flow["edges"]["running>confirm"] == 0
+
+
+def test_build_flow_drops_the_skip_preview_approval_edge():
+    # 미리보기 생략 배치의 원자 승인(2026-12-08 dms-k8s, 2026-12-09 ssc 이식)은 Preflight → Executing 이다 -- 같은 사전 점검 단계
+    # 안의 이동이라(exec_preflight 는 사전 점검으로 센다) 엣지도 이탈도 아니다. 그 뒤 재점검 거부는 기존 「Executing → Rejected(pre=1)
+    # = 사전 점검 이탈」로 센다.
+    flow = build_flow({"window_seconds": 300, "saturated": False, "rows": [
+        _row("data_job", "Preflight", "Executing", 3),
+    ]})
+    assert flow["edges"] == dict.fromkeys(FLOW_EDGES, 0)
+    assert flow["exits"] == dict.fromkeys(FLOW_EXIT_STAGES, 0) and flow["done"] == 0

@@ -60,7 +60,12 @@ def confirm_gated(operation) -> bool:
     """미리보기 → (사람의) 「배치 확인」을 거쳐야 실행되는 연산인가. scan 만 게이트가 없다 -- sync·rm, 그리고 DB 변조로
     들어온 미지 연산은 게이트 쪽으로 읽는다(fail-closed). 배치 생성 상태·Queued 재생성 뒤 복귀·:rescan·orchestrator 의
     Running 분기가 이 술어 하나를 쓴다 -- 두 벌이면 한쪽만 rm 을 모르는 순간 확인된 자식이 영영 멈추거나(Running 분기가
-    rm 을 scan 으로 읽던 2026-10-21 이전 모양) 사람이 본 적 없는 미리보기가 실행된다."""
+    rm 을 scan 으로 읽던 2026-10-21 이전 모양) 사람이 본 적 없는 미리보기가 실행된다.
+
+    뜻(「이 연산은 확인 게이트를 거친다」)은 미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 ssc 이식) 뒤에도 그대로다 -- 바뀐 것은
+    게이트를 **통과하는 근거**가 둘이 된 것뿐이다: (a) 배치 확인 도장이 지금 미리보기 지문과 같다(confirmed_fingerprint), 또는
+    (b) 생략 배치의 원자 승인(data_jobs.skip_preview_grant -- Preflight → Executing 순간 배치 행(Running·켠 사람 = 자동 확인자·계정
+    자격·연산 집합)·요청 행(비종단·같은 배치)·Materialized 연결과 한 문장으로 묶인 기록, skip_preview 모듈)."""
     return operation != Operation.SCAN.value
 
 
@@ -76,6 +81,21 @@ def auto_confirmable(operation) -> bool:
     연산인가. 세 곳이 이 술어 하나를 쓴다 -- 두 벌이면 켜는 라우트와 확인하는 루프가 어긋나 「켰는데 영영 사람 대기」나
     「막았는데 DB 행으로는 자동 확인」이 된다. 단건 sync·rm 은 이 경로 밖이다(배치 자식만 orchestrator 가 확인한다)."""
     return operation in AUTO_CONFIRMABLE_OPERATIONS
+
+
+# 미리보기 생략(2026-12-08 dms-k8s 사용자 요청 「미리보기 후 자동 실행 … 미리보기도 skip 하는 기능」, 2026-12-09 ssc 이식)을 켤 수
+# 있는 연산 -- **명시 집합**이고 자동 확인 집합의 부분집합이다(생략은 자동 실행의 상위 단계 -- tests/test_domain_batch.py 가 ⊆ 를
+# 고정한다). 따로 두는 이유: 나중에 「rm 은 생략 불가」 같은 결정이 생겨도 자동 확인 집합을 건드리지 않게. scan 은 원래 미리보기가
+# 없고, 미지 연산은 생략하지 않는다(fail-closed).
+SKIP_PREVIEW_OPERATIONS = frozenset({Operation.SYNC.value, Operation.RM.value})
+
+
+def skip_previewable(operation) -> bool:
+    """미리보기 생략을 켜고(생성·실행 설정 변경 422 skip_preview_sync_rm_only) 실제로 건너뛰는(skip_preview.skip_preview_hold
+    → orchestrator 의 넘김·Running 분기, stepper 승인 SQL 의 연산 목록) 연산인가. 이 술어 하나를 모두가 쓴다 -- 두 벌이면
+    켜는 라우트와 건너뛰는 루프가 어긋난다. 단건 sync·rm 은 이 경로 밖이다(배치 자식만 -- 단건은 사람이 미리보기를 보고
+    컨펌한다)."""
+    return operation in SKIP_PREVIEW_OPERATIONS
 
 
 class Tool(StrEnum):

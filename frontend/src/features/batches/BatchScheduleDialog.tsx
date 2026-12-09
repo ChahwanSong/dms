@@ -13,7 +13,7 @@ import {
 } from "../../lib/batchSchedule";
 import { storageText } from "../../lib/batchStorage";
 import type { Batch, BatchSchedule } from "../../lib/types";
-import { useBatches } from "./useBatches";
+import { isSkipPreview, useBatches } from "./useBatches";
 import {
   useBatchForSchedule, useCreateBatchSchedule, useSchedulePreview, useUpdateBatchSchedule, type PreviewRequest,
 } from "./useBatchSchedules";
@@ -28,11 +28,14 @@ interface Target {
   // itemCount null = 모름(스케줄 행의 배치 요약이 변조된 값을 null 로 접는다) — 0(항목 없음)과 다르다.
   id: string; name: string | null; operation: string; status: string; itemCount: number | null;
   autoConfirm: boolean; destructive: boolean; storage: string;
+  // 미리보기 생략(2026-12-09 dms-k8s 이식) -- 회차마다 사전 점검 뒤 미리보기·확인 없이 실행(자동 실행의 상위 단계, sync·rm 만). 부재 = 꺼짐.
+  skipPreview: boolean;
 }
 function targetFromBatch(b: Batch): Target {
   return {
     id: b.batch_id, name: b.name ?? null, operation: b.operation, status: b.status, itemCount: b.item_count,
     autoConfirm: b.auto_confirm === true, destructive: isDestructiveBatch(b.operation, b.options),
+    skipPreview: isSkipPreview(b),
     // 배치 목록의 스토리지 필드는 서버가 실을 때만 있다(옛 서버면 「—」).
     storage: storageText(b.operation, b),
   };
@@ -45,6 +48,7 @@ function targetFromSchedule(s: BatchSchedule): Target | null {
     autoConfirm: b.auto_confirm === true,
     // 서버 판정(행의 최상위 destructive — 지금 배치의 옵션까지 본 값)이 있으면 그것을, 없으면 요약의 연산·옵션으로.
     destructive: typeof s.destructive === "boolean" ? s.destructive : isDestructiveBatch(b.operation, b.options),
+    skipPreview: isSkipPreview(b),
     storage: storageText(b.operation, b),
   };
 }
@@ -189,7 +193,8 @@ export function BatchScheduleDialog({ open, onOpenChange, trigger, schedule, sch
           {target !== null && (
             <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-xs text-muted">
               <dt>작업</dt>
-              <dd className="text-ink">{target.operation}{confirmOp && (target.autoConfirm ? " · 미리보기 후 자동 실행" : " · 사람이 확인")}</dd>
+              <dd className="text-ink">{target.operation}{confirmOp && (target.skipPreview ? " · 미리보기 없이 실행"
+                : target.autoConfirm ? " · 미리보기 후 자동 실행" : " · 사람이 확인")}</dd>
               <dt>대상 스토리지</dt><dd className="break-all text-ink">{target.storage}</dd>
               <dt>지금 상태</dt><dd className="text-ink">{batchStatusLabel(target.status)}</dd>
               <dt>항목</dt>
@@ -272,8 +277,13 @@ export function BatchScheduleDialog({ open, onOpenChange, trigger, schedule, sch
                 : `회차마다 자식 요청 ${target.itemCount.toLocaleString("ko-KR")}개가 새로 생깁니다${
                   keepRoundsKnown(keep) ? `(최근 ${keep}회차만 보존 — 오래된 회차는 자동으로 정리합니다)` : ""}.`}</p>
             )}
+            {/* 미리보기 생략(2026-12-09 이식): 회차가 사전 점검 뒤 바로 실행된다(비파괴 sync 는 이 안내 한 줄이 전부 -- 무장 동의가
+                없다). 배치 요청자가 그 회차에 root 자격이 없으면 그 회차는 미리보기를 거친다(서버 skip_preview_hold 의 요청자 단계). */}
             {confirmOp && (
-              <p>{target.autoConfirm
+              <p>{target.skipPreview
+                ? "이 배치는 「미리보기 없이 실행」이 켜져 있어 회차마다 사전 점검 뒤 미리보기·사람 확인 없이 실행됩니다(배치 "
+                  + "요청자가 그 순간 root 자격이 없으면 그 회차는 미리보기를 거칩니다)."
+                : target.autoConfirm
                 ? "이 배치는 「미리보기 후 자동 실행」이 켜져 있어 회차마다 미리보기가 끝나면 사람 확인 없이 실행됩니다."
                 : "회차마다 사람이 확인해야 하며, 확인하지 않으면 미리보기 만료 시간(사이트 설정, 기본 24시간)이 지나 실패로 집계되고, 확인 대기 중의 다음 회차는 건너뜁니다."}</p>
             )}
@@ -293,14 +303,20 @@ export function BatchScheduleDialog({ open, onOpenChange, trigger, schedule, sch
         {target !== null && target.destructive && (
           <div role="note" aria-label="반복 삭제 경고"
                className="rounded-lg border border-bad/30 bg-badbg px-3 py-2 text-sm text-bad">
+            {/* 미리보기 생략 배치는 문장을 더 강하게(무장 동의 키는 acknowledge_irreversible 그대로, 문구만). */}
             <p className="font-medium">{target.operation === "rm"
-              ? `회차마다 이 배치의 대상 전체를 root 권한으로 다시 삭제합니다${target.autoConfirm ? "(자동 실행 — 사람 확인 없이)" : ""} — 되돌릴 수 없습니다`
-              : "회차마다 delete 옵션으로 목적지에서 소스에 없는 항목을 root 권한으로 삭제합니다 — 되돌릴 수 없습니다"}</p>
-            <p className="mt-1 text-xs">동의한 뒤 배치의 대상·옵션이 바뀌면 스케줄이 자동으로 일시정지되고, 다시 켤 때 다시 동의해야 합니다.</p>
+              ? `회차마다 이 배치의 대상 전체를 root 권한으로 다시 삭제합니다${target.skipPreview
+                  ? "(미리보기도 확인도 없이 — 회차마다 root 로 삭제)" : target.autoConfirm ? "(자동 실행 — 사람 확인 없이)" : ""} — 되돌릴 수 없습니다`
+              : `회차마다 delete 옵션으로 목적지에서 소스에 없는 항목을 root 권한으로 삭제합니다${target.skipPreview
+                  ? "(미리보기도 확인도 없이)" : ""} — 되돌릴 수 없습니다`}</p>
+            {/* 지문(batch_fingerprint)은 실행 확인 방식(자동 실행·미리보기 생략)도 본다 -- 끄는 쪽도 일시정지다(서버 batch_schedule_batch_changed). */}
+            <p className="mt-1 text-xs">동의한 뒤 배치의 대상·옵션·실행 확인 방식(자동 실행·미리보기 생략)이 바뀌면 스케줄이 자동으로 일시정지되고, 다시 켤 때 다시 동의해야 합니다.</p>
             <label className="mt-2 flex items-start gap-2 font-medium">
               <input type="checkbox" className="mt-0.5" aria-required="true" checked={ack}
                      onChange={(e) => setAck(e.target.checked)} />
-              <span>반복 실행이 되돌릴 수 없는 삭제를 만든다는 것을 이해했습니다(필수)</span>
+              <span>{target.skipPreview
+                ? "반복 실행이 미리보기도 확인도 없이 되돌릴 수 없는 삭제를 만든다는 것을 이해했습니다(필수)"
+                : "반복 실행이 되돌릴 수 없는 삭제를 만든다는 것을 이해했습니다(필수)"}</span>
             </label>
           </div>
         )}

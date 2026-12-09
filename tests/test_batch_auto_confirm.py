@@ -499,6 +499,37 @@ def test_held_auto_batch_can_still_be_confirmed_by_a_human(db):
     assert client.post(f"/api/admin/batches/{bid}:confirm", json={"preview_round": 0}).status_code == 200
 
 
+def test_event_messages_name_the_round_and_the_preview_pass_apart(db):
+    # dms-k8s d54 실증 nit ①(2026-12-08 dddb2903, 2026-12-09 ssc 이식): 같은 배치의 이벤트 문구에서 「round N」이 생략 보류
+    # (batch_skip_preview_held)는 회차(batch_rounds.round_seq), 자동 확인 보류·자동 확인은 미리보기 차수(batches.preview_round)라 한
+    # 실행에 「round 1」과 「round 2」가 같이 찍혔다. 「round N」은 늘 회차, 미리보기 차수는 「preview pass N」으로 가른다.
+    class Off(_S):
+        privileged_requesters = frozenset({"someone-else"})
+    repos = Repositories(db)
+    _ops(repos)
+    bid = _batch(repos)
+    _confirmpending_child(repos, bid, 0)
+    db.execute("UPDATE batches SET preview_round = 2 WHERE batch_id = :b", {"b": bid})
+    db.execute("INSERT INTO batch_rounds (batch_id, round_seq, started_at, floor_order, via, actor, requeued) "
+               "VALUES (:b, 1, 't', NULL, 'rescan', 'ops', 1)", {"b": bid})
+    BatchOrchestrator(repos, settings=Off()).run_once()
+    held = _events(db, "batch_auto_confirm_held")
+    assert len(held) == 1
+    assert held[0]["message"].startswith(f"batch {bid} round 1 (preview pass 2): auto-confirm held "), held
+    BatchOrchestrator(repos, settings=_S()).run_once()
+    assert repos.batches.get(bid)["status"] == "Running"
+    done = _events(db, "batch_auto_confirmed")
+    assert len(done) == 1
+    assert done[0]["message"].startswith(f"batch {bid} round 1 (preview pass 2): auto-confirmed 1/1 "), done
+    # 회차 경계가 없는(생성 회차 0) 배치는 round 0 -- 미리보기 차수와 따로 센다
+    bid0 = _batch(repos)
+    _confirmpending_child(repos, bid0, 0)
+    db.execute("UPDATE batches SET preview_round = 1 WHERE batch_id = :b", {"b": bid0})
+    BatchOrchestrator(repos, settings=_S()).run_once()
+    assert any(e["message"].startswith(f"batch {bid0} round 0 (preview pass 1): auto-confirmed ")
+               for e in _events(db, "batch_auto_confirmed"))
+
+
 def test_batch_detail_reports_the_hold_with_the_same_predicate(db):
     client = TestClient(_app(db, DMS_PRIVILEGED_REQUESTERS="someone-else"))
     repos = client.app.state.repos

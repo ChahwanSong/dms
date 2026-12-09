@@ -22,6 +22,14 @@ run_once 는 **포화 틱**(집힌 행 = 상한, 수화 불가 행 포함)에만
 없다). JSON 이 깨진 행은 claim 이 건너뛰고 보고한다(claim_row_unreadable, 감속) -- 예전엔 그런 한 행이 claim 을 예외로 죽여
 stepper 전체가 멈췄다. 진단 이벤트 감속 표식(_throttle_marks)은 프로세스 메모리다(_summary_deferrals 선례 -- 위의 「인스턴스
 필드 = 틱 상태」의 예외는 둘 다 진단·시계용이고 정확성은 DB 가 정한다).
+
+미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 ssc 이식 -- skip_preview 모듈): 생략 배치의 sync·rm 자식은 Preflight 성공 지점에서
+원자 승인(_skip_preview → DataJobsRepository.enter_execution_skipping_preview)을 받아 PreviewRunning·ConfirmPending 없이 Executing
+으로 간다. 그 뒤는 확인받은 자식과 같다(다음 틱 Executing 분기의 exec_preflight → 실행). 판정이 어긋나면 지금처럼 미리보기를 낸다.
+승인은 LDAP 를 부르지 않는다(위 보조 그룹 재확인 문장 그대로 -- 재확인은 _build_spec 을 지나는 제출 직전에만 돈다). 그래서 생략
+자식의 재확인 지점은 preflight·exec_preflight·execution 셋이다(미리보기 제출 하나만큼 준다). 승인 뒤 _build_spec 관문(LDAP 재확인·
+신원·특권·노드·경로)에 걸리면 상태가 Executing 이라 Rejected 가 아니라 Failed 다(_fail_closed). ssc 는 k8s 의 「컨펌 관문 재확인」
+단계가 없다 -- 미리보기 경로의 _confirm_child 에도 없다.
 """
 import hashlib
 import json
@@ -34,7 +42,7 @@ from .artifact_base import (PROCESS_RUNNER, availability_check, identity_job_ids
                             static_base_problem, strip_scheme)
 from .batch_cancel import CANCEL_MARK_EVENT, CANCEL_REASON
 from .db import iso_epoch, iso_plus, utc_now_iso
-from .domain import DataJobState, TERMINAL_DATA_JOB_STATES, chown_problem, managed_abs_path
+from .domain import DataJobState, TERMINAL_DATA_JOB_STATES, chown_problem, managed_abs_path, skip_previewable
 from .execution import ExecStatus, ExecutionError, JobSpec
 from .execution_manifests import (RM_TARGET_KINDS, parse_execution_reason, parse_preflight_reason,
                                   processes_per_node, worker_pod_count)
@@ -44,6 +52,7 @@ from .identity import (LDAP_TICK_BUDGET_SECONDS, PRIVILEGE_NEVER, IdentityDeadli
 from .node_cpu import DEFAULT_NODE_CPU_RESERVE_MILLICORES, node_cpu_cap, per_node_limit
 from .placement import TOOL_TO_POLICY
 from .repositories.node_exclusions import blocked_nodes, candidate_nodes
+from .skip_preview import skip_preview_hold
 
 logger = logging.getLogger(__name__)
 
@@ -1245,12 +1254,70 @@ class JobStepper:
             # scan: 바로 execution. (sync/rm preview는 Task 7)
             if job["operation"] == "scan":
                 return self._submit_execution(job, DataJobState.RUNNING)
-            return self._submit_preview(job)  # Task 7에서 구현
+            # 미리보기 생략 배치의 자식이면 원자 승인으로 Executing 에 바로 간다(_skip_preview -- None = 생략 안 함, 미리보기로).
+            granted = self._skip_preview(job)
+            if granted is not None:
+                return granted
+            return self._submit_preview(job)
         # diag= 를 넘기지 않는 이유: _preflight_reason 이 이미 박제했다(전이 전).
         reason = self._preflight_reason(job, "preflight", ref,
                                         reason_code="preflight_failed")
         self._finalize(job, DataJobState.REJECTED, reason_code=reason, polled=True)
         return "Rejected"
+
+    def _skip_preview(self, job) -> "str | None":
+        """미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 ssc 이식 -- skip_preview 모듈)의 결정점: sync·rm 잡의 Preflight 가 성공한
+        바로 그 지점. 반환 None = 생략하지 않는다(호출자가 지금처럼 미리보기를 낸다), 문자열 = 그 상태로 끝났거나 진행했다. 결정점이
+        orchestrator 가 아니라 여기인 이유: Preflight 성공과 미리보기 제출이 같은 스텝이라 orchestrator 가 끼어들 틈이 없다.
+        Preflight(사전 점검 -- 사용자가 말한 「사전작업」)는 유지되고, 다음 틱의 Executing 분기가 지금처럼 exec_preflight(재점검) →
+        실행을 낸다(확인을 마친 자식과 같은 자리).
+
+        판정은 payload 플래그가 아니라 배치 행으로만 한다(단건에는 절대 적용하지 않는다 -- batch_id 가 없으면 None):
+          1) 잡 연산이 생략 집합(domain.skip_previewable)이 아니면 None.
+          2) 요청의 batch_id → 배치 행. skip_preview_hold 가 None 이 아니거나(꺼짐·보류 -- ssc 는 경로 바인딩·배치 요청자 자격까지)
+             배치가 Running 이 아니면 None.
+          3) (ssc: 컨펌 관문 재확인 없음 -- 미리보기 경로의 _confirm_child 에도 없다. LDAP 도 부르지 않는다 -- 재확인은 다음 틱
+             exec_preflight 제출의 _build_spec 이 한다.)
+          4) 저장소 원자 승인(DataJobsRepository.enter_execution_skipping_preview -- batches FOR SHARE 아래 한 문장 CAS: 잡 Preflight·
+             요청의 유일한 잡·(ssc) 요청 비종단 + 같은 배치·연산과 도구 짝·Materialized 연결·배치 Running·두 칸 같은 사람·계정 자격).
+             통과하면 "Executing".
+          5) 0 행이면 먼저 취소를 다시 본다(_stop_for_batch_cancel -- 취소가 승인 트랜잭션과 겹쳐 커밋됐으면 FOR SHARE 가 그 커밋을
+             기다린 뒤 0 행이다; 여기서 Cancelled 로 끝내지 않으면 취소 200 직후 미리보기 vcjob 이 생긴다). 아니면 잡을 다시 읽어 아직
+             Preflight 면 정보 이벤트 batch_child_skip_preview_fallback 을 남기고 None(미리보기로 -- 물러서는 방향이 늘 안전 쪽이다;
+             생략은 「더 빠른 길」이고 막히면 원래 길이 있다), 다른 상태면(겹친 stepper) 그 상태.
+        물러섬 이벤트는 잡마다 _EVENT_THROTTLE_SECONDS 에 한 번이다(_throttled): 물러선 뒤 미리보기 제출이 D2 보류(LDAP 장애)·노드
+        차단으로 상태를 바꾸지 않고 돌아오면 다음 틱이 같은 Preflight 성공 지점에서 다시 판정해, 매 틱 같은 이벤트가 쌓였다."""
+        if not skip_previewable(job.get("operation")):
+            return None
+        req = self._repos.requests.get(job["request_id"])
+        bid = req.get("batch_id") if req is not None else None
+        if not isinstance(bid, str) or bid == "":
+            return None
+        batch = self._repos.batches.get(bid)
+        if batch is None or skip_preview_hold(self._repos, self._settings, batch) is not None:
+            return None
+        if batch["status"] != "Running":
+            return None
+        by = batch["skip_preview_by"]
+        env_listed = by in frozenset(self._settings.privileged_requesters)
+        if self._repos.data_jobs.enter_execution_skipping_preview(
+                job["job_id"], request_id=job["request_id"], batch_id=bid, operation=job["operation"], by=by,
+                env_listed=env_listed):
+            return DataJobState.EXECUTING.value
+        if self._stop_for_batch_cancel(job):
+            return DataJobState.CANCELLED.value
+        current = self._repos.data_jobs.get_job(job["job_id"])
+        if current is None:
+            return "gone"
+        if current["state"] != DataJobState.PREFLIGHT.value:
+            return current["state"]
+        if self._throttled(("skip_fallback", job["job_id"])):
+            self._repos.observability.record_event(
+                component="stepper", severity="info", event_type="batch_child_skip_preview_fallback",
+                message=(f"batch {bid}: skip-preview approval did not hold for job {job['job_id']} "
+                         f"(consent, state or job rows changed) -- going through the preview")[:500],
+                request_id=job.get("request_id"))
+        return None
 
     def _submit_execution(self, job, running_state):
         jid = job["job_id"]

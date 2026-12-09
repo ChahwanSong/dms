@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import type { MouseEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowRight, Download, Plus, X } from "lucide-react";
-import { autoConfirmable, useCreateBatch } from "./useBatches";
+import { autoConfirmable, skipPreviewable, useCreateBatch } from "./useBatches";
 import type { BatchOp, CreateBatchBody } from "./useBatches";
+import { isDestructiveBatch } from "../../lib/batchSchedule";
+import { SKIP_ACK_TEXT_RM, SKIP_ACK_TEXT_SYNC, SKIP_BINDING_NOTE, SKIP_HOLD_NOTE, SKIP_RM_KIND_NOTE } from "./skipPreviewText";
 import { parseItemsCsv, serializeItemsCsv } from "../../lib/csv";
 import type { ScanRow, SyncRow } from "../../lib/csv";
 import { BatchStorageCards } from "./BatchStoragePicker";
@@ -22,7 +24,7 @@ import { FieldRow, OptionTokens, SubmitHints, SummaryList, SummaryRow } from "..
 import { useWizard, WizardActionBar, WizardShell, WizardStepCard, WizardStepper } from "../../components/form/Wizard";
 import type { WizardStep } from "../../components/form/Wizard";
 import { MoreText, OperationCards, OptionToggle, ReviewCard, SubSection } from "../../components/form/wizardParts";
-import { batchGates } from "./batchGates";
+import { ackGateLeaves, batchGates } from "./batchGates";
 import type { BatchStep } from "./batchGates";
 import { ApiError } from "../../lib/api";
 import { syncOwnership } from "../../lib/syncOwnership";
@@ -72,6 +74,14 @@ const AUTO_HELP: Partial<Record<BatchOp, string>> = {
   rm: "한 스토리지의 여러 경로를 삭제합니다(경로와 그 아래 전부 — 경로 자신이 심볼릭 링크면 링크만). 행마다 잡 하나가 "
     + "만들어지고, 항목별 미리보기(지울 항목 수)가 끝나면 「배치 확인」 없이 바로 삭제됩니다(자동 실행 켜짐).",
 };
+// 미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 ssc 이식)을 켜면 위 「미리보기가 끝나면」도 거짓이 된다(미리보기가 없다) -- 켠 동안은
+// 이 문장으로 말한다.
+const SKIP_KIND_HELP: Partial<Record<BatchOp, string>> = {
+  sync: "소스 스토리지 → 목적지 스토리지 한 쌍 안에서 여러 경로를 sync 합니다. 행마다 잡 하나가 만들어지고, 항목마다 사전 "
+    + "점검이 끝나면 미리보기·「배치 확인」 없이 곧바로 실행됩니다(미리보기 생략 켜짐).",
+  rm: "한 스토리지의 여러 경로를 삭제합니다(경로와 그 아래 전부 — 경로 자신이 심볼릭 링크면 링크만). 행마다 잡 하나가 "
+    + "만들어지고, 항목마다 사전 점검이 끝나면 미리보기·「배치 확인」 없이 곧바로 삭제됩니다(미리보기 생략 켜짐).",
+};
 
 const initial = {
   op: "scan" as BatchOp,
@@ -113,6 +123,11 @@ const initial = {
   // rm 자동 실행의 「되돌릴 수 없음」 동의 체크(필수): 켜야 제출이 풀리고 acknowledge_irreversible: true 로 실린다(서버도 본다 —
   // 422 batch_rm_auto_confirm_ack_required). 자동 실행 체크나 연산을 바꾸면 풀린다 — 지난 동의가 다른 설정으로 이어지지 않게.
   autoConfirmAck: false,
+  // 미리보기 생략(2026-12-08 dms-k8s 사용자 요청 「미리보기도 skip 하는 기능」, 2026-12-09 ssc 이식 -- 옵션, 기본 꺼짐): 「미리보기 후
+  // 자동 실행」의 자식 토글이다(부모가 켜졌을 때만 보이고, 부모를 끄면 함께 꺼진다 -- 서버 불변식 「생략 ⊂ 자동 실행」의 화면 모양).
+  // 켜면 항목마다 사전 점검 뒤 미리보기·확인 없이 실행된다. 파괴적 배치(rm·delete sync)는 위 autoConfirmAck 체크 하나로 동의를 받는다
+  // (rm 은 그 체크 하나가 acknowledge_irreversible·acknowledge_skip_preview 를 함께 싣는다 -- 문장이 두 사실을 다 말한다).
+  skipPreview: false,
 };
 
 export function BatchCreate() {
@@ -186,8 +201,18 @@ export function BatchCreate() {
   // rm 옵션 즉답(SubmitJob 과 같은 문구·규칙): recursive 해제는 서버 422 rm_recursive_required, stat+lite 는 invalid_option.
   const recursiveMissing = f.op === "rm" && !f.recursive;
   const statLiteConflict = f.op === "rm" && f.stat && f.lite;
-  // rm 자동 실행은 동의 체크가 있어야 만든다(서버 422 batch_rm_auto_confirm_ack_required 의 미러).
-  const rmAutoAckMissing = f.op === "rm" && f.autoConfirm && !f.autoConfirmAck;
+  // 실행 확인 방식(2026-12-09 미리보기 생략 이식): 직접 확인 / 미리보기 후 자동 실행 / 미리보기 없이 실행. skipOn 은 바디에
+  // skip_preview 가 실리는 조건과 같다(buildBody) -- 화면 문구는 이 하나를 본다(연산을 scan 으로 바꿔 체크만 남은 상태를 「생략」이라
+  // 말하지 않게).
+  const autoOn = autoConfirmable(f.op) && f.autoConfirm;
+  const skipOn = autoOn && skipPreviewable(f.op) && f.skipPreview;
+  // 파괴적 배치(rm·delete sync -- 서버 batch_scheduler.is_destructive 의 거울): 생략을 켤 때 「미리보기 없이 되돌릴 수 없음」 동의가
+  // 필요하다.
+  const destructive = isDestructiveBatch(f.op, { delete: f.delete });
+  // 동의 잎 둘은 한 식에서(batchGates.ackGateLeaves -- 서로 배타, 체크박스는 하나). rm 자동 실행(생략 아님)은 서버 422
+  // batch_rm_auto_confirm_ack_required, 생략 + 파괴적은 batch_skip_preview_ack_required 의 미러.
+  const { rmAutoAckMissing, skipAckMissing } = ackGateLeaves({
+    op: f.op, autoConfirm: autoOn, skipPreview: skipOn, destructive, ack: f.autoConfirmAck });
   const controlsInvalid = verboseQuietConflict || scanBatchFilesError !== null
     || brokenLimitError !== null || advancedError !== null
     || nodeCountError !== null || procsPerNodeError !== null || mcError !== null
@@ -198,7 +223,7 @@ export function BatchCreate() {
   const gates = batchGates({
     createPending: create.isPending, storagesError: storagesQ.isError, storageChosen, rowsCount: rows.length, incompleteRows,
     csvErrorCount: csvErrors.length, rmPathErrorCount: rmPathErrors.length, rmOverlapCount: rmOverlapErrors.length,
-    controlsInvalid, rmAutoAckMissing, op: f.op,
+    controlsInvalid, rmAutoAckMissing, skipAckMissing, op: f.op,
   });
   const blocked = gates.blocked;
 
@@ -340,6 +365,10 @@ export function BatchCreate() {
       ...(autoConfirmable(f.op) && f.autoConfirm && { auto_confirm: true as const }),
       // rm 은 동의 체크까지 켰을 때만 동의를 싣는다(체크 전에는 위 rmAutoAckMissing 이 제출을 막는다).
       ...(f.op === "rm" && f.autoConfirm && f.autoConfirmAck && { acknowledge_irreversible: true as const }),
+      // 미리보기 생략: 자동 실행과 함께 켰을 때만(skipOn). 파괴적이면 동의 체크까지 켰을 때만 동의를 싣는다(체크 전에는 skipAckMissing
+      // 이 제출을 막는다). rm 은 위 acknowledge_irreversible 과 같은 체크 하나에서 둘 다 나온다.
+      ...(skipOn && { skip_preview: true as const }),
+      ...(skipOn && destructive && f.autoConfirmAck && { acknowledge_skip_preview: true as const }),
     };
   }
 
@@ -434,7 +463,8 @@ export function BatchCreate() {
     { key: "storage", title: "스토리지", blocked: gates.gate.storage, reason: gates.barReason("storage"), value: storageValue },
     { key: "items", title: "항목", blocked: gates.gate.items, reason: gates.barReason("items"), value: `${rows.length}행` },
     { key: "controls", title: "옵션·실행 제어", blocked: gates.gate.controls, reason: gates.barReason("controls"),
-      value: `동시 ${f.mc.trim() || "?"}${autoConfirmable(f.op) ? ` · ${f.autoConfirm ? "자동 실행" : "직접 확인"}` : ""}` },
+      value: `동시 ${f.mc.trim() || "?"}${autoConfirmable(f.op)
+        ? ` · ${skipOn ? "미리보기 생략" : f.autoConfirm ? "자동 실행" : "직접 확인"}` : ""}` },
     // 마지막 단계의 blocked 는 「다음」이 아니라 최종 생성 게이트(= blocked)다.
     { key: "review", title: "이름·검토", blocked, reason: gates.barReason("review"), value: f.name.trim() || "이름 없음" },
   ];
@@ -450,10 +480,11 @@ export function BatchCreate() {
     create.mutate(buildBody(), { onSuccess: (r) => nav(`/admin/batches/${r.batch_id}`) });
   }
 
-  // 연산을 바꾸면 rm 동의는 늘 풀리고, rm 으로 들어올 때는 자동 실행도 꺼진 채 시작한다 — 다른 연산에서 켠 자동 실행을 되돌릴 수
-  // 없는 삭제가 조용히 물려받지 않게(sync↔scan 은 종전대로 체크를 남기고 싣지만 않는다).
+  // 연산을 바꾸면 rm 동의는 늘 풀리고, rm 으로 들어올 때는 자동 실행·미리보기 생략도 꺼진 채 시작한다 — 다른 연산에서 켠 자동
+  // 실행을 되돌릴 수 없는 삭제가 조용히 물려받지 않게(sync↔scan 은 종전대로 체크를 남기고 싣지만 않는다).
   const chooseOp = (op: BatchOp) =>
-    setF({ ...f, op, autoConfirmAck: false, ...(op === "rm" && f.op !== "rm" && { autoConfirm: false }) });
+    setF({ ...f, op, autoConfirmAck: false,
+           ...(op === "rm" && f.op !== "rm" && { autoConfirm: false, skipPreview: false }) });
 
   // ① 작업 종류 -- 연산 카드형 라디오(접근 이름 「연산」·라디오 이름 scan·sync·rm 은 옛 select 와 같다). 설명은 OPERATION_HELP 원문,
   // 고른 카드만 자동 실행이 켜져 있으면 AUTO_HELP(「눌러야 실행·삭제」가 거짓이 된다). 부제는 OPERATION_LABEL_BATCH(optionRules).
@@ -463,14 +494,18 @@ export function BatchCreate() {
       <OperationCards name="batch-operation" value={f.op} onChange={chooseOp}
                       options={(["scan", "sync", "rm"] as const).map((o) => ({
                         value: o, subtitle: OPERATION_LABEL_BATCH[o], danger: o === "rm",
-                        description: o === f.op && f.autoConfirm && AUTO_HELP[o] !== undefined ? AUTO_HELP[o] : OPERATION_HELP[o],
+                        description: o === f.op && skipOn && SKIP_KIND_HELP[o] !== undefined ? SKIP_KIND_HELP[o]
+                          : o === f.op && f.autoConfirm && AUTO_HELP[o] !== undefined ? AUTO_HELP[o] : OPERATION_HELP[o],
                       }))} />
     </div>
   );
 
   // 삭제 범위 bullet(무엇이·누구 권한으로·언제) -- ② 요약 note 와 ⑤ 전문 note 가 같은 문장을 쓴다. 지우는 순간은 배치 상세의
   // 「배치 확인」이라 강한 마찰(체크)은 거기 두고, 여기는 정보와 즉답만 둔다. 방향어는 단계 이름이다(「아래」는 단계로 나뉜 뒤 거짓).
-  const rmWhenBullet = f.autoConfirm
+  const rmWhenBullet = skipOn
+    ? <li>미리보기 생략이 켜져 있습니다 — 항목마다 사전 점검이 끝나는 즉시 미리보기·「배치 확인」 없이 삭제됩니다. 지울 대상을 실행
+        전에 볼 수 없습니다(④ 옵션·실행 제어).</li>
+    : f.autoConfirm
     ? <li>자동 실행이 켜져 있습니다 — 항목별 미리보기(지울 항목 수)가 끝나는 즉시 「배치 확인」 없이 삭제됩니다(④ 옵션·실행 제어).</li>
     : <li>만들기만 해서는 아무것도 지워지지 않습니다 — 항목별 미리보기(지울 항목 수)가 끝나면 배치 상세의 「배치 확인」에서
         검토하고 확인해야 삭제됩니다.</li>;
@@ -801,14 +836,34 @@ export function BatchCreate() {
           생략하는지를 도움말이 그대로 말한다(켜면 전문이 펼쳐진다). 진행 중에도 배치 화면의 「자동 실행 끄기」로 되돌릴 수 있다. */}
       {autoConfirmable(f.op) && (
         <OptionToggle label="미리보기 후 자동 실행" checked={f.autoConfirm} danger={f.op === "rm"}
-                      onChange={(e) => setF({ ...f, autoConfirm: e.target.checked, autoConfirmAck: false })}
-                      summary={f.op === "rm" ? AUTO_RUN_SUMMARY_RM : AUTO_RUN_SUMMARY}
-                      full={f.op === "rm" ? AUTO_RUN_HELP_RM : AUTO_RUN_HELP} />
+                      // 부모를 끄면 자식(미리보기 생략)도 꺼지고 동의도 풀린다(생략 ⊂ 자동 실행 -- 서버 불변식의 화면 모양).
+                      onChange={(e) => setF({ ...f, autoConfirm: e.target.checked, autoConfirmAck: false,
+                                              ...(!e.target.checked && { skipPreview: false }) })}
+                      // 자식이 켜졌으면 「미리보기는 그대로 돌고」가 거짓이 된다 -- 요약만 바꿔 말하고 전문은 접는다.
+                      summary={skipOn ? AUTO_RUN_SUMMARY_SKIP
+                        : f.op === "rm" ? AUTO_RUN_SUMMARY_RM : AUTO_RUN_SUMMARY}
+                      full={skipOn ? undefined : f.op === "rm" ? AUTO_RUN_HELP_RM : AUTO_RUN_HELP} />
+      )}
+      {/* 미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 ssc 이식): 부모 「미리보기 후 자동 실행」이 켜졌을 때만 바로 아래 자식 토글로
+          보인다(세그먼트 3칸은 375 폭에서 넘쳐 고르지 않았다). 켜면 항목마다 사전 점검(경로·권한) 뒤 미리보기(dry-run)·확인 없이 곧바로
+          실행된다(서버 stepper 의 원자 승인 -- 배치 행·켠 사람 자격·배치 요청자 자격·켤 때의 스토리지 경로를 그 순간 다시 본다). 실행
+          직전 재점검(exec_preflight)은 남는다. 들여쓰기는 부모에 딸린 설정이라는 표지다. */}
+      {autoOn && skipPreviewable(f.op) && (
+        <div className="space-y-1 pl-4 sm:pl-8">
+          <OptionToggle label="미리보기도 건너뛰기" title="미리보기도 건너뛰기 — 사전 점검 뒤 곧바로 실행"
+                        checked={f.skipPreview} danger={destructive}
+                        onChange={(e) => setF({ ...f, skipPreview: e.target.checked, autoConfirmAck: false })}
+                        summary={f.op === "rm" ? SKIP_SUMMARY_RM : SKIP_SUMMARY}
+                        full={f.op === "rm" ? SKIP_HELP_RM : SKIP_HELP} />
+          {/* ssc 고유(경로 바인딩): 생략은 켜는 순간(여기서는 생성)의 스토리지 경로에 묶인다 -- 서버 batches.skip_preview_binding. */}
+          {skipOn && <p className="text-xs text-muted">{SKIP_BINDING_NOTE}</p>}
+        </div>
       )}
       {/* rm 자동 실행(2026-10-21): 되돌릴 수 없는 root 삭제를 사람 확인 없이 하는 설정이라, 켜는 순간 경고와 **필수**
           동의 체크를 둔다 — 사람의 rm 「배치 확인」이 매번 받던 「되돌릴 수 없음」 체크를 켜는 순간 한 번 받는다(서버도
-          acknowledge_irreversible 을 본다). 위험=빨강 의미 체계(삭제 범위·제출 경고와 같은 토큰). */}
-      {f.op === "rm" && f.autoConfirm && (
+          acknowledge_irreversible 을 본다). 위험=빨강 의미 체계(삭제 범위·제출 경고와 같은 토큰). 미리보기 생략을 켜면 이 상자
+          **대신** 아래 「미리보기 없는 삭제 경고」 상자다(체크박스는 늘 하나 -- batchGates.ackGateLeaves). */}
+      {f.op === "rm" && f.autoConfirm && !skipOn && (
         <div role="note" aria-label="자동 삭제 경고"
              className="rounded-card border border-bad/30 bg-badbg p-3 text-sm text-bad">
           <p className="font-medium">미리보기가 끝나면 사람 확인 없이 root 권한으로 삭제됩니다 — 되돌릴 수 없습니다</p>
@@ -824,6 +879,31 @@ export function BatchCreate() {
             <input type="checkbox" className="mt-0.5" aria-required="true" data-wizard-nudge={!f.autoConfirmAck || undefined}
                    checked={f.autoConfirmAck} onChange={on("autoConfirmAck")} />
             <span>확인 없이 root 로 삭제되며 되돌릴 수 없다는 것을 이해했습니다(필수)</span>
+          </label>
+        </div>
+      )}
+      {/* 미리보기 없는 삭제 경고(2026-12-09 이식): 생략 + 파괴적(rm·delete sync). rm 은 체크 하나가 acknowledge_irreversible 과
+          acknowledge_skip_preview 를 함께 싣는다(문장이 두 사실을 다 말한다), sync(delete) 는 acknowledge_skip_preview 만. 모양·
+          data-wizard-nudge 는 위 상자와 같다(같은 자리 -- 자식 토글 아래). 비파괴 sync 는 동의 없이 토글의 경고 문구만 둔다. rm 은 ssc
+          고유 한 줄(미리보기가 없어 실행 직전 대상 종류를 미리보기와 대조하지 않는다 -- 2026-10-28 rm 종류 묶기가 생략 자식엔 없다)을 더
+          말한다. */}
+      {skipOn && destructive && (
+        <div role="note" aria-label="미리보기 없는 삭제 경고"
+             className="rounded-card border border-bad/30 bg-badbg p-3 text-sm text-bad">
+          <p className="font-medium">{f.op === "rm"
+            ? "사전 점검이 끝나면 미리보기도 사람 확인도 없이 root 권한으로 삭제됩니다 — 되돌릴 수 없습니다"
+            : "사전 점검이 끝나면 미리보기도 사람 확인도 없이 root 권한으로 미러 삭제(목적지에만 있는 파일 삭제)가 실행됩니다 — 되돌릴 수 없습니다"}</p>
+          <p className="mt-1 text-xs">
+            {f.op === "rm"
+              ? "지울 대상(항목 수)을 실행 전에 볼 수 없습니다. 항목을 추가하거나 다시 실행해도 사전 점검이 끝나는 즉시 삭제됩니다. "
+                + "지울 대상을 먼저 보려면 「미리보기도 건너뛰기」를 끄세요."
+              : "무엇이 지워질지 실행 전에 볼 수 없고, 실패는 일부를 바꾼 뒤에 날 수 있습니다. 먼저 보려면 「미리보기도 건너뛰기」를 끄세요."}
+          </p>
+          {f.op === "rm" && <p className="mt-1 text-xs">{SKIP_RM_KIND_NOTE}</p>}
+          <label className="mt-2 flex items-start gap-2 font-medium">
+            <input type="checkbox" className="mt-0.5" aria-required="true" data-wizard-nudge={!f.autoConfirmAck || undefined}
+                   checked={f.autoConfirmAck} onChange={on("autoConfirmAck")} />
+            <span>{f.op === "rm" ? SKIP_ACK_TEXT_RM : SKIP_ACK_TEXT_SYNC}</span>
           </label>
         </div>
       )}
@@ -856,7 +936,9 @@ export function BatchCreate() {
         ) : (
           <>
             {/* 설명은 단일 작업과 같은 문구(같은 dsync 옵션) -- 요약은 늘, 전문은 자세히·켜면(direct·quiet 도 d192 「칸 옆에」 그대로). */}
-            <OptionToggle label="delete" checked={f.delete} onChange={on("delete")}
+            {/* delete 를 바꾸면 미리보기 생략의 동의를 푼다(파괴적 여부가 바뀐다 -- 지난 동의가 다른 범위로 이어지지 않게). */}
+            <OptionToggle label="delete" checked={f.delete}
+                          onChange={(e) => setF({ ...f, delete: e.target.checked, autoConfirmAck: false })}
                           summary={HELP_SUMMARY.delete} full={SYNC_OPTION_HELP.delete} />
             <OptionToggle label="contents" checked={f.contents} onChange={on("contents")}
                           summary={HELP_SUMMARY.contents} full={SYNC_OPTION_HELP.contents} />
@@ -1037,13 +1119,15 @@ export function BatchCreate() {
             {body.owner_username && <SummaryRow label="실행 신원">{body.owner_username}</SummaryRow>}
             {/* 실행 확인 방식(sync·rm — scan 은 확인 단계가 없다). 바디에서 파생(화면 거짓말 금지). */}
             {body.operation === "sync" && (
-              <SummaryRow label="실행 확인">
-                {body.auto_confirm === true ? "자동 — 미리보기가 끝나면 바로 실행" : "직접 — 미리보기 후 「배치 확인」"}
+              <SummaryRow label="실행 확인" className={body.skip_preview === true && destructive ? "text-bad" : ""}>
+                {body.skip_preview === true ? "미리보기 없이 — 사전 점검 뒤 곧바로 실행(root)"
+                  : body.auto_confirm === true ? "자동 — 미리보기가 끝나면 바로 실행" : "직접 — 미리보기 후 「배치 확인」"}
               </SummaryRow>
             )}
             {body.operation === "rm" && (
               <SummaryRow label="실행 확인" className={body.auto_confirm === true ? "text-bad" : ""}>
-                {body.auto_confirm === true ? "자동 — 미리보기가 끝나면 확인 없이 삭제" : "직접 — 미리보기 후 「배치 확인」"}
+                {body.skip_preview === true ? "미리보기 없이 — 사전 점검 뒤 확인 없이 삭제(root)"
+                  : body.auto_confirm === true ? "자동 — 미리보기가 끝나면 확인 없이 삭제" : "직접 — 미리보기 후 「배치 확인」"}
               </SummaryRow>
             )}
             {/* 비운 동시 상한은 Number("")=0 이 아니라 "—"(제출은 그 상태로 막힌다) */}
@@ -1052,10 +1136,37 @@ export function BatchCreate() {
         </ReviewCard>
       </div>
       <div className="min-w-0 space-y-4">
+        {body.skip_preview === true && skipNote}
         {f.op === "sync" && syncConditions}
         {f.op === "rm" && rmScopeNote}
       </div>
     </div>
+  );
+
+  // 미리보기 생략 경고(2026-12-09 이식, ⑤ 오른쪽): 무엇을 건너뛰고 무엇이 남는지, 실패가 일부를 바꾼 뒤에 날 수 있다는 것과 진행 중
+  // 브레이크를 말한다. 위험 토큰은 rm 삭제 범위와 같다(빨강 -- sync 도: 사람이 결과를 보지 않고 바뀐다). 「④로 가기」만 둔다(끄는 곳이
+  // ④ -- 스토리지 「수정」은 이 카드와 무관하다). 바디(skip_preview)에서 파생(화면 거짓말 금지). ssc 에는 dms-k8s 의 경로 겹침 순서
+  // 관문이 없어 「남는 것」에 넣지 않는다 -- 대신 켤 때의 스토리지 경로 바인딩·요청자 자격(어긋나면 그 회차는 미리보기를 거친다)을 말한다.
+  const skipNote = (
+    <section className="min-w-0 rounded-xl border border-bad/30 bg-badbg px-4 py-4 text-xs text-bad sm:px-5" role="note"
+             aria-label="미리보기 생략 경고">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-bold text-bad">{f.op === "rm" ? "미리보기 없이 삭제" : "미리보기 없이 실행"}</h3>
+        <button type="button" onClick={() => wizard.go("controls")}
+                className="text-xs font-semibold text-accent hover:text-accenthover hover:underline hover:underline-offset-2">
+          <span aria-hidden>④로 가기</span><span className="sr-only">옵션·실행 제어로 가기</span>
+        </button>
+      </div>
+      <ul className="list-disc space-y-0.5 pl-5">
+        <li><strong>건너뛰는 것</strong>: 미리보기(dry-run) · 「배치 확인」 · 항목별 {f.op === "rm" ? "삭제 대상" : "대상"} 목록</li>
+        <li><strong>남는 것</strong>: 사전 점검 · 실행 직전 재점검</li>
+        <li>{f.op === "rm" ? "지울 대상을 실행 전에 볼 수 없고, 실패는 일부를 지운 뒤에 날 수 있습니다 — 되돌릴 수 없습니다."
+          : "무엇이 바뀔지 실행 전에 볼 수 없고, 실패는 일부를 바꾼 뒤에 날 수 있습니다."}</li>
+        {f.op === "rm" && <li>{SKIP_RM_KIND_NOTE}</li>}
+        <li>{SKIP_HOLD_NOTE}</li>
+        <li>진행 중에도 배치 화면에서 끌 수 있습니다(이미 실행 중인 항목은 끝까지 돕니다).</li>
+      </ul>
+    </section>
   );
 
   // 단계 카드 머리 한 줄. 스토리지는 옛 구획 caption 그대로.
@@ -1095,7 +1206,9 @@ export function BatchCreate() {
                     // rm 검토의 생성은 빨간 솔리드(사용자 결정 -- 주 동작 자체가 파괴적일 때만 destructive)
                     variant: body.operation === "rm" ? "destructive" : "primary",
                     describedBy: hints.length > 0 ? "batch-create-hints" : undefined }}
-          strip={wizard.current === "review" && body.operation === "rm" ? (body.auto_confirm === true
+          strip={wizard.current === "review" && body.operation === "rm" ? (body.skip_preview === true
+            ? "삭제는 되돌릴 수 없습니다. 미리보기 생략이 켜져 있어 항목마다 사전 점검이 끝나는 즉시 미리보기·「배치 확인」 없이 삭제됩니다."
+            : body.auto_confirm === true
             ? "삭제는 되돌릴 수 없습니다. 자동 실행이 켜져 있어 항목별 미리보기가 끝나는 즉시 「배치 확인」 없이 삭제됩니다."
             : "삭제는 되돌릴 수 없습니다. 항목별 미리보기에서 지울 대상을 본 뒤 배치 상세의 「배치 확인」에서 확인해야 삭제됩니다.")
             : undefined}
@@ -1125,3 +1238,18 @@ const AUTO_RUN_HELP_RM = "켜면 모든 항목의 미리보기(지울 항목 수
   + "보고 확인하는 단계를 건너뜁니다. 미리보기는 그대로 돌고 항목별로 남습니다. 진행 중에도 배치 화면에서 끌 수 있습니다.";
 const AUTO_RUN_HELP = "켜면 모든 항목의 미리보기가 끝나는 즉시 「배치 확인」 없이 실행(root)됩니다 — 미리보기 결과를 보고 "
   + "확인하는 단계를 건너뜁니다. 미리보기는 그대로 돌고 항목별로 남습니다. 진행 중에도 배치 화면에서 끌 수 있습니다.";
+// 미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 ssc 이식 -- ④ 자식 토글 「미리보기도 건너뛰기」). 요약은 늘 보이고 전문은 켜면
+// 펼쳐진다(OptionToggle). 무엇을 건너뛰고 무엇이 남는지, 실패가 일부를 바꾼 뒤에 날 수 있다는 것까지 말한다(생략을 고른 사람이
+// 받아들이는 비용). 「(root)」는 ssc 기존 자동 실행 문구의 관례다 -- 생략이 실제로 미리보기 없이 도는 것은 배치 요청자가 그 순간 root
+// 자격이 있을 때뿐이라(서버 skip_preview_hold 의 요청자 단계) 생략 경로에서 참이고, 자격이 없으면 그 회차는 미리보기를 거친다
+// (skipPreviewText.SKIP_HOLD_NOTE). 공유 동의·안내 문장은 skipPreviewText 에 있다(실행 설정 창과 같은 문장). dms-k8s 의 「경로
+// 겹침 순서」 관문은 ssc 에 없어 말하지 않는다.
+const AUTO_RUN_SUMMARY_SKIP = "아래 「미리보기도 건너뛰기」가 켜져 있어 미리보기 없이 실행됩니다.";
+const SKIP_SUMMARY = "사전 점검(경로·권한)만 거치고 미리보기(dry-run)·확인 없이 곧바로 실행(root)됩니다.";
+const SKIP_SUMMARY_RM = "사전 점검만 거치고 미리보기·확인 없이 곧바로 삭제(root)됩니다 — 되돌릴 수 없습니다.";
+const SKIP_HELP = "사전 점검(경로·권한)만 거치고 미리보기(dry-run)·확인 없이 곧바로 실행(root)됩니다. 무엇이 바뀔지 실행 전에 볼 수 "
+  + "없고, 실패는 일부를 바꾼 뒤에 날 수 있습니다. 실행 직전 재점검은 그대로 거칩니다. " + SKIP_HOLD_NOTE + " 진행 중에도 배치 "
+  + "화면에서 끌 수 있습니다(이미 실행 중인 항목은 끝까지 돕니다).";
+const SKIP_HELP_RM = "사전 점검만 거치고 미리보기·확인 없이 곧바로 삭제(root)됩니다. 지울 대상을 실행 전에 볼 수 없고 되돌릴 수 "
+  + "없습니다. 실행 직전 재점검은 그대로 거칩니다. " + SKIP_HOLD_NOTE + " 진행 중에도 배치 화면에서 끌 수 있습니다(이미 삭제 중인 "
+  + "항목은 끝까지 돕니다).";

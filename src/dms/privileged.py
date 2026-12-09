@@ -65,3 +65,19 @@ def privileged_admin_problem(settings, repos, username) -> "str | None":
     if account is None or account["disabled"] or account["role"] != "admin":
         return "not_admin"
     return None
+
+
+def batch_requester_problem(settings, repos, batch) -> "str | None":
+    """배치 **요청자**(실행 신원의 주인)가 지금도 root 로 자식을 돌릴 자격이 있는가 -- 배치 자식은 PRIVILEGE_IF_ELIGIBLE 이라
+    자격을 잃은 요청자의 자식은 거부가 아니라 LDAP 신원으로 조용히 강등된다. 사람 없이 도는 경로 둘이 같은 술어를 쓴다:
+    배치 스케줄 회차(batch_scheduler.arm_problem 6단계 -- batch_schedule_requester_not_privileged)와 미리보기 생략
+    (skip_preview.skip_preview_hold 5단계 -- skip_preview_requester_not_privileged, 2026-12-09). None 이면 자격 있음, 아니면:
+      privileged_admin_problem 의 세 값  요청자 이름으로 다시 본 지금 자격
+      "not_session"                    세션으로 만든 배치가 아니다(공유 토큰·옛 행 NULL -- 특권 배치는 세션 관리자만 만든다)
+    사유 코드는 호출자가 각자 `reason_code=` 키워드 리터럴로 고른다(privileged_admin_problem 과 같은 관례)."""
+    problem = privileged_admin_problem(settings, repos, batch.get("requester_id"))
+    if problem is not None:
+        return problem
+    if batch.get("auth_method") != "session":
+        return "not_session"
+    return None

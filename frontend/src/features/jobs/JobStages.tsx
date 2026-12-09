@@ -3,7 +3,7 @@ import { HelpTip } from "../../components/ui/HelpTip";
 import { stageHelp } from "../../lib/stateHelp";
 import {
   Ban, CircleAlert, CircleCheck, CircleDashed, CircleHelp, CircleMinus, CirclePause, CircleX, Hourglass,
-  Info, LoaderCircle, OctagonAlert, TimerOff, TriangleAlert, type LucideIcon,
+  Info, LoaderCircle, OctagonAlert, SkipForward, TimerOff, TriangleAlert, type LucideIcon,
 } from "lucide-react";
 import { reasonText } from "../../lib/api";
 import { kstStamp } from "../../lib/datetime";
@@ -19,7 +19,7 @@ import { JobProgress } from "./JobProgress";
 import { showsProgress } from "./progressModel";
 import {
   ENDED, FAILED_LIKE, STATUS_LABEL, STEP_COPY, annotationsFor, deriveJobStages, isEstimated, normTransitions, outputsByStep,
-  stageCode, stageTitle, stepDuration, type JobStagesModel, type OutputItem, type StageModel, type StepModel,
+  isPreviewOmitted, stageCode, stageTitle, stepDuration, type JobStagesModel, type OutputItem, type StageModel, type StepModel,
   type StepStatus,
 } from "./stageModel";
 import { humanBytes, kstClock, msText, spanText } from "./format";
@@ -42,17 +42,19 @@ const STATUS_ICON: Record<StepStatus, { Icon: LucideIcon; tone: string; spin?: b
   cancelled: { Icon: Ban, tone: "text-ink/70" },
   expired: { Icon: Hourglass, tone: "text-attn" },
   skipped: { Icon: CircleMinus, tone: "text-ink/60" },
+  // 생략(배치 설정 -- 2026-12-09 미리보기 생략 이식): 일부러 건너뛴 정상 흐름이라 중립 톤, 「실행 안 됨」과 다른 아이콘.
+  omitted: { Icon: SkipForward, tone: "text-ink/60" },
   unknown: { Icon: CircleHelp, tone: "text-ink/60" },
 };
 const BADGE_BG: Record<StepStatus, string> = {
   waiting: "bg-panel", running: "bg-busybg", awaiting: "bg-attnbg", done: "bg-okbg",
   failed: "bg-badbg", rejected: "bg-badbg", timed_out: "bg-badbg", cancelled: "bg-panel",
-  expired: "bg-attnbg", skipped: "bg-panel", unknown: "bg-panel",
+  expired: "bg-attnbg", skipped: "bg-panel", omitted: "bg-panel", unknown: "bg-panel",
 };
 // 배지 글자색. 흐린 상태(대기·실행 안 됨·모름)의 아이콘 톤 ink/60 은 bg-panel 위 12px 글자로 3.6:1 이라 AA(4.5:1)에
 // 못 미친다(리뷰 V5) -- 글자는 ink/70(약 4.75:1), 아이콘은 비텍스트 하한(3:1)을 넘는 ink/60 그대로 두어 흐린 느낌을 지킨다.
 const LABEL_TONE: Partial<Record<StepStatus, string>> = {
-  waiting: "text-ink/70", skipped: "text-ink/70", unknown: "text-ink/70",
+  waiting: "text-ink/70", skipped: "text-ink/70", omitted: "text-ink/70", unknown: "text-ink/70",
 };
 
 function StatusIcon({ status, className = "h-4 w-4" }: { status: StepStatus; className?: string }) {
@@ -137,6 +139,9 @@ function StepMeta({ step, refIso, hasRef, estimate }: {
       break;
     case "skipped":
       text = "실행 안 됨";
+      break;
+    case "omitted":
+      text = STATUS_LABEL.omitted;
       break;
     case "unknown":
       text = "모름";
@@ -316,15 +321,16 @@ function StageSection({ n, stage, model, op, children, titleId, refIso }: {
   n: number; stage: StageModel; model: JobStagesModel; op: string; children: ReactNode; titleId: string;
   refIso?: string | null;
 }) {
-  const title = stageTitle(stage.id, model.flow);
+  const names = { previewOmitted: isPreviewOmitted(model) };
+  const title = stageTitle(stage.id, model.flow, names);
   return (
     <section aria-labelledby={titleId} className={`rounded-lg border ${STAGE_BORDER(stage.status)}`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line px-3 py-2.5 sm:px-4">
         <span aria-hidden className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-infobg text-xs font-bold text-accent">{n}</span>
         <h4 className="text-sm font-semibold"><span id={titleId}>{title}</span></h4>
         {/* 단계 설명(2026-10-12 사용자 요청) -- h4 **밖** 형제(안에 두면 heading 이름이 바뀐다). */}
-        <HelpTip label={`${title} 설명`} head={title} help={stageHelp(stage.id, model.flow)} className="-ml-2" />
-        <span className="hidden font-mono text-xs text-muted sm:inline">{stageCode(stage.id, model.flow)}</span>
+        <HelpTip label={`${title} 설명`} head={title} help={stageHelp(stage.id, model.flow, names)} className="-ml-2" />
+        <span className="hidden font-mono text-xs text-muted sm:inline">{stageCode(stage.id, model.flow, names)}</span>
         <StageBadge status={stage.status} />
         <StageTime stage={stage} refIso={refIso} />
       </div>
@@ -379,6 +385,14 @@ function GateRow({ job, model, refIso, batchChild, showConfirm, rowId }: {
         ? `작업 컨펌 · 만료 — ${kstStamp(job.preview_expires_at)}까지 컨펌되지 않았습니다` : "작업 컨펌 · 만료";
       break;
     case "skipped": text = "작업 컨펌 · 실행 안 됨"; break;
+    case "omitted": {
+      // 미리보기 생략 배치의 자식: 누가(켠 사람)·어느 회차의 사전 동의로 실행됐는지 -- 모르는 조각은 빼고 말한다.
+      const g = model.skipGrant;
+      const who = [g?.by != null ? `배치 승인: ${g.by}` : null, g?.roundSeq != null ? `회차 ${g.roundSeq}` : null]
+        .filter(Boolean).join(", ");
+      text = `미리보기·컨펌 생략(배치 설정)${who !== "" ? ` — ${who}` : ""}`;
+      break;
+    }
     default: text = `작업 컨펌 · ${STATUS_LABEL[gate.status]}`;
   }
   return (
@@ -469,7 +483,7 @@ export function JobStages({ job, events, requestTerminal = false, jobCount = 1, 
   const renderSteps = (stage: StageModel) => {
     const ctx = ctxFor(stage.id);
     return (
-      <ol aria-label={`${stageTitle(stage.id, model.flow)} 단계`}>
+      <ol aria-label={`${stageTitle(stage.id, model.flow, { previewOmitted: isPreviewOmitted(model) })} 단계`}>
         {stage.steps.map((s, i) => (
           <StepRow key={s.id} step={s} items={outputs.byStep[s.id] ?? []} notes={notes[s.id] ?? []}
                    last={i === stage.steps.length - 1} ctx={ctx} />

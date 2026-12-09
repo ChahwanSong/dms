@@ -13,8 +13,13 @@ BatchesRepository._rescan_locked)을 사람 대신 누른다. 허용 연산은 s
 KST 는 고정 UTC+9 다(tzdata 의존 없음 -- 에어갭 이미지에 zoneinfo 가 없을 수 있고 한국은 서머타임이 없다). 저장은 UTC
 `%Y-%m-%dT%H:%M:%SZ`(db.utc_now_iso 형식 -- 문자열 비교가 곧 시간 비교라 due 질의가 인덱스로 탄다).
 
-스케줄러가 **하지 않는 것**(CLAUDE.md 「도장·회차 CAS 를 건너뛰는 지름길 금지」): confirm 호출·auto_confirm_by 쓰기·Running
-직행(sync·rm 은 Previewing 으로만 -- domain.confirm_gated). 실행 신원은 배치 행의 것이다(자식은 배치 requester_id·auth_method
+스케줄러가 **하지 않는 것**(CLAUDE.md 「도장·회차 CAS 를 건너뛰는 지름길 금지」): confirm 호출·auto_confirm_by·skip_preview_by·
+skip_preview_binding 쓰기·Running 직행(sync·rm 은 Previewing 으로만 -- domain.confirm_gated)·미리보기 생략 넘김 감사
+(batch/skip_preview_run). 미리보기 생략 배치(2026-12-08 dms-k8s, 2026-12-09 이식)도 같다: 회차는 Previewing 으로만 가고,
+Previewing → Running 은 스케줄러가 아니라 배치 자신의 사전 동의(특권 세션 관리자가 켬, 파괴적이면 동의)로 오케스트레이터가
+회차마다(사람의 :rescan 과 똑같이) skip_preview.skip_preview_hold(동의자·요청자 자격, 켤 때의 스토리지 경로 바인딩)를 다시
+보고 원자 CAS(BatchesRepository.enter_running_skipping_preview)로 넘긴다 -- 지름길이 아니다. 생략에 대해 스케줄러 쪽에서
+바뀐 것은 지문 키 하나다(batch_fingerprint). 실행 신원은 배치 행의 것이다(자식은 배치 requester_id·auth_method
 를 물려받는다 -- 스케줄을 켠 사람으로 바꾸지 않는다). 그래서 회차마다 켠 사람(armed_by)과 배치 요청자 **둘 다** 지금도 자격
 있는지 본다: 요청자가 자격을 잃으면 자식은 거부되지 않고 그 사람의 LDAP uid 로 조용히 비 root 강등되거나 항목마다
 실패한다 -- 사람이 누르는 :rescan 이면 그 사람이 결과를 보지만, 스케줄은 아무도 보지 않는다.
@@ -31,7 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from .db import iso_plus, like_escape, utc_now_iso
 from .domain import BATCH_OPERATIONS, DomainValidationError, Operation, validate_batch_options
-from .privileged import privileged_admin_problem
+from .privileged import batch_requester_problem, privileged_admin_problem
 
 KST = timezone(timedelta(hours=9), "KST")
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
@@ -192,19 +197,32 @@ def item_storage_names(items) -> "list[str]":
 
 
 def batch_fingerprint(batch, items, *, storages) -> str:
-    """동의한 순간의 배치 = sha256(canonical JSON: 연산·옵션·항목 payload(정렬)·실행 신원·자동 확인 여부·스토리지 바인딩).
+    """동의한 순간의 배치 = sha256(canonical JSON: 연산·옵션·항목 payload(정렬)·실행 신원·자동 확인 여부·스토리지 바인딩·
+    미리보기 생략(켜졌을 때만)).
     파괴적 스케줄은 회차마다 지금 지문이 동의 때(ack_fingerprint)와 같아야 쏜다 -- CSV 교체·옵션 변경·나중에 켠 자동 확인이
     있으면, 동의한 사람이 본 적 없는 경로를 사람 없이 root 로 지우게 된다(사람의 :rescan 은 누르는 순간 그 사람이 본다). 항목
     순서·seq 는 대상이 아니다(같은 경로 집합이면 같은 배치).
     storages = {스토리지 이름: [mount_path, managed_root] | None(행 없음)} -- 항목이 가리키는 스토리지 전부(storage_binding).
     payload 에는 스토리지 **이름**과 상대 경로만 있고 절대 경로는 stepper 가 실행 때의 스토리지 행으로 만든다: 동의 뒤 스토리지의
     경로를 바꾸면(PUT /api/admin/storages 는 require_admin -- 공유 Bearer 토큰도 된다) 같은 이름·같은 상대 경로가 동의한 사람이 본
-    적 없는 절대 경로를 가리키게 된다(2026-11-16 리뷰). 그래서 이름이 아니라 그 순간의 경로를 동의에 묶는다."""
+    적 없는 절대 경로를 가리키게 된다(2026-11-16 리뷰). 그래서 이름이 아니라 그 순간의 경로를 동의에 묶는다.
+
+    미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 이식 -- skip_preview 모듈): 켜져 있을 **때만** 키 skip_preview 를 더한다.
+    무조건 더하면 모든 기존 파괴적 스케줄의 동의 지문(ack_fingerprint)이 달라져 배포 직후 첫 회차에 한꺼번에
+    batch_schedule_batch_changed 로 멈춘다 -- 켜졌을 때만이면 생략이 꺼진 배치의 해시는 이 기능 전과 바이트 단위로 같다
+    (tests/test_batch_scheduler_rules.py 골든). 그 결과 무장한 뒤에 생략을 켜도, 생략·자동 실행을 끄는 브레이크
+    (:skip-preview-off·:auto-confirm-off)도 파괴적 스케줄은 다음 회차에 멈춘다(재무장 -- 기존 「자동 실행 끄기」와 같은 이유).
+    켠 사람 이름은 넣지 않는다(auto_confirm 과 같은 규칙 -- 넘겨받기는 지문을 바꾸지 않고, 자격은 회차·hold 판정 몫). ssc 의
+    생략 경로 바인딩(batches.skip_preview_binding)도 넣지 않는다: 스케줄은 자기 무장 바인딩(storage_binding -- 위 storages·
+    batch_schedules.storage_binding)으로 경로를 묶는다. 스케줄러가 이 키 말고 생략에 대해 하는 일은 없다(모듈 docstring
+    「하지 않는 것」)."""
     doc = {"operation": batch.get("operation"), "options": batch.get("options"),
            "items": sorted(_canonical(it.get("payload")) for it in items),
            "owner_username": batch.get("owner_username"),
            "auto_confirm": batch.get("auto_confirm_by") is not None,
            "storages": storages}
+    if batch.get("skip_preview_by") is not None:
+        doc["skip_preview"] = True
     return "sha256:" + hashlib.sha256(_canonical(doc).encode()).hexdigest()
 
 
@@ -284,8 +302,8 @@ def arm_problem(repos, settings, batch) -> "Verdict | None":
       7) 연산이 배치 연산(scan·sync·rm)이다 -- DB 변조로 들어온 미지 연산을 confirm_gated(게이트 쪽)로 넘기지 않는다.
       8) 옵션이 지금 규칙에 맞다(validate_batch_options -- 사람의 :rescan 의 _reject_stale_options 와 같은 함수, rm 은
          recursive 동의까지). 사유는 그 검증의 사유 코드 그대로(이미 등록된 코드들). dict 가 아닌 옵션(변조)은 invalid_option."""
-    if (privileged_admin_problem(settings, repos, batch.get("requester_id")) is not None
-            or batch.get("auth_method") != "session"):
+    # 술어는 privileged.batch_requester_problem(미리보기 생략 hold 5단계와 공용, 2026-12-09 -- 동작 불변 리팩터).
+    if batch_requester_problem(settings, repos, batch) is not None:
         return _pause(reason_code="batch_schedule_requester_not_privileged")
     if batch.get("operation") not in BATCH_OPERATIONS:
         return _pause(reason_code="batch_schedule_unsupported_operation")

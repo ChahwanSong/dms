@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { isBatchTerminal, useBatches, useDeleteBatches } from "./useBatches";
+import { isBatchTerminal, isSkipPreview, useBatches, useDeleteBatches } from "./useBatches";
 import { Table } from "../../components/ui/Table";
 import { Card } from "../../components/ui/Card";
 import { StatusPill } from "../../components/ui/StatusPill";
@@ -261,7 +261,11 @@ export function BatchesList() {
                     공유 pillVariant 로는 배치 상태가 전부 neutral 로 죽는다. */}
                 {/* 자동 확인 배치(sync 2026-10-11, rm 2026-10-21)는 같은 줄에 짧게 표시 — 확인 대기 없이 실행될 배치를 목록에서
                     가린다. rm 은 확인 없이 지우는 배치라 위험색(빨강). */}
-                <td>{b.operation}{b.auto_confirm === true && (
+                {/* 미리보기 생략 배치(2026-12-09 dms-k8s 이식)는 「자동」 대신 「생략」(자동 실행의 상위 단계 -- 미리보기도 확인도 없다). */}
+                <td>{b.operation}{isSkipPreview(b) ? (
+                  <span className={`ml-1 text-xs ${b.operation === "rm" ? "text-bad" : "text-accent"}`}
+                        title={b.operation === "rm" ? "미리보기·확인 없이 삭제" : "미리보기·확인 없이 실행"}>생략</span>
+                ) : b.auto_confirm === true && (
                   <span className={`ml-1 text-xs ${b.operation === "rm" ? "text-bad" : "text-accent"}`}
                         title={b.operation === "rm" ? "미리보기가 끝나면 「배치 확인」 없이 삭제"
                           : "미리보기가 끝나면 「배치 확인」 없이 실행"}>자동</span>

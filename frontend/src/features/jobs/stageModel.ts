@@ -16,10 +16,12 @@ import { finiteOrNull, isPlainObject, spanText } from "./format";
 
 export type StageId = "pre" | "exec";
 export type StepId = "preflight" | "preview" | "confirm" | "exec_preflight" | "execution";
+// omitted(2026-12-09 미리보기 생략 이식) = 배치 설정으로 **일부러 건너뛴** 단계(미리보기·컨펌) -- skipped(앞 단계가 끝나 「실행 안 됨」)와
+// 뜻이 다르다: 생략은 실패·중단의 흔적이 아니라 정상 흐름이다.
 export type StepStatus =
   | "waiting" | "running" | "awaiting" | "done"
   | "failed" | "rejected" | "timed_out" | "cancelled" | "expired"
-  | "skipped" | "unknown";
+  | "skipped" | "omitted" | "unknown";
 // 실패 지점을 무엇으로 알았나. deepest_ref·none·gate_ambiguous·base_ambiguous 는 **추정**이라 화면이 단계를 단정하지
 // 않는다. gate = 단계 사이 관문(stepper._build_spec 의 제출 전 검사, 스케줄 전 재검사)의 fail-closed 사유로 정한 지점이다
 // -- 그 단계의 파드는 돌지 않았으니 로그를 자동으로 열지 않는다(_fail_closed 가 ref 파드를 지우고 박제도 하지 않는다).
@@ -58,8 +60,12 @@ export interface FailurePoint {
 }
 // 다음 단계 제출 보류(stepper IdentityRecheckHeld). phase = 제출하려던 phase.
 export interface SubmitHold { phase: Phase; attempt: number | null; max: number | null }
+/** 미리보기 생략 승인(data_jobs.skip_preview_grant)을 화면이 읽은 것. 모르는 조각은 null(지어내지 않는다). */
+export interface SkipGrantView { by: string | null; roundSeq: number | null }
 export interface JobStagesModel {
   flow: Flow;
+  // 생략 승인을 받은 배치 자식이면 그 기록(미리보기·컨펌 단계가 omitted), 아니면 null.
+  skipGrant: SkipGrantView | null;
   steps: StepModel[];
   pre: StageModel; gate: StepModel | null; exec: StageModel;        // scan 이면 gate = null
   terminal: boolean; known: boolean;
@@ -90,17 +96,23 @@ export const STEP_COPY: Record<StepId, string> = {
 export const STATUS_LABEL: Record<StepStatus, string> = {
   waiting: "대기", running: "진행 중", awaiting: "컨펌 대기", done: "완료",
   failed: "실패", rejected: "거부됨", timed_out: "시간 초과", cancelled: "취소됨",
-  expired: "만료", skipped: "실행 안 됨", unknown: "모름",
+  expired: "만료", skipped: "실행 안 됨", omitted: "생략(배치 설정)", unknown: "모름",
 };
 export const FAILED_LIKE: ReadonlySet<StepStatus> = new Set(["failed", "rejected", "timed_out"]);
 
-export function stageTitle(stage: StageId | "gate", flow: Flow): string {
+// previewOmitted = 미리보기 생략 승인 잡(model.skipGrant !== null -- 미리보기·컨펌을 건너뛰었다). 구획 ① 의 머리·코드가 「사전 점검·
+// 미리보기 ✓ 완료」로 남으면 미리보기가 돈 것처럼 읽힌다(dms-k8s d54 실증 nit ③) -- 「사전 점검(미리보기 생략)」·preflight 로. 승인
+// 전(사전 점검 중)인 생략 배치 자식은 아직 생략이 정해지지 않았으므로(승인은 사전 점검 직후 원자적으로) 그대로 「사전 점검·미리보기」다.
+export interface StageNameOpts { previewOmitted?: boolean }
+export const isPreviewOmitted = (m: Pick<JobStagesModel, "skipGrant">): boolean => m.skipGrant !== null;
+export function stageTitle(stage: StageId | "gate", flow: Flow, { previewOmitted = false }: StageNameOpts = {}): string {
   if (stage === "gate") return "작업 컨펌";
   if (stage === "exec") return "실행";
-  return flow === "scan" ? "사전 점검" : "사전 점검·미리보기";
+  if (flow === "scan") return "사전 점검";
+  return previewOmitted ? "사전 점검(미리보기 생략)" : "사전 점검·미리보기";
 }
-export function stageCode(stage: StageId, flow: Flow): string {
-  if (stage === "pre") return flow === "scan" ? "preflight" : "preflight · preview";
+export function stageCode(stage: StageId, flow: Flow, { previewOmitted = false }: StageNameOpts = {}): string {
+  if (stage === "pre") return flow === "scan" || previewOmitted ? "preflight" : "preflight · preview";
   return flow === "scan" ? "execution" : "exec_preflight · execution";
 }
 
@@ -355,7 +367,10 @@ function submitHold(state: string, tr: Transition[], refs: Record<string, string
   return { phase: want, attempt: finiteOrNull(last.payload.attempt), max: finiteOrNull(last.payload.max_attempts) };
 }
 
-function aggregate(statuses: StepStatus[]): StepStatus {
+function aggregate(all: StepStatus[]): StepStatus {
+  // 생략한 단계는 구획 판정에서 뺀다(사전 점검만 돈 구획 ① 은 사전 점검의 상태다). 전부 생략이면 생략.
+  const statuses = all.filter((x) => x !== "omitted");
+  if (statuses.length === 0) return all.length > 0 ? "omitted" : "waiting";
   if (statuses.includes("unknown")) return "unknown";
   for (const s of ["failed", "rejected", "timed_out"] as const) if (statuses.includes(s)) return s;
   if (statuses.includes("cancelled")) return "cancelled";
@@ -370,11 +385,22 @@ function aggregate(statuses: StepStatus[]): StepStatus {
 /** 끝난 단계(돈 뒤 끝났다 -- 대기·진행 중·컨펌 대기·실행 안 됨·모름이 아니다). */
 export const ENDED: ReadonlySet<StepStatus> = new Set(["done", "failed", "rejected", "timed_out", "cancelled", "expired"]);
 
+// 생략 승인(2026-12-09 이식): DB 가 신뢰 경계라 객체일 때만 승인으로 읽고, 조각은 모양이 맞을 때만 쓴다(by 문자열·round_seq 유한 정수).
+function skipGrantOf(job: DataJob): SkipGrantView | null {
+  const g: unknown = job.skip_preview_grant;
+  if (!isPlainObject(g)) return null;
+  const by = typeof g.by === "string" && g.by !== "" ? g.by : null;
+  const n = finiteOrNull(g.round_seq);
+  return { by, roundSeq: n !== null && Number.isInteger(n) && n >= 0 ? n : null };
+}
+
 // events = 요청 상세 응답의 events(요청 단위, 최신 100건 오름차순). 이 잡의 것만 쓴다(제출 보류·관문 모호성 해소).
 // opts.requestTerminal = **같은 응답**의 요청 상태가 종단인가(관문 이벤트 부재를 믿는 조건 -- ALSO_POD_MARKER 주석).
 export function deriveJobStages(job: DataJob, events?: unknown,
                                 opts: { requestTerminal?: boolean } = {}): JobStagesModel {
   const flow: Flow = job.operation === "scan" ? "scan" : "previewed";
+  // 미리보기 생략 배치의 자식(서버 stepper 의 원자 승인 -- 사전 점검 직후 미리보기·컨펌 없이 실행으로 갔다). scan 엔 해당 없음.
+  const skipGrant = flow === "previewed" ? skipGrantOf(job) : null;
   const order = orderOf(flow);
   const tr = normTransitions(job.transitions);
   const refs = normRefs(job.phase_refs);
@@ -408,6 +434,9 @@ export function deriveJobStages(job: DataJob, events?: unknown,
   const heldStep = hold === null ? null : fold(hold.phase, flow);
   const heldAfterCur = heldStep !== null && curFolded !== null && idx(heldStep) === idx(curFolded) + 1;
   const statusOf = (id: StepId): StepStatus => {
+    // 생략 승인을 받았으면 미리보기·컨펌은 어느 상태에서나 「생략」이다(그 단계는 돈 적이 없다 -- 성공·실패로 칠하지 않는다). 승인 전에
+    // 미리보기 제출이 보류됐던 흔적(identity_recheck_deferred{phase: preview})이 있어도 같다 -- 보류 표시는 지금 다음 제출에만 붙는다.
+    if (skipGrant !== null && (id === "preview" || id === "confirm")) return "omitted";
     if (job.state === "Succeeded") return "done";
     if (failure) {
       const d = idx(id) - idx(failure.step);
@@ -427,6 +456,9 @@ export function deriveJobStages(job: DataJob, events?: unknown,
   const firstFrom = (s: string) => atOf(tr.find((t) => t.from_state === s && t.to_state !== s));
   const selfExec = atOf(tr.find((t) => t.from_state === "Executing" && t.to_state === "Executing"));
   const confirmT = tr.find((t) => t.from_state === "ConfirmPending" && t.to_state === "Executing") ?? null;
+  // 생략 승인 전이(Preflight → Executing) -- 실행 직전 재점검의 시작 시각(컨펌 전이 대신). ssc 는 재점검 제출 보류(D2) 때 ② 구획
+  // 시작을 이 시각으로 메우는 자리(아래 stage())도 있어 두 곳 모두 confirmT ?? grantT 를 쓴다(dms-k8s 엔 보류 로직이 없어 한 곳뿐).
+  const grantT = skipGrant !== null ? tr.find((t) => t.from_state === "Preflight" && t.to_state === "Executing") ?? null : null;
   const terminalT = [...tr].reverse().find((t) => isTerminal(t.to_state)) ?? null;
   const execStart = execSubmitted ?? (flow === "scan" ? firstTo("Running") : selfExec);
   const endIfFailedHere = (id: StepId) => (failure?.step === id ? atOf(terminalT) : null);
@@ -468,7 +500,7 @@ export function deriveJobStages(job: DataJob, events?: unknown,
         actor = confirmT && typeof confirmT.actor === "string" ? confirmT.actor : null;
         break;
       case "exec_preflight":
-        start = execPreflightStartHeld ? null : atOf(confirmT);
+        start = execPreflightStartHeld ? null : atOf(confirmT ?? grantT);
         end = gatedPrev === id || execPreflightEndHeld ? null : execStart ?? endIfFailedHere(id);
         break;
       case "execution":
@@ -502,7 +534,7 @@ export function deriveJobStages(job: DataJob, events?: unknown,
     const first = ss[0]?.start ?? null;
     return {
       id: sid, steps: ss, status,
-      start: first === null && sid === "exec" && execPreflightStartHeld && !ss[0]?.notStarted ? atOf(confirmT) : first,
+      start: first === null && sid === "exec" && execPreflightStartHeld && !ss[0]?.notStarted ? atOf(confirmT ?? grantT) : first,
       end: ENDED.has(status) || status === "skipped" ? endStep?.end ?? null : null,
     };
   };
@@ -524,7 +556,7 @@ export function deriveJobStages(job: DataJob, events?: unknown,
     ? { stage: failure.stage as StageId, key: `log:${failStep.phase}` } : null;
 
   return {
-    flow, steps,
+    flow, skipGrant, steps,
     pre: stage("pre"), gate: steps.find((s) => s.id === "confirm") ?? null, exec: stage("exec"),
     terminal, known, failure, hold, executionStarted, resultStage, autoOpen, refs,
   };
@@ -612,11 +644,12 @@ export interface StageSnapshot { pre: StepStatus; gate: StepStatus | null; exec:
 export function stageSnapshot(m: JobStagesModel): StageSnapshot {
   return { pre: m.pre.status, gate: m.gate?.status ?? null, exec: m.exec.status };
 }
-export function stageAnnouncement(prev: StageSnapshot | undefined, next: StageSnapshot, flow: Flow): string | null {
+export function stageAnnouncement(prev: StageSnapshot | undefined, next: StageSnapshot, flow: Flow,
+                                  opts: StageNameOpts = {}): string | null {
   if (prev === undefined) return null;
   // 실행 쪽 변화를 먼저 말한다(사용자가 기다리는 쪽이다).
   if (prev.exec !== next.exec) return `${stageTitle("exec", flow)} 단계: ${STATUS_LABEL[next.exec]}`;
   if (next.gate !== null && prev.gate !== next.gate) return `${stageTitle("gate", flow)} 단계: ${STATUS_LABEL[next.gate]}`;
-  if (prev.pre !== next.pre) return `${stageTitle("pre", flow)} 단계: ${STATUS_LABEL[next.pre]}`;
+  if (prev.pre !== next.pre) return `${stageTitle("pre", flow, opts)} 단계: ${STATUS_LABEL[next.pre]}`;
   return null;
 }

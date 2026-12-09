@@ -198,6 +198,30 @@ def test_fingerprint_ignores_item_order_but_not_content():
     assert fp_of(batch, a, {"s1": None}) != fp                       # 스토리지 행이 사라졌다
 
 
+def test_fingerprint_is_unchanged_without_skip_preview_and_changes_when_it_is_on():
+    # 미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 이식)은 켜졌을 때만 키를 더한다 -- 생략이 꺼진 배치의 해시는 이 기능 전과
+    # 바이트 단위로 같아야 한다(무조건 키를 더하면 모든 기존 파괴적 스케줄이 배포 직후 첫 회차에 batch_schedule_batch_changed
+    # 로 멈춘다). 아래 두 값은 이 기능 전 코드로 계산해 박은 골든이다(dms-k8s 골든과 같은 값 -- 두 라인의 지문 계산이 같다).
+    batch = {"operation": "rm", "options": {"recursive": True}, "owner_username": None, "auto_confirm_by": "ops"}
+    items = [{"seq": 0, "payload": {"storage": "s1", "target": "a"}}]
+    st = {"s1": ["/m", "/m/r"]}
+    golden_auto = "sha256:9b8b405795fe7fec8134177a205af6df3d6c6e9f985345d2fa6790d33b3c2180"
+    golden_manual = "sha256:192f980a43250d697369a04a35997ab9ef93b97b26fc64fc0ca12a2267aaa0e1"
+    assert batch_fingerprint(batch, items, storages=st) == golden_auto
+    assert batch_fingerprint({**batch, "skip_preview_by": None}, items, storages=st) == golden_auto
+    assert batch_fingerprint({**batch, "auto_confirm_by": None, "skip_preview_by": None}, items,
+                             storages=st) == golden_manual
+    on = batch_fingerprint({**batch, "skip_preview_by": "ops"}, items, storages=st)
+    assert on not in (golden_auto, golden_manual)
+    # 켠 사람이 바뀌어도(넘겨받기) 지문은 같다 -- 동의 대상은 「생략이 켜졌다」이고 이름은 감사 행·회차 자격 판정 몫이다
+    # (auto_confirm 키와 같은 규칙).
+    assert batch_fingerprint({**batch, "auto_confirm_by": "ops2", "skip_preview_by": "ops2"}, items,
+                             storages=st) == on
+    # ssc 생략 경로 바인딩(skip_preview_binding)은 지문 밖이다 -- 스케줄은 자기 무장 바인딩(storage_binding)으로 경로를 묶는다.
+    assert batch_fingerprint({**batch, "skip_preview_by": "ops", "skip_preview_binding": '{"s1": ["/x", "/x"]}'},
+                             items, storages=st) == on
+
+
 def test_item_storage_names_reads_every_storage_key_and_skips_garbage():
     items = [{"payload": {"storage": "s1", "target": "x"}},
              {"payload": {"source_storage": "s2", "source": "a", "destination_storage": "s3", "destination": "b"}},

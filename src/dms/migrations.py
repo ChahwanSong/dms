@@ -115,7 +115,16 @@ def _apply_migrations(db: Database) -> None:
             -- NULL = 꺼짐(기본, 사람이 「배치 확인」).
             -- 켜져 있으면 PreviewReady 에서 orchestrator 가 사람 대신 같은 확인(회차 CAS + 도장 + 감사)을 한다 --
             -- 그 직전에 이 사람의 자격을 다시 본다(batch_orchestrator.auto_confirm_hold).
-            auto_confirm_by TEXT)""",
+            auto_confirm_by TEXT,
+            -- 미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 ssc 이식 -- domain.skip_previewable): 켠 특권 세션 관리자 이름.
+            -- NULL = 꺼짐(기본). 켜져 있으면 auto_confirm_by 와 같은 사람이어야 한다(불변식 -- 다르면 꺼짐으로 다룬다,
+            -- skip_preview.skip_preview_hold). 끄는 길: 라우트 skip-preview-off(→ 미리보기 후 자동 실행)·auto-confirm-off(→ 둘 다).
+            -- (이 주석에 콜론+이름을 쓰지 않는다 -- 무인자 문장의 이름 자리표시자로 읽힌다, test_migrations 의 그물.)
+            skip_preview_by TEXT,
+            -- ssc 고유(이식 설계 §2-7): 생략을 켜는 순간 항목이 가리키는 스토리지의 {이름: [mount_path, managed_root]}(정규
+            -- JSON, batch_scheduler.storage_binding). 생략 칸이 있는 배치는 auto_confirm_hold 가 지금 경로와 대조한다(다르면
+            -- auto_confirm_storage_changed) -- 생략 칸을 지우는 모든 곳이 이 칸도 지운다. NULL = 바인딩 없음.
+            skip_preview_binding TEXT)""",
         "CREATE INDEX IF NOT EXISTS idx_batches_status ON batches (status, created_at)",
         """CREATE TABLE IF NOT EXISTS batch_items (
             batch_id TEXT NOT NULL,
@@ -323,6 +332,10 @@ def _apply_migrations(db: Database) -> None:
             -- 2026-10-16 pod-gc 완료 시각: 종단 잡의 preflight Pod·(실패) vcjob 을 지운 뒤 찍는다(pod_gc). NULL = 아직
             -- (또는 이 컬럼 이전 잡 -- 첫 패스가 한 번 훑고 찍는다). 예전엔 표시가 없어 GC 가 같은 앞쪽 200건만 되풀이했다.
             pods_gc_at TEXT,
+            -- 미리보기 생략 승인(2026-12-09 dms-k8s 이식): 배치 자식 sync·rm 이 미리보기 없이 실행 단계로 들어간 순간 stepper 가
+            -- 원자 승인 CAS 와 같은 UPDATE 로 찍는 JSON({batch_id, by, at, round_seq, env_listed} -- skip_preview.skip_preview_grant).
+            -- NULL = 생략 승인 없음(미리보기를 거친 잡·이 컬럼 이전 잡). 다행 조회도 싣는다(작은 JSON).
+            skip_preview_grant TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL)""",
         "CREATE INDEX IF NOT EXISTS idx_data_jobs_state ON data_jobs (state, updated_at)",
@@ -894,6 +907,11 @@ def _ensure_columns(db):
         # 정리 없음(0 과 다르다). 백필하지 않는다.
         ("batch_schedules", "pruned_at", "TEXT"),
         ("batch_schedules", "pruned_total", "INTEGER"),
+        # 배치 미리보기 생략(2026-12-09 dms-k8s 이식) -- 이중 경로 규약. 기배포 행은 NULL = 꺼짐·바인딩 없음·생략 승인 없음
+        # (종전 동작: 미리보기를 거친다). 백필하지 않는다.
+        ("batches", "skip_preview_by", "TEXT"),
+        ("batches", "skip_preview_binding", "TEXT"),
+        ("data_jobs", "skip_preview_grant", "TEXT"),
     ):
         if not _column_exists(db, table, column):
             db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")

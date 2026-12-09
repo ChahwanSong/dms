@@ -56,6 +56,17 @@ def _batch(repos, *, op="scan", status="Completed", n=2, options=None, requester
     return bid
 
 
+def _enable_skip(repos, bid, by="ops"):
+    """미리보기 생략을 라우트가 켜는 모양으로 켠다(2026-12-09 dms-k8s 이식): 같은 문장에서 auto_confirm_by = skip_preview_by =
+    by 와 그 순간의 스토리지 경로 바인딩(ssc 고유 skip_preview_binding). skip_preview_by 만 SQL 로 쓰면 바인딩 단계
+    (auto_confirm_storage_changed)에서 보류돼 오케스트레이터가 넘기지 않는다."""
+    from dms.batch_scheduler import storage_binding
+    from dms.db import dump_json
+    binding = storage_binding(repos, repos.batches.list_items(bid))
+    repos.db.execute("UPDATE batches SET auto_confirm_by = :by, skip_preview_by = :by, skip_preview_binding = :bind "
+                     "WHERE batch_id = :b", {"by": by, "bind": dump_json(binding), "b": bid})
+
+
 def _schedule(repos, bid, *, kind="daily", spec=None, next_at=SLOT, armed_by="ops", destructive=False):
     # 파괴적 스케줄의 동의 지문 = 라우트의 arm 과 같은 함수(armed_fingerprint -- 스토리지 바인딩 포함).
     return repos.batch_schedules.create(
@@ -118,6 +129,28 @@ def test_sync_rm_schedules_only_reach_previewing_and_never_confirm(repos, db):
     assert repos.batches.get(sync_bid)["auto_confirm_by"] == "ops"           # 건드리지 않는다
     assert repos.batches.get(rm_bid)["auto_confirm_by"] is None
     assert _audit(db, "batch", "confirm") == []
+
+
+def test_skip_preview_batch_round_also_goes_to_previewing_only(repos, db):
+    """미리보기 생략 배치(2026-12-08 dms-k8s, 2026-12-09 이식)의 회차도 Previewing 으로만 -- 스케줄러는 confirm·auto_confirm_by·
+    skip_preview_by·바인딩 쓰기·Running 직행·넘김 감사를 하지 않는다. 그 뒤 Running 으로 넘기는 것은 오케스트레이터다(배치
+    자신의 사전 동의 -- 동의 절 CAS + 감사). 넘김 감사의 round_seq 가 발사의 회차 경계(_rescan_locked 의 batch_rounds)와
+    맞물리는지 보는 시험이다."""
+    from dms.batch_orchestrator import BatchOrchestrator
+    bid = _batch(repos, op="sync")
+    _enable_skip(repos, bid)
+    before = repos.batches.get(bid)
+    sid = _schedule(repos, bid)
+    assert _tick(repos) == [(sid, "fired")]
+    b = repos.batches.get(bid)
+    assert (b["status"], b["auto_confirm_by"], b["skip_preview_by"]) == ("Previewing", "ops", "ops")
+    assert b["skip_preview_binding"] == before["skip_preview_binding"]          # 바인딩도 건드리지 않는다
+    assert _audit(db, "batch", "confirm") == [] and _audit(db, "batch", "skip_preview_run") == []
+    BatchOrchestrator(repos, settings=_S()).run_once()
+    assert repos.batches.get(bid)["status"] == "Running"
+    [run] = _audit(db, "batch", "skip_preview_run")
+    assert json.loads(run["after_state"])["round_seq"] == 1          # 회차 경계(_rescan_locked)가 센 회차
+    assert db.query_one("SELECT COUNT(*) AS n FROM requests WHERE batch_id = :b", {"b": bid})["n"] == 0  # 미리보기 없음
 
 
 def test_cancelled_batch_is_fired_too(repos):
@@ -383,6 +416,38 @@ def test_auto_confirm_turned_on_later_changes_the_fingerprint(repos, db):
     db.execute("UPDATE batches SET auto_confirm_by = 'ops' WHERE batch_id = :b", {"b": bid})
     assert _tick(repos) == [(sid, "paused")]
     _assert_paused(repos, db, sid, "batch_schedule_batch_changed")
+
+
+@pytest.mark.parametrize("change", ["skip_preview_on", "skip_preview_off", "auto_confirm_off"])
+def test_destructive_schedule_pauses_when_skip_preview_changes_after_ack(repos, db, change):
+    # 미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 이식): 지문에 켜졌을 때만 키 skip_preview 가 들어간다 -- 무장 뒤 생략을 켜도,
+    # 끄는 브레이크(:skip-preview-off = disable_skip_preview, :auto-confirm-off = disable_auto_confirm 은 생략도 같이 끈다)도
+    # 지문이 달라져 파괴적 스케줄은 다음 회차에 멈춘다(batch_fingerprint docstring -- 기존 「자동 실행 끄기」와 같다).
+    bid = _batch(repos, op="rm", auto_by="ops")
+    if change != "skip_preview_on":
+        _enable_skip(repos, bid)                                  # 생략까지 켠 채 무장
+    sid = _schedule(repos, bid, destructive=True)
+    if change == "skip_preview_on":
+        _enable_skip(repos, bid)
+    elif change == "skip_preview_off":
+        assert repos.batches.disable_skip_preview(bid, actor="ops") is True
+        assert repos.batches.get(bid)["auto_confirm_by"] == "ops"           # 자동 실행은 그대로 -- 생략만 꺼졌다
+    else:
+        assert repos.batches.disable_auto_confirm(bid, actor="ops") is True
+        assert repos.batches.get(bid)["skip_preview_by"] is None
+    assert _tick(repos) == [(sid, "paused")]
+    _assert_paused(repos, db, sid, "batch_schedule_batch_changed")
+    assert repos.batches.get(bid)["status"] == "Completed"
+
+
+def test_destructive_schedule_armed_with_skip_preview_on_fires_unchanged(repos):
+    # 생략이 켜진 배치를 무장하면 동의는 그 지문(생략 포함)에 묶인다 -- 바뀌지 않았으면 쏜다(Previewing 까지만).
+    bid = _batch(repos, op="rm", auto_by="ops")
+    _enable_skip(repos, bid)
+    sid = _schedule(repos, bid, destructive=True)
+    assert _tick(repos) == [(sid, "fired")]
+    b = repos.batches.get(bid)
+    assert (b["status"], b["skip_preview_by"]) == ("Previewing", "ops")
 
 
 def test_sync_delete_turned_on_after_a_plain_schedule_pauses(repos, db):

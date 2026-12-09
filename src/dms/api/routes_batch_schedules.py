@@ -16,7 +16,7 @@ null), armed_by, created_by, created_at, updated_at, last_run_at, last_outcome, 
 pruned_at(UTC …Z | null), pruned_total(int | null -- 회차 보존 정리의 마지막 시각·누적 수, null = 아직 정리 없음, 0 과 다르다)) +
 acknowledged_irreversible(bool -- 동의 지문이 있다) + destructive(bool | null -- 지금 배치 기준, 배치 행이 없으면 null) +
 batch(배치 요약 | null: batch_id, name, operation, status, item_count,
-auto_confirm, options, storage, source_storage, destination_storage) + keep_rounds(회차 보존 수 DMS_BATCH_SCHEDULE_KEEP_ROUNDS --
+auto_confirm, skip_preview, options, storage, source_storage, destination_storage) + keep_rounds(회차 보존 수 DMS_BATCH_SCHEDULE_KEEP_ROUNDS --
 2026-11-16 사용자 결정: 스케줄이 있는 배치는 최근 K회차의 자식만 남고 그보다 오래된 회차의 자식은 컨트롤러 batch-round-prune
 루프가 정리한다) + child_count_limit(배치 단위 삭제 자식 상한 = 설정 DMS_BATCH_DELETE_MAX_CHILDREN, 기본 50000 -- 2026-11-19;
 화면의 「항목 × K > 상한」 경고 기준; 상한을 바꿔도 포탈 빌드와 어긋나지 않게 서버 값을 싣는다). 지문 원문은 싣지 않는다.
