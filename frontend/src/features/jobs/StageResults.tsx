@@ -121,10 +121,15 @@ function FailureBlock({ s, tool, phaseWord, onOpenOutput, outputExpired = false 
       )}
       {/* dsync 는 파일을 먼저 만든 뒤(mknod) 내용을 복사한다 -- 복사가 실패한 파일은 목적지에 빈(또는 일부만 쓴) 파일로
           남는다(d192 실증 D2: 0 B·소스 모드). 목적지에 이름이 보인다고 복사된 것이 아니라는 사실을 말한다. 다시 실행하면 크기가
-          달라 다시 복사한다. nsync 는 실패한 전송이 만든·자른 파일을 지운다(포크 nsync.md §13.3) -- 이 줄은 dsync 만. */}
+          달라 다시 복사한다. nsync 는 실패한 전송이 만든·자른 파일을 지운다(포크 nsync.md §13.3) -- 이 줄은 dsync 만.
+          지연 쓰기 실패(fsync·close -- 포크 c9fa2d9)는 원래 크기로 남을 수 있어 포크가 0 바이트로 비운다 -- 비운 줄 수가 실패 줄 수에
+          못 미치면(비우기 실패·비우기 전 중단) 「크기가 달라」를 장담하지 않는다(writeBackUnsettled -- 실패 줄이 없으면 말하지 않는다). */}
       {tool === "dsync" && s.copyFailed !== null && s.copyFailed > 0 && (
         <p className="mt-2 text-xs text-ink/80 break-keep">
           {`복사에 실패한 파일 ${countText(s.copyFailed)}는 목적지에 빈 파일(또는 일부만 쓴 파일)로 남아 있을 수 있습니다 — 원인을 고친 뒤 다시 실행하면 크기가 달라 다시 복사합니다.`}
+          {writeBackUnsettled(s)
+            ? " 단, 쓰기 마무리(fsync·닫기)에 실패한 파일을 0 바이트로 비우지 못했으면 원래 크기로 남아 다시 실행해도 다시 복사하지 않을 수 있습니다."
+            : ""}
         </p>
       )}
       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-ink/70">
@@ -159,6 +164,15 @@ const ABORTED_NOTE = "도구가 비정상 종료했습니다(MPI 중단) — 끝
 // destination_full 을 판정한다). 쓰던 파일은 덜 쓰인 채 남는다 -- 다시 실행하면 크기가 달라 다시 복사한다.
 const ABORTED_SPACE_NOTE = "목적지 공간 또는 쿼터가 가득 차 파일을 쓰는 도중 도구가 멈췄습니다(MPI 중단) — 쓰던 파일은 덜 쓰인 채 "
   + "남았을 수 있고, 무엇이 반영됐는지 도구가 보고하지 않았습니다. 공간을 확보한 뒤 다시 실행하면 크기가 다른 파일을 다시 복사합니다";
+
+/** 지연 쓰기 실패 줄(write_back_failed)이 있는데 비운 줄(write_back_truncated)이 그만큼 확인되지 않는다 -- 그 파일들은 원래 크기로 남아
+ *  다음 sync 가 같은 파일로 볼 수 있다(복사 실패 일반 문구의 「크기가 달라 다시 복사」를 장담하지 않는다). 실패 줄이 없거나 모르면 거짓. */
+export function writeBackUnsettled(s: Pick<ReadSummary, "writeBackFailed" | "writeBackTruncated">): boolean {
+  const failed = s.writeBackFailed;
+  if (failed === null || failed <= 0) return false;
+  const truncated = s.writeBackTruncated;
+  return truncated === null || truncated < failed;
+}
 
 /** 중단 안내 한 줄 -- 원인 레코드가 공간 부족 쓰기면 그 사실을, 아니면 일반 문장 + (있으면) 레코드가 말한 연산·이유·자리. */
 export function abortedNote(s: ReadSummary): string {

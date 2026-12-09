@@ -7,7 +7,7 @@ import { render, screen, within } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
 import { reasonText } from "../../lib/api";
 import { abortedForSpace, failureCounts, opLabel, readSummary, sampleReasonText, writeBackState } from "../../lib/toolSummary";
-import { ExecutionResult, abortedNote, resultNotes } from "./StageResults";
+import { ExecutionResult, abortedNote, resultNotes, writeBackUnsettled } from "./StageResults";
 
 const SYNC = { operation: "sync", tool: "dsync" } as const;
 const base = { detail_version: 2, tool: "dsync", dryrun: false, files: null, bytes: null };
@@ -191,6 +191,24 @@ describe("지연 쓰기 실패(fsync·close) 표본", () => {
     expect(items[1]).toHaveTextContent("크기 맞춤 · 입출력 오류 (errno 5)");
     expect(items[2]).toHaveTextContent(`${HEDGE}는 stdout.log 에 있습니다`);
     expect(items[2]).not.toHaveTextContent("비웠으니");
+  });
+
+  test("복사 실패 일반 문구는 비우기가 확인되지 않은 지연 쓰기 실패가 있을 때만 「다시 복사하지 않을 수 있다」를 덧붙인다", () => {
+    const rs = (counts: { failed?: number; truncated?: number }) =>
+      readSummary(writeBack([{ op: "close", path: "/t/d/f1", errno: 28 }], 1, counts));
+    expect(writeBackUnsettled(rs({ failed: 1, truncated: 1 }))).toBe(false);   // 비웠다 -- 크기가 달라 다시 복사한다
+    expect(writeBackUnsettled(rs({ failed: 0, truncated: 0 }))).toBe(false);   // 지연 쓰기 실패 없음
+    expect(writeBackUnsettled(rs({}))).toBe(false);                            // 옛 summary(카운터 없음) -- 실패 줄을 모른다
+    expect(writeBackUnsettled(rs({ failed: 1, truncated: 0 }))).toBe(true);    // 비우기 실패·비우기 전 중단
+    expect(writeBackUnsettled(rs({ failed: 1 }))).toBe(true);                  // 비운 줄 모름
+    const CAVEAT = "쓰기 마무리(fsync·닫기)에 실패한 파일을 0 바이트로 비우지 못했으면";
+    const { unmount } = render(<ExecutionResult summary={writeBack([{ op: "close", path: "/t/d/f1", errno: 28 }], 1,
+      { failed: 1, truncated: 0 })} job={SYNC} />);
+    expect(screen.getByText(/복사에 실패한 파일 1개는/)).toHaveTextContent(CAVEAT);
+    unmount();
+    render(<ExecutionResult summary={writeBack([{ op: "close", path: "/t/d/f1", errno: 28 }], 1,
+      { failed: 1, truncated: 1 })} job={SYNC} />);
+    expect(screen.getByText(/복사에 실패한 파일 1개는/)).not.toHaveTextContent(CAVEAT);
   });
 
   test("이름의 줄바꿈은 경로에 \\n 두 글자로 보인다(러너가 쪼개진 레코드를 이은 표본)", () => {
