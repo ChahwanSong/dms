@@ -699,8 +699,11 @@ docstring·`execution_manifests.summary_failure_reason`·`stepper._run_failure_r
 - 💡 **F2 원인 확정** — 마커 누락 6건이 파드 GC·노드 문제·읽기 예외 중 무엇이었는지는 원자료로 못 가른다. 이제 `exec_reason_from_summary` 이벤트의
   `log_state`(read_failed·no_launcher·launcher_log_missing·no_marker)가 다음에 가른다.
 - 💡 **dms-ssc 이식** — 배치가 돈 쪽은 dms-ssc 다. 프롬프트는 이 작업의 산출물(사용자 세션이 이식). ssc 는 summary 폴백 전에 dms-k8s 의 task 파드 시한
-  판정(`_task_pod_deadline_exceeded`)부터 이식해야 시한 초과 잡이 도구 사유로 보이지 않는다. 배치 사유 요약(`?view=reasons`·항목 `reason=` 거르기 —
+  판정(`execution_volcano.VolcanoExecutionAdapter._task_pod_deadline_exceeded` — dms-k8s 7434e1c5)부터 이식해야 시한 초과 잡이 도구 사유로 보이지 않는다. 배치 사유 요약(`?view=reasons`·항목 `reason=` 거르기 —
   `batch_reasons`·`reason_overview`·`list_item_heads` 의 reason_code, 포탈 `BatchReasonSummary`)도 같이 옮긴다(`routes_batches._DETAIL_VIEW` 주석).
+- 💡 **배치 머리 「실패」 수와 사유 카드의 어긋남**(d57 실증) — 머리 「성공 x/실패 y/전체 z」의 실패는 `failed_count`(Failed + Rejected, 목록 표와 같은 뜻)라
+  같은 화면의 사유 카드(실패·거부를 따로)와 수가 다르다(L2: 머리 실패 2, 카드 실패 1·거부 1). 머리를 「실패(거부 포함)」로 부르거나 거부를 따로 세는 것을
+  목록 표와 함께 검토(머리만 바꾸면 목록과 뜻이 갈린다).
 - 💡 **사유 요약의 실패 근거 상한** — 최신 실패 5000 개만 읽는다(`batch_reasons.FAILED_DETAIL_CAP` — 넘으면 카드 각주가 「그중 가장 최근 N개만 살폈습니다」). 5만 항목
   배치가 대부분 실패하면 근거는 표본이다. 필요하면 근거를 배치 진행 중 증분 집계(항목 종단 때 한 번)로 바꾸는 것을 검토.
 

@@ -54,8 +54,8 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
-| 12-09 | — | 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 |
-| 12-09 | — | 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 |
+| 12-09 | d57 | 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 |
+| 12-09 | d57 | 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 |
 | 12-09 | d56 | 요청 상세 컨펌 버튼 하나 — 배너 「컨펌하기」가 컨펌 창을 바로 연다(「컨펌하러 가기」 → 관문 줄 「작업 컨펌」 두 단계 제거)·창은 버튼과 떨어진 한 자리 — 실증 |
 | 12-08 | d54 | 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인 |
 | 12-07 | d53 | stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리(dms-ssc 운영 사고 이식) |
@@ -120,7 +120,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 ## 상세 기록 (최신순)
 
-### ✨ 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 — **완료**(2026-12-09, 배포 d57 대기)
+### ✨ 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 — **완료·실증**(2026-12-09, d57)
 
 사용자(2026-12-09): 「그리고 진행중이거나 완료된 배치작업 안에 실패/거부/취소된 항목들의 사유를 분류해서 모아서 예쁘게 summary 및
 visualization 되어서 보는 기능을 추가하고 싶어. 구현해봐.」 — 실 배치(1316 항목, Failed 237)에서 운영자가 항목을 하나씩 열어 사유를 손으로
@@ -146,8 +146,17 @@ visualization 되어서 보는 기능을 추가하고 싶어. 구현해봐.」 �
 - **시험**: `tests/test_api_batch_detail_views.py`(빈 배치·정렬·그룹 상한·잡당 한 번·최신 잡·상한·키 접기·reason 거르기·preview_summary 불사용 등),
   `frontend/src/features/batches/BatchReasonSummary.test.tsx`(새 파일) + BatchDetail·batchView·useBatches. 통합 게이트(사유 분석과 함께): 백엔드 전수
   **6859 passed · 21 skipped**(629s), vitest **2518 passed · 140 파일**, tsc 0, e2e **46 passed**(20 spec), `dist/index.html` 외부 URL 0.
+- **배포·실증**(2026-12-09, d57 — 빌드·릴리스·S11 은 바로 아래 사유 분석 항목의 배포 줄): L2 섞인 배치(sync 5항목, 동시 1 — 0 성공 S1→D/ok, 1 쿼터
+  디렉터리로 40 MiB, 2 없는 소스, 3·4 는 1 이 끝난 뒤 배치 취소) → 항목 0 Succeeded, 1 Failed destination_full, 2 Rejected source_not_readable(사전 점검),
+  3·4 Cancelled cancelled_by_batch. `?view=reasons` = status_counts {Succeeded 1, Failed 1, Rejected 1, Cancelled 2}·그룹 셋(표본 seq [1]·[2]·[3, 4])·
+  failed_detail {jobs_read 1, aborted 1, abort_ops write 1, errnos 122:1, tools dsync 1, capped false}. 실 브라우저(1440·390): 카드 머리 「실패·거부·취소 항목
+  4개 — 전체 5개의 80%」, 타일 다섯·분할 막대, 상태별 막대(접근 이름 「… 1개(실패의 100%) — 항목 목록을 이 사유로 거르기」), 실패 근거 「쿼터 초과
+  EDQUOT · errno 122 · 잡 1 100%」·「도구 중단(MPI abort) 1개 — 쓰기 중 1」·「도구 dsync 1」 → destination_full 막대를 누르면 주소
+  `?status=Failed&reason=destination_full`·aria-pressed true·항목 1행·사유 칩 「사유 거르기 지우기(destination_full)」·포커스 「항목」 머리 → 다시
+  누르면 `?status=Failed`(사유만 풀림) → 「표로 보기」 표 9행(사유 셋 + 근거). 가로 넘침 0(scrollWidth == clientWidth), 콘솔 오류 0. 실증에서 본 기존
+  어긋남: 배치 머리 「성공 1/실패 2/전체 5」의 실패는 `failed_count`(Failed + Rejected — 목록 표와 같은 뜻)라 카드의 실패 1·거부 1 과 수가 다르다(BACKLOG).
 
-### 🔧 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 — **완료**(2026-12-09, 배포 d57 대기)
+### 🔧 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 — **완료·실증**(2026-12-09, d57)
 
 사용자(2026-12-09): 「아래는 DMS를 실제 배치에서 돌렸는데, 사유 코드와 로그를 pairing 한 분석이야. 분석이 틀렸을 수 있으니 아래 표에 있는 raw
 data를 보고 다시 분석하고 DMS 코드 개선해봐.」 — dms-ssc 프로덕션 배치 「gpu1 전체 sync」(1316 항목, Failed 237: destination_full 163·tool_aborted 61·
@@ -192,6 +201,18 @@ sync_items_failed 6·execution_failed 6·preview_failed 1)의 보고서와 원�
 - **시험**(통합 게이트는 바로 위 사유 요약 항목): 새 `tests/test_job_runner_reason_1209.py`·`tests/test_stepper_summary_reason_1209.py`·`frontend/src/features/jobs/reasonNotes1209.test.tsx` +
   넘침 == 전체 시험(`test_job_runner_stream.py`). 실측 출력 재분류(E1·E2·gc·frag → destination_full, fa·fb·fc → tool_aborted, C1·C2·C4·C5·C7·R3 →
   preview_source_link_unreadable, C3·C6·R1·R2·R4 → 사유 없음, X2·R4-recopy → destination_full_attributes, x6 → short-read 표본).
+- **배포·실증**(2026-12-09): 포탈 빌드 d57(소스 fcd9f3dc, 3종, 210초) → 릴리스 agent → api → controller → job-image 모두 Applied(제어면이 잡
+  이미지보다 먼저 — 새 사유 코드 계약), 오버레이 bump e4744dd2(guard exit 0) → 설치기 S11 PASS(migrate·설정 재시작). 재료: `/cephfs/managed/proof-reason-1209`
+  아래 Q1·Q2 에 CephFS 쿼터 8 MB(`ceph.quota.max_bytes` — 노드 클라이언트는 p 권한이 없어 EACCES, pkg-01 관리자 마운트에서 setxattr; 노드에서 1 MiB 씩
+  쓰면 7 MiB 뒤 EDQUOT 122 확인). L1 단건 sync S2(40 MiB) → Q1/dst: 미리보기 → API 컨펌 → 실행 launcher 마커 `DMS_EXEC_REASON=destination_full`, stderr
+  `ABORT: … Failed to write file …/Q1/dst/big.bin errno=122 (Disk quota exceeded) @ …/mfu_io.c:1055` → Failed destination_full, summary {returncode 255,
+  aborted true, abort {op write, errnos [122], site mfu_io.c:1055}, copy_failed 0, tool_errors 0, metadata_errors 0}(d56 까지는 같은 출력이
+  tool_aborted). 실 브라우저(1440·390): 「다음 할 일」 배너 「목적지 공간 또는 쿼터가 가득 차 파일을 쓰는 도중 도구가 멈췄습니다 — 쓰던 파일은 덜 쓰인
+  채 남았을 수 있습니다…」, 실행 결과 카드 중단 문구 「…(MPI 중단) — 쓰던 파일은 덜 쓰인 채 남았을 수 있고…」, 「도구가 비정상 종료」 문구 0, 가로
+  넘침 0, 콘솔 오류 0. 첫 제출은 S11 직후 에이전트 재기동 창이라 `storage_not_ready` 로 거부됐다(정상 — 에이전트가 다시 보고한 뒤 재제출).
+  정리: 쿼터 0 으로 걷음·실증 디렉터리 삭제·시험 요청 2건과 배치(자식 5) 요청 삭제 API 로 지움(모두 404), CPU 확보로 내린 ingress-nginx 는 2 로 되돌림.
+- **남은 F 항목의 실 환경 재현은 하지 않았다**: F2(마커 누락 → summary 폴백)·F4(링크 경합)·F5(short-read)·F6(속성만)은 포크 출력 실측(위 시험의
+  재분류)과 단위 시험으로만 확인했다 — 테스트베드에서 재현하려면 파드 GC·링크 경합·소스 변경을 타이밍 맞춰 만들어야 해서 뺐다.
 
 ### ✨ 요청 상세 컨펌 버튼 하나 — 배너 「컨펌하기」가 컨펌 창을 바로 연다(「컨펌하러 가기」 → 관문 줄 「작업 컨펌」 두 단계 제거)·창은 버튼과 떨어진 한 자리 — **완료·실증**(2026-12-09, d56)
 
