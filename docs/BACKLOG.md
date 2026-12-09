@@ -685,27 +685,50 @@ CHANGELOG 「배치 사유 분석 — …」. 실 배치(dms-ssc, gpu1 전체 sy
 (포크 7a3189c dsync, DMS 실행 모양)으로 확인했다. 지금 동작은 `parsers.parse_dsync_abort`·`parsers._source_links_gone`·`runner._derive_reason`
 docstring·`execution_manifests.summary_failure_reason`·`stepper._run_failure_reason`.
 
-- ⚠️ **dsync 지연 쓰기 오류가 버려진다(데이터 무결성 — 포크 변경)** — 포크 7a3189c 의 `mfu_copy_close_file`(mfu_flist_copy.c 252-273)은 fsync rc 를
-  close rc 로 덮고 호출처(2226-2227)가 반환값을 버린다. 캐시를 바꿀 때의 close(173)는 검사도 없다. 청크마다 하던 fsync 는 `#if 0`(1862-1867)이다. 실험
-  (목적지 fd 의 fsync·close 가 ENOSPC 를 돌려주게 한 shim): rc 0, ERROR 0줄, 「Completed sync」. ENOSPC·EDQUOT 를 close·fsync 로 미루는 파일시스템
-  (NFS 계열 — 등록 백엔드에 NFS·NetApp·OneFS 가 있다, 실제로 그런지는 추정)에서는 잡이 **Succeeded 인데 데이터가 덜 쓰였을** 수 있다. 처방: 포크에서
-  fsync·close 실패를 그 파일의 복사 실패로 세기(「Failed to copy」 + rc 1) — mpifileutils 포크 작업.
-- 📝 **새로 복사한 항목의 속성 실패는 rc 를 바꾸지 않는다**(포크 성질 — mfu_flist_copy.c 2610·2697 이 `mfu_copy_set_metadata` 반환값을 버린다). 그래서
-  성공 잡에도 속성 적용 실패가 숨어 있을 수 있다 — 이번에 `metadata_errors`(줄 수)를 싣고 결과 카드가 줄 수를 말하게 했다. 포크에서 세게 할지는 별도 결정.
-- 📝 **이름에 \r·\n 이 든 경로의 원인 줄**은 텍스트 모드 디코드가 줄을 쪼개 여전히 표본이 안 될 수 있다(반박 실험 R1-cr·R2-lf — 실 배치 seq 49·623 이
-  이것인지 「복사 중 소스가 줄어듦」인지는 stdout.log 로만 가린다). 대체 표본 copy 도 그 줄이 쪼개지면 서지 않는다.
-- 📝 **노드마다 소스 시야가 다른 경우**(한 노드만 링크를 못 읽음 — 반박 실험 R3)는 `preview_source_link_unreadable` 과 출력이 같다 — 문구가 「사라졌거나
-  바뀌었을 수 있다」로 단정하지 않고 반복되면 마운트를 보라고 한다.
-- 💡 **F2 원인 확정** — 마커 누락 6건이 파드 GC·노드 문제·읽기 예외 중 무엇이었는지는 원자료로 못 가른다. 이제 `exec_reason_from_summary` 이벤트의
-  `log_state`(read_failed·no_launcher·launcher_log_missing·no_marker)가 다음에 가른다.
-- 💡 **dms-ssc 이식** — 배치가 돈 쪽은 dms-ssc 다. 프롬프트는 이 작업의 산출물(사용자 세션이 이식). ssc 는 summary 폴백 전에 dms-k8s 의 task 파드 시한
-  판정(`execution_volcano.VolcanoExecutionAdapter._task_pod_deadline_exceeded` — dms-k8s 7434e1c5)부터 이식해야 시한 초과 잡이 도구 사유로 보이지 않는다. 배치 사유 요약(`?view=reasons`·항목 `reason=` 거르기 —
-  `batch_reasons`·`reason_overview`·`list_item_heads` 의 reason_code, 포탈 `BatchReasonSummary`)도 같이 옮긴다(`routes_batches._DETAIL_VIEW` 주석).
-- 💡 **배치 머리 「실패」 수와 사유 카드의 어긋남**(d57 실증) — 머리 「성공 x/실패 y/전체 z」의 실패는 `failed_count`(Failed + Rejected, 목록 표와 같은 뜻)라
-  같은 화면의 사유 카드(실패·거부를 따로)와 수가 다르다(L2: 머리 실패 2, 카드 실패 1·거부 1). 머리를 「실패(거부 포함)」로 부르거나 거부를 따로 세는 것을
-  목록 표와 함께 검토(머리만 바꾸면 목록과 뜻이 갈린다).
-- 💡 **사유 요약의 실패 근거 상한** — 최신 실패 5000 개만 읽는다(`batch_reasons.FAILED_DETAIL_CAP` — 넘으면 카드 각주가 「그중 가장 최근 N개만 살폈습니다」). 5만 항목
-  배치가 대부분 실패하면 근거는 표본이다. 필요하면 근거를 배치 진행 중 증분 집계(항목 종단 때 한 번)로 바꾸는 것을 검토.
+- ~~⚠️ **dsync 지연 쓰기 오류가 버려진다(데이터 무결성 — 포크 변경)**~~ — 해소(2026-12-09, CHANGELOG 「dsync 지연 쓰기 오류」): 포크
+  `dsync-deferred-errors-d58`(4c4e419·c9fa2d9 — 잡 이미지 `MPIFILEUTILS_REF`)가 목적지 fd 의 fsync·close 실패를 그 파일의 복사 실패로 세고(「Failed to
+  fsync|close output file」 + 「Failed to copy」, rc 1) 그 파일을 0 바이트로 잘라 다음 sync 가 다시 복사한다. 러너는 연산 fsync·close 로 읽어 ENOSPC·
+  EDQUOT 면 `destination_full`. d57 에서 같은 재료(NFS 목적지 16 MiB 루프 FS, 24 MiB 소스)가 **Succeeded·rc 0 인데 목적지 파일이 구멍 난 채**(23 MiB 중
+  13 MiB 가 0)였던 것을 재현한 뒤 고쳤다.
+- ~~📝 **새로 복사한 항목의 속성 실패는 rc 를 바꾸지 않는다**~~ — 닫음(2026-12-09 사용자 결정 「지금처럼 경고만」): 포크에서 실패로 세지 않는다.
+  결과 카드의 `metadata_errors` 줄 수 경고가 그대로 알린다(실패로 세면 시각·권한만 못 맞춘 대량 sync 가 전부 실패로 보인다).
+- ~~📝 **이름에 \r·\n 이 든 경로의 원인 줄**~~ — 해소(2026-12-09): 러너가 표본 고르기에서만 쪼개진 레코드를 다시 잇는다(타임스탬프 없는
+  이어지는 줄 최대 4줄·4096 자, 이은 자리는 `\n` 두 글자로 표시 — `parsers` 「레코드 잇기」, 넘침 모드 `stream.LineFeed` 도 같다 — 넘침 == 전체
+  무작위 시험). 카운터·사유 등식은 물리 줄 그대로다. \r·\r\n·\n 과 이름에 든 백슬래시+n 은 표시가 같다(표시 전용).
+- ~~📝 **노드마다 소스 시야가 다른 경우**~~ — 닫음(본질적 한계): 도구 출력만으로는 「사라졌다」와 「이 노드에서만 못 읽는다」가 같다.
+  문구가 이미 단정하지 않고 반복되면 마운트(스토리지 > 마운트 현황)를 보라고 한다 — 더 할 일 없음.
+- ~~💡 **F2 원인 확정**~~ — 닫음(관찰 항목): 새 사고가 나면 `exec_reason_from_summary` 진단 이벤트의 `log_state` 가 가른다(포탈 작업 상세
+  「진단 이벤트」에 그대로 보인다). 코드 할 일 없음.
+- ~~💡 **dms-ssc 이식**~~ — 넘김(2026-12-09): 이식은 사용자 세션 몫이다. 프롬프트(작업 산출물)에 이번 후속(포크 고정값·러너 레코드 잇기·지연 쓰기
+  카운터·`batch_items.failure_evidence`·「실패·거부」 이름)을 더했다. ssc 는 summary 폴백 전에 dms-k8s 의 task 파드 시한 판정
+  (`execution_volcano.VolcanoExecutionAdapter._task_pod_deadline_exceeded` — dms-k8s 7434e1c5)부터 이식해야 한다.
+- ~~💡 **배치 머리 「실패」 수와 사유 카드의 어긋남**~~ — 해소(2026-12-09): `failed_count` 를 보이는 세 곳(배치 상세 머리·목록 열과 title·스케줄
+  회차 기록)이 「실패·거부」(`batchView.FAILED_COUNT_LABEL`)로 부른다 — 뜻은 그대로 Failed + Rejected.
+- ~~💡 **사유 요약의 실패 근거 상한**~~ — 해소(2026-12-09): 항목이 Failed 로 끝날 때 같은 CAS UPDATE 에서 근거를 한 번 얼린다(`batch_items.failure_evidence`
+  — 경로 없는 정규 JSON, `batch_reasons.failure_evidence`). `reason_overview` 는 근거 문자열로 GROUP BY 해 상한 없이 세고 data_jobs 를 읽지 않는다.
+  업그레이드 전에 실패한 항목(근거 NULL)만 예전 상한 조인(최신 5000)으로 읽는다(`legacy_total`·`legacy_scanned`) — 재실행되면 사라진다.
+- 📝 **포크가 아직 못 잡는 지연 쓰기 오류**(c9fa2d9 — 포크 `dsync.md` §6·§13): 작은 파일마다 fsync 하지 않으므로(로컬 디스크 5000 파일 0.5 s → 46 s)
+  close 에서 오류를 알리지 않는 파일시스템(로컬 디스크·CephFS 커널 클라이언트)의 64 MiB 미만 run 은 rank 의 마지막 파일이 아니면 못 잡는다. NFSv4
+  쓰기 위임의 space limit 이 0 이 아닌 서버(close 가 flush 를 건너뜀 — Linux knfsd 는 0)도 같다. 업스트림·nsync 도 같은 한계다. 문턱은 상수
+  `MFU_COPY_SYNC_RUN_BYTES`.
+- 🔧 **`dsync --contents` 의 비교·덮어쓰기 경로는 지연 쓰기 오류를 아직 버린다**(포크) — `mfu_compare_contents`(overwrite=1)가 다른 바이트 구간을
+  자기 fd 로 쓰고 fsync 없이 검사 없는 close 를 한다. DMS 가 싣는 옵션이다(`execution_manifests._SYNC_BOOL_FLAGS` 「contents」). 처방: 그 close 를
+  검사해 compare_rc 로(포크 작업). 다음 --contents 실행은 차이를 다시 보지만, --contents 없는 실행은 못 본다.
+- 📝 **메타데이터 단계의 chmod 는 symlink 를 따라간다**(업스트림 성질 — `mfu_copy_permissions`): 복사 뒤 목적지 이름을 링크로 바꾸면 그 대상의 모드가
+  소스 모드로 바뀔 수 있다(소유자는 lchown, 시각은 AT_SYMLINK_NOFOLLOW 라 괜찮다). 이번 0 바이트 자르기는 링크를 따라가지 않게 했다(lstat + O_NOFOLLOW
+  + fstat 대조). §4 「경로 봉쇄의 남은 TOCTOU 창」·포크 루트 고정(B)과 같은 묶음.
+- 📝 **지연 쓰기 「비웠다」 문구의 보수성**: 포탈은 러너 줄 카운터(`write_back_truncated` ≥ `write_back_failed`)가 확인할 때만 「0 바이트로 비웠다」고
+  말한다 — 여러 rank 가 한 파일로 실패 줄을 여럿 내면 실제로 비웠어도 단정하지 않는 문구다. 이름에 심은 「Truncated」 줄은 그 이름을 지은 사람 자신의
+  잡 안내 문구만 바꾼다(사유·다른 카운터는 이 수를 쓰지 않는다).
+- 💡 **「실패분 재실행」 버튼 이름** — Failed + Rejected 를 다시 돌리지만 이름은 「실패분」이다(이번 「실패·거부」 이름 바꾸기 범위 밖). 바꾸려면 배치
+  상세·확인 창·e2e 문자열을 같이.
+- 🧹 **e2e 하네스(SQLite) 흔들림·진단 자료 유실** — 2026-12-09 통합 게이트에서 전수 세 번 중 두 번 실패했다(1회 하네스 컨트롤러 프로세스 죽음 →
+  E20 시간 초과, 1회 E4 제출 500). 같은 코드로 단독·세 번째 전수는 통과(11-26 에도 「SQLite 잠금으로 하네스 컨트롤러가 죽어 1건 실패」 기록). 원인 후보는
+  SQLite deferred 트랜잭션의 읽기 → 쓰기 승격 SQLITE_BUSY(교착 회피라 busy 대기 없이 즉시 — `db.transaction` 은 `BEGIN`)이지만 확정하지 못했다:
+  하네스 `global-teardown.ts` 는 두 프로세스가 살아 있으면 시나리오가 실패해도 tmpdir(로그)을 지우고, 프로세스가 죽은 경우는 남기지만 수기 래퍼가
+  `/dev/shm` 을 지웠다. 처방 후보: 시나리오 실패 시에도 로그를 남기기(playwright 결과로 판정), SQLite 연결만 `BEGIN IMMEDIATE`(운영은 PostgreSQL 이라 무관).
+- 📝 **근거 컬럼 이전 이미지로 되돌렸을 때**: 옛 이미지는 `failure_evidence` 를 모르므로 그동안 재실행된 항목은 옛 근거를 들고 있을 수 있다 — 새
+  이미지에서 다음 종단 때 고쳐진다(`batch_reasons` 모듈 docstring).
 
 ### ③ 공용 디렉터리(SHARED_DIR) 후속 — 2026-11-03
 

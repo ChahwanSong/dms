@@ -54,6 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
+| 12-09 | d58 | dsync 지연 쓰기 오류(fsync·close) — 실패로 세고 그 파일을 0 바이트로(포크 c9fa2d9)·이름이 쪼갠 오류 레코드를 표본에서 다시 잇기·배치 사유 요약 실패 근거 상한 없이(항목 종단 때 한 번)·「실패·거부」 이름 |
 | 12-09 | d57 | 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 |
 | 12-09 | d57 | 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 |
 | 12-09 | d56 | 요청 상세 컨펌 버튼 하나 — 배너 「컨펌하기」가 컨펌 창을 바로 연다(「컨펌하러 가기」 → 관문 줄 「작업 컨펌」 두 단계 제거)·창은 버튼과 떨어진 한 자리 — 실증 |
@@ -119,6 +120,64 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 ---
 
 ## 상세 기록 (최신순)
+
+### 🔧 dsync 지연 쓰기 오류(fsync·close) — 실패로 세고 그 파일을 0 바이트로(포크 c9fa2d9)·이름이 쪼갠 오류 레코드를 표본에서 다시 잇기·배치 사유 요약 실패 근거 상한 없이(항목 종단 때 한 번)·「실패·거부」 이름 — **완료·실증**(2026-12-09, d58)
+
+사용자(2026-12-09): 「백로그에 남겨진것들 해결해줘.」 — 범위는 BACKLOG 「배치 사유 분석·실패 사유 요약 후속 — 2026-12-09」 절(사용자 선택 「12-09
+절만」). 새 복사본의 속성 실패는 사용자 결정 「지금처럼 경고만」(포크에서 실패로 세지 않음), 포크는 「브랜치 + main ff」(새 브랜치를 push 해 고정값으로
+쓰고 실증 뒤 포크 main 을 fast-forward). 여덟 항목 중 넷은 코드(아래), 넷은 결정·한계·관찰·넘김으로 닫았다(BACKLOG 같은 절).
+
+- **포크 dsync**(`chahwansong/mpifileutils` 브랜치 `dsync-deferred-errors-d58` — 4c4e419 + 리뷰 수정 c9fa2d9, 잡 이미지 `MPIFILEUTILS_REF`): 7a3189c 의
+  `mfu_copy_close_file` 는 fsync 결과를 close 결과로 덮고 호출처가 반환값을 버렸고, 파일을 바꿀 때의 close 는 검사도 fsync 도 없었다(rank 의 마지막
+  파일만 fsync). NFS 처럼 모든 write() 를 받은 뒤 close·fsync 에서야 ENOSPC·EDQUOT·EIO 를 알리는 목적지에서 rc 0·「Completed sync」였고, 메타데이터
+  단계가 그 파일에 소스 mtime 을 입혀 **다음 sync 도 같은 파일로 보고 건너뛰었다**(영구 손상). 이제 목적지 run(같은 fd 로 쓴 연속 청크)마다 닫을 때
+  fsync(64 MiB 이상 run·마지막 파일)·close 를 한 번씩 검사해 실패한 run 의 청크를 모두 실패로(`mfu_file_chunk_list_lor`) — 「Failed to fsync|close output
+  file `p' (errno=N …)」 + 「Failed to copy」, rc 1 — 그 파일을 0 바이트로 잘라(WARN 「Truncated `p' to 0 bytes after a failed write-back; the next sync copies
+  it again」) 크기가 소스와 달라 다음 sync 가 다시 복사한다. fsync·close 는 mfu_fsync·mfu_close(EIO 재시도)를 거치지 않는다 — 한 번 보고된 write-back
+  오류는 다음 fsync 가 0 을 돌려 사라지고, 실패한 close 도 fd 는 닫혀 재시도는 EBADF(또는 남의 fd)다. fsync 의 EINVAL·EOPNOTSUPP 는 무시. 작은 파일마다
+  fsync 하지 않는다(로컬 디스크 5000 파일 0.5 s → 46 s 실측 — run 문턱 `MFU_COPY_SYNC_RUN_BYTES` 64 MiB).
+  - 리뷰(F1 중요): 「NFS close 는 flush 동안의 오류만 알린다」는 지적은 커널 소스(errseq — 보고 전 오류는 sample 이 0)로 반만 맞았다 — 일반 Linux NFS
+    close 는 앞선 background write-back 오류도 알린다. 실제 구멍은 close 가 flush 를 건너뛰는 NFSv4 쓰기 위임(서버가 space limit 을 주는 경우)과 close
+    에서 알리지 않는 FS(로컬 디스크·CephFS 커널 클라이언트)라, 큰 run 은 파일을 바꿀 때도 fsync 하게 고쳤다(c9fa2d9). 4c4e419 커밋 메시지의 「NFS 는
+    close 에서 flush 한다」 단정은 c9fa2d9 메시지가 바로잡는다.
+  - 리뷰(F2): 0 바이트 자르기가 경로 truncate 라 symlink 를 따라갔다 — 자르기는 배리어·리덕션 뒤라 창이 길고 잡은 root 다(사용자가 자기 PV 쿼터를 채워
+    진입 조건을 만들 수 있다). lstat(정규 파일) → `O_WRONLY|O_NOFOLLOW|O_NONBLOCK` → fstat 같은 파일 대조 → ftruncate 로 바꿨다(링크면 ELOOP, 그 밖 EINVAL —
+    기존 모양 「Failed to truncate destination file: p (errno=N …)」).
+  - 포크 하네스 `test/nsync`: 새 shim `shim-writeback.c`(fd 당 한 번 fsync 오류, 실제로 닫은 뒤 close 오류 — errseq·NFS close 흉내) + T44(close ENOSPC·EDQUOT,
+    fsync ENOSPC, fsync EIO 재시도 안 함, 파일 교체 close 실패는 그 파일만, fsync EINVAL 은 오류 아님)·T45(다중 rank close·fsync)·T46(큰 run 은 교체 때 fsync,
+    작은 run 은 rank 당 fsync 하나)·T47(자르기가 링크를 따라가지 않음). 전수 REPS=1 **96/96**(REPS=5 128). 새 사례는 7a3189c 에서 9건 중 7건, 4c4e419 에서
+    T46·T47 이 실패(수정 전 실패 확인 — 별도 prefix 의 libmfu). 속도 5000×4 KiB np 2: 513~519 ms → 514~539 ms, 8×80 MiB: 차이 없음(잡음 안).
+  - nsync·drm·dscan 은 바뀌지 않았다(nsync 는 이미 close 실패를 전송 실패로 센다).
+- **러너**(`dms_job_runner`): 「Failed to fsync output」·「Failed to close output」을 연산 fsync·close 로(`parsers._MFU_FAILED_TO_OPS`) — ENOSPC·EDQUOT 면
+  `destination_full`, EIO 는 복사 실패 규칙(`sync_items_failed`). 줄 카운터 `write_back_failed`(머리의 ERROR 「Failed to fsync|close output file `」)·
+  `write_back_truncated`(머리의 「Truncated `」)를 dsync 실행 summary 에 싣는다(0 은 정상값, 미리보기·drm 은 키 없음, 넘침 모드도 정확 —
+  `parsers.DSYNC_RUN_COUNTERS`). **레코드 잇기**: 이름에 든 \r·\n 으로 쪼개진 오류 레코드를 표본 고르기에서만 다시 잇는다(혼자서는 표본 모양이 아닌 레코드
+  머리 + 타임스탬프로 시작하지 않는 다음 줄 최대 4줄·4096 자, 첫 완전 일치, 이은 자리는 `\n` 두 글자 — `parsers.JOIN_SEP`). 넘침 모드는 `stream.LineFeed`
+  의 대기 버퍼 + 머리/넘친 구간 경계 인계(`parsers.open_record_tail`·`head_sample_end`)로 전체 텍스트와 같다(60 시드 무작위 시험, 리뷰 퍼징 약 3300 시드
+  불일치 0). 카운터·`_remove_errnos`·`_source_links_gone`·속성 등식은 물리 줄 그대로다(잇기는 카운터를 움직이지 않는다 — 위조 논증은 `parsers` 「레코드
+  잇기」 주석).
+- **포탈**: 연산 라벨 「쓰기 마무리(fsync)」·「파일 닫기」, 표본 이유는 「데이터가 스토리지에 다 쓰이지 않았습니다 — …」 + errno 이유. 「0 바이트로
+  비웠으니 다시 실행하면 다시 복사합니다」는 줄 카운터가 확인할 때만(`toolSummary.writeBackState` — 비운 줄 ≥ 실패 줄; 이 표본 **뒤**의 같은 경로 truncate
+  표본이면 「비우기도 실패」, 그 밖은 stdout.log 를 가리키는 단정 없는 문구). 리뷰(nit): 처음 구현은 같은 경로 truncate 표본이 **안 보이면** 비웠다고
+  했다 — 표본은 앞 10개뿐이고 비우기 실패 줄은 배리어 뒤에 와 창 밖으로 밀린다(재현: open 실패 9 + fsync). 복사 실패 일반 문구(「크기가 달라 다시
+  복사」)도 비우기가 확인되지 않은 지연 쓰기 실패가 있으면 「다시 복사하지 않을 수 있다」를 덧붙인다(`StageResults.writeBackUnsettled`).
+- **배치 사유 요약 근거 상한 없이**: 새 열 `batch_items.failure_evidence`(TEXT, CREATE TABLE·`_ensure_columns` 둘 다 — 짝 59 → 60, 새 테이블 없음)에
+  항목이 Failed 로 끝날 때 **같은 CAS UPDATE** 로 근거를 한 번 얼린다(`batch_reasons.failure_evidence` — 읽음·도구·중단·중단 연산·errno·연산, 목록 32 개
+  상한, 경로 없음, 정규 JSON v1; 잡 없는 Failed 는 `{"v":1,"job":false}` 라 NULL 은 업그레이드 전 항목뿐). Failed 가 아닌 종단과 Queued 로 되돌리는 모든
+  경로가 NULL 로 지우고, 항목 API 는 원문을 싣지 않는다(읽을 때 다시 검증). `finish_item_if_materialized` 의 Failed CAS 에 `request_id` 가드를 더했다(근거를
+  읽은 요청과 UPDATE 순간의 요청이 같아야 — 리뷰 nit 로 재결속 시험 두 갈래 고정). `reason_overview` 는 근거 문자열 GROUP BY 로 상한 없이 세고 data_jobs 를
+  읽지 않는다 — 근거 NULL 항목이 있을 때만 예전 EXISTS 세기 + 최신 5000 조인(`legacy_total`·`legacy_scanned`; `capped` 는 「상한 밖 legacy 를 안 읽음」).
+  PG 17 실측(5만 항목·Failed 45000·data_jobs 40만): 근거가 다 있는 배치 31 ms(data_jobs 안 읽음), 전부 legacy 208 ms(예전 코드는 폴마다 이 비용).
+- **「실패·거부」**: `failed_count`(Failed + Rejected)를 보이는 배치 상세 머리·목록 열(과 title)·스케줄 회차 기록이 `batchView.FAILED_COUNT_LABEL` 하나를
+  쓴다(d57 실증에서 머리 「실패 2」와 사유 카드 「실패 1·거부 1」이 어긋났다).
+- **진행**: Workflow 9 에이전트(포크·러너·배치 세 갈래 × 구현 → 독립 리뷰 → 검증 후 수정) — 지적 4건(중요 1·사소 3) 모두 확인·수정. 포크 C 변경은 통합
+  전에 직접 다시 읽었다(MPI 집합 호출 짝·캐시 fd 동일·건너뛴 청크 run 없음·자르기 링크 미추종).
+- **시험**: 백엔드 전수 **6992 passed · 21 skipped**, vitest **2526 passed · 140 파일**, tsc 0, e2e **46 passed**(20 spec — 세 번째 전수; 앞 두 번은 하네스 흔들림: 1회 하네스 컨트롤러 프로세스가 도중에 죽어 E20 둘이 시간 초과(로그는 정리 스크립트가 지워 원인 미확정), 1회 E4 제출 `POST /api/user/requests` 500 — 같은 코드로 E20 단독·세 번째 전수 통과, 세 번째 실행의 api·controller 로그에 「database is locked」 0 — BACKLOG), `dist/index.html` 외부 URL 0. 잡 이미지 고정값 시험에 거부 목록
+  `_WRITE_BACK_ERRORS_DROPPED`(7a3189c·4c4e419)를 더했다(`tests/test_k8s_submit.py`).
+- **배포·실증 전 재현(d57 — 포크 7a3189c)**: 호스트 NFS 서버 아래 16 MiB 루프 ext4(-m 0)를 `k8s-pv-gpfs` 의 `proof-wb-1209` 로 붙이고(서브 export, 워커
+  두 대에서 NFSv4.2 로 보임 — 남은 공간 11 MiB) CephFS 의 24 MiB 파일 + 작은 파일을 단건 sync(직접 경로, root) → 미리보기 → 컨펌 → **Succeeded**, summary
+  {returncode 0, tool_errors 0, copy_failed 0}. 목적지 big.bin 은 크기 24117248(소스 25165824)·1 MiB 블록 23개 중 13개가 전부 0·sha256 불일치, small.txt 는
+  같음 — 잡은 성공인데 데이터가 덜 쓰였다(BACKLOG ⚠️ 의 실 환경 확인). 같은 재료로 d58 을 실증한다(아래).
 
 ### ✨ 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 — **완료·실증**(2026-12-09, d57)
 
