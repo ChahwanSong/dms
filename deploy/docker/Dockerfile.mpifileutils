@@ -42,7 +42,15 @@ ARG MPIFILEUTILS_REPO=https://github.com/chahwansong/mpifileutils.git
 # 「Removed N items」 는 지운 수(전엔 시도 수·rc 0), 「Remove failed for F of T items」 줄 추가 · dsync 목적지 부모 쓰기 불가는
 # rc 1(전엔 rc 0) · dsync 가 소스 특수 파일에 메타데이터를 시도하지 않고 「Skipped N special file(s)」 한 줄 · 6172405 nsync
 # 「Completed actions:」 줄(실행만, 실제로 반영된 종류별 수 + copied-bytes). DMS 러너 summary v2 가 이 줄들을 읽는다.
-ARG MPIFILEUTILS_REF=7a3189cba75c93b4e66da722235f370790a2f88a
+# c9fa2d9(2026-12-09, 브랜치 dsync-deferred-errors-d58 -- 7a3189c 다음 둘): 4c4e419 dsync 가 close·fsync 에서야 드러난 쓰기 오류
+# (NFS 의 ENOSPC·EDQUOT, 비동기 EIO)를 버리지 않는다 -- 「Failed to fsync|close output file `p' (errno=N ...)」 + 「Failed to copy」
+# (rc 1), 그 파일은 0 바이트로 잘라(WARN 「Truncated `p' to 0 bytes ...」) 다음 sync 가 다시 복사한다(전엔 rc 0·구멍 난 파일에
+# 소스 mtime 까지 입혀 영구 손상 -- d57 라이브 재현). c9fa2d9 는 64 MiB 이상 run 을 파일 교체 때도 fsync 하고, 자르기는 symlink 를
+# 따라가지 않는다(lstat + O_NOFOLLOW + fstat 대조 -- 실패면 「Failed to truncate destination file: p (errno=N ...)」). 작은 파일마다
+# fsync 하지 않으므로(로컬 디스크 5000 파일 0.5 s → 46 s) close 에서 오류를 알리지 않는 FS(로컬 디스크·CephFS 커널 클라이언트)의
+# 64 MiB 미만 run 은 rank 의 마지막 파일이 아니면 여전히 못 잡는다(업스트림·nsync 도 같다). DMS 러너는 fsync·close 연산을 읽어
+# ENOSPC·EDQUOT 면 destination_full 로 가른다. nsync·drm·dscan 은 7a3189c 그대로.
+ARG MPIFILEUTILS_REF=c9fa2d9851fc05988ce8dab6a5077f9820952f1b
 ARG LWGRP_REF=v1.0.6
 ARG DTCMP_REF=v1.1.5
 ARG LIBCIRCLE_REF=v0.3
