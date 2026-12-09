@@ -699,7 +699,10 @@ docstring·`execution_manifests.summary_failure_reason`·`stepper._run_failure_r
 - 💡 **F2 원인 확정** — 마커 누락 6건이 파드 GC·노드 문제·읽기 예외 중 무엇이었는지는 원자료로 못 가른다. 이제 `exec_reason_from_summary` 이벤트의
   `log_state`(read_failed·no_launcher·launcher_log_missing·no_marker)가 다음에 가른다.
 - 💡 **dms-ssc 이식** — 배치가 돈 쪽은 dms-ssc 다. 프롬프트는 이 작업의 산출물(사용자 세션이 이식). ssc 는 summary 폴백 전에 dms-k8s 의 task 파드 시한
-  판정(`_task_pod_deadline_exceeded`)부터 이식해야 시한 초과 잡이 도구 사유로 보이지 않는다.
+  판정(`_task_pod_deadline_exceeded`)부터 이식해야 시한 초과 잡이 도구 사유로 보이지 않는다. 배치 사유 요약(`?view=reasons`·항목 `reason=` 거르기 —
+  `batch_reasons`·`reason_overview`·`list_item_heads` 의 reason_code, 포탈 `BatchReasonSummary`)도 같이 옮긴다(`routes_batches._DETAIL_VIEW` 주석).
+- 💡 **사유 요약의 실패 근거 상한** — 최신 실패 5000 개만 읽는다(`batch_reasons.FAILED_DETAIL_CAP` — 넘으면 카드 각주가 「그중 가장 최근 N개만 살폈습니다」). 5만 항목
+  배치가 대부분 실패하면 근거는 표본이다. 필요하면 근거를 배치 진행 중 증분 집계(항목 종단 때 한 번)로 바꾸는 것을 검토.
 
 ### ③ 공용 디렉터리(SHARED_DIR) 후속 — 2026-11-03
 

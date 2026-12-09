@@ -20,8 +20,9 @@ False)로 summary 를 **result_summary** 에 남긴다(data_jobs.set_artifact). 
 이라 실패 근거가 아니다 -- 미리보기를 통과하고 실행 전(exec_preflight·제출)에 실패한 잡은 result_summary 가 없고 preview_summary
 만 있는데, 그 dry-run 요약을 실패 근거로 세면 지어낸 근거다. 그래서 result_summary 하나만 읽고, 없으면 모름(jobs_read 밖)이다.
 
-abort 키(같은 시기 러너 커밋이 더하는 새 키 -- {"op": "write"|"read"|"other", "errnos": [int], "site": "mfu_io.c:1055"}): 있으면
-op 를 abort_ops 로, errnos 를 잡의 errno 집합에 더해 센다(site 는 세지 않는다). 없으면(지금 러너·옛 잡) 무시한다 -- aborted(bool,
+abort 키(2026-12-09 러너 parsers.abort_detail -- dsync·drm 중단의 stderr 레코드: {"op": "write"|"read"|"other", "errnos": [int],
+"site": "mfu_io.c:1055"}): 있으면 op 를 abort_ops 로, errnos 를 잡의 errno 집합에 더해 센다(site 는 세지 않는다). 없으면(그 전 잡
+이미지·다른 도구·stderr 가 잘린 중단) 무시한다 -- aborted(bool,
 stderr 의 MPI 중단 흔적)만으로도 중단 수는 센다."""
 import json
 import re

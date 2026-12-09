@@ -54,6 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
+| 12-09 | — | 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 |
 | 12-09 | — | 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 |
 | 12-09 | d56 | 요청 상세 컨펌 버튼 하나 — 배너 「컨펌하기」가 컨펌 창을 바로 연다(「컨펌하러 가기」 → 관문 줄 「작업 컨펌」 두 단계 제거)·창은 버튼과 떨어진 한 자리 — 실증 |
 | 12-08 | d54 | 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인 |
@@ -119,6 +120,33 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 ## 상세 기록 (최신순)
 
+### ✨ 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 — **완료**(2026-12-09, 배포 d57 대기)
+
+사용자(2026-12-09): 「그리고 진행중이거나 완료된 배치작업 안에 실패/거부/취소된 항목들의 사유를 분류해서 모아서 예쁘게 summary 및
+visualization 되어서 보는 기능을 추가하고 싶어. 구현해봐.」 — 실 배치(1316 항목, Failed 237)에서 운영자가 항목을 하나씩 열어 사유를 손으로
+모아야 했다.
+
+- **API**: `GET /api/admin/batches/{id}?view=reasons`(읽기 — `require_admin`, 공유 토큰 GET 200) = 상태별 수(`status_counts`·`item_total`) +
+  실패·거부·취소의 사유 그룹(`groups` — 상태·reason_code·수·작은 seq 표본 5, 상태당 50 가지·넘친 것은 `groups_omitted` 에 수) + 실패 근거
+  (`failed_detail` — 실패 항목의 자식 최신 잡 result_summary v2 의 errno(표본 ∪ abort.errnos, 잡당 한 번)·중단 수·중단 연산·실패 연산·도구,
+  최신 실패 5000 개까지 — 넘으면 `capped`, 키는 30 개 + other(접힌 키를 가진 잡 수)). 집계 원문은 `batch_reasons` 모듈 docstring. 경로 문자열은
+  싣지 않고 깨진 summary 는 모름(읽음 밖)이다. preview_summary(성공한 미리보기 사본)는 실패 근거로 쓰지 않는다. 항목 목록에 `reason=` 거르기
+  (정확 일치, `-` = 사유 기록 없음, 512자, status·q 와 AND)를 더했다. PG 실측: 5만 항목 배치 0.2초(안쪽 LIMIT 으로 상한을 먼저 건다).
+- **포탈**(`BatchReasonSummary`, 배치 상세): 상태 타일(성공·실패·거부·취소·진행 중 — 수·전체 대비 %, 타일이 범례) + 얇은 분할 막대, 상태별 사유
+  순위 막대(짧은 사유 + 수 + 그 상태 안의 % — 행 전체가 버튼, 누르면 항목 목록이 그 상태 + 사유로 걸리고 검색어를 지운 뒤 목록 머리로 포커스,
+  다시 누르면 사유 거르기만 풀림, 툴팁이 전체 문장·코드·예시 항목), 실패 근거(errno 막대·중단·연산·도구), 「표로 보기」(같은 데이터의 표 —
+  차트의 접근 가능한 쌍둥이). 머리 문장은 「실패·거부·취소 항목 N개 — 전체 M개의 X%」(Failed 에는 실행 중 실패도 있어 「실행되지 않은」이라 하지
+  않는다). 색은 dataviz 검증기로 고른 토큰(새 `warn`·`warnink` — `attn` 은 「운영자 행동 필요」 전용이라 쓰지 않는다)이고 상태색은 이 요약 안의
+  구분용이라고 카드에 적는다. 옛 파드(view=reasons 를 모름)면 카드를 그리지 않는다. 사유 문장은 기존 `reasonText` 라 같은 날 사유 분석의 새
+  코드도 제 문장으로 보인다.
+- **리뷰**: 세 관점(백엔드 / 프런트 / 계약) — 16 건 중 15 건을 고쳤다(머리 문장 「실행되지 않은 항목」(중요), 접힌 other 를 잡 단위로(비율 100%
+  넘김), preview_summary 불사용 시험, 막대 클릭의 검색어 처리, 토글·포커스·aria-live, 툴팁 앵커 키, 24px 맞히기 상자, 표 보기에 근거 표, 비율
+  반올림 각주, 상태색 각주·warnink, docstring 실측 정정, dms-ssc 이식 주석). 시험 수 갱신은 출하 때 했다. 기록 정정: 구현 커밋(3f039ceb) 메시지의
+  「공유 토큰 403」은 틀렸다 — 읽기 라우트라 모든 view 가 공유 토큰 GET 200 이고 시험도 그렇게 고정한다.
+- **시험**: `tests/test_api_batch_detail_views.py`(빈 배치·정렬·그룹 상한·잡당 한 번·최신 잡·상한·키 접기·reason 거르기·preview_summary 불사용 등),
+  `frontend/src/features/batches/BatchReasonSummary.test.tsx`(새 파일) + BatchDetail·batchView·useBatches. 통합 게이트(사유 분석과 함께): 백엔드 전수
+  **6859 passed · 21 skipped**(629s), vitest **2518 passed · 140 파일**, tsc 0, e2e **46 passed**(20 spec), `dist/index.html` 외부 URL 0.
+
 ### 🔧 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 — **완료**(2026-12-09, 배포 d57 대기)
 
 사용자(2026-12-09): 「아래는 DMS를 실제 배치에서 돌렸는데, 사유 코드와 로그를 pairing 한 분석이야. 분석이 틀렸을 수 있으니 아래 표에 있는 raw
@@ -161,7 +189,7 @@ sync_items_failed 6·execution_failed 6·preview_failed 1)의 보고서와 원�
   이름이 ENOENT 꼬리를 흉내 내 링크 사유를 만들던 것(「' (errno=」 수 대조), 폴백의 read_log 실패를 실패 워커 0 으로 적던 것(null), 배치 취소
   잡음, rc 205(orted 끊김) 폴백, 스텁 기본 로그 이름, 공간 중단 판정을 러너 사유로(배너도 같은 문장), short-read 문구 단정, 만료된 stdout.log 를
   가리키던 표본 이유, 속성 줄 「다시 실행하면 다시 맞춥니다」 단정, 문서 드리프트.
-- **시험**: 새 `tests/test_job_runner_reason_1209.py`·`tests/test_stepper_summary_reason_1209.py`·`frontend/src/features/jobs/reasonNotes1209.test.tsx` +
+- **시험**(통합 게이트는 바로 위 사유 요약 항목): 새 `tests/test_job_runner_reason_1209.py`·`tests/test_stepper_summary_reason_1209.py`·`frontend/src/features/jobs/reasonNotes1209.test.tsx` +
   넘침 == 전체 시험(`test_job_runner_stream.py`). 실측 출력 재분류(E1·E2·gc·frag → destination_full, fa·fb·fc → tool_aborted, C1·C2·C4·C5·C7·R3 →
   preview_source_link_unreadable, C3·C6·R1·R2·R4 → 사유 없음, X2·R4-recopy → destination_full_attributes, x6 → short-read 표본).
 

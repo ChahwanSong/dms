@@ -58,7 +58,7 @@ describe("순수 도우미", () => {
     expect(pctText(3, 3)).toBe("100%");
   });
   test("shortReason: 사유 문장의 「 — 」 앞 · null 은 「사유 기록 없음」 · 모르는 코드는 원문", () => {
-    expect(shortReason("destination_full")).toBe("목적지 공간 또는 쿼터가 가득 차 항목을 쓰지 못했습니다");
+    expect(shortReason("destination_full")).toBe("목적지 공간 또는 쿼터가 가득 차 항목을 쓰거나 만들지 못했습니다");
     expect(shortReason(null)).toBe("사유 기록 없음");
     expect(shortReason("zz_unknown_code")).toBe("zz_unknown_code");
   });
@@ -150,7 +150,7 @@ test("사유 순위: 상태마다 수 내림차순, 짧은 사유 + 수 + 그 �
   const failed = await screen.findByRole("region", { name: "실패 사유" });
   const rows = within(failed).getAllByRole("button");
   expect(rows.map((b) => b.getAttribute("aria-label"))).toEqual([
-    "목적지 공간 또는 쿼터가 가득 차 항목을 쓰지 못했습니다 163개(실패의 68.8%) — 항목 목록을 이 사유로 거르기",
+    "목적지 공간 또는 쿼터가 가득 차 항목을 쓰거나 만들지 못했습니다 163개(실패의 68.8%) — 항목 목록을 이 사유로 거르기",
     "도구가 비정상 종료했습니다(MPI 중단) 61개(실패의 25.7%) — 항목 목록을 이 사유로 거르기",
     "일부 항목을 반영하지 못했습니다 6개(실패의 2.5%) — 항목 목록을 이 사유로 거르기",
     "zz_unknown_code 6개(실패의 2.5%) — 항목 목록을 이 사유로 거르기",
@@ -260,7 +260,7 @@ test("표로 보기: 같은 데이터를 <table>(상태·사유·항목 수·비
   const rows = within(table).getAllByRole("row");
   expect(within(rows[0]).getAllByRole("columnheader").map((h) => h.textContent))
     .toEqual(["상태", "사유", "항목 수", "비율", "예시 항목"]);
-  expect(rows[1]).toHaveTextContent("실패목적지 공간 또는 쿼터가 가득 차 항목을 쓰지 못했습니다destination_full16368.8%3, 9, 11, 12, 20");
+  expect(rows[1]).toHaveTextContent("실패목적지 공간 또는 쿼터가 가득 차 항목을 쓰거나 만들지 못했습니다destination_full16368.8%3, 9, 11, 12, 20");
   expect(rows[5]).toHaveTextContent("실패사유 기록 없음10.4%40");
   expect(rows[6]).toHaveTextContent("취소배치 취소로 종료되었습니다cancelled_by_batch2100%1300, 1301");
   expect(within(table).queryAllByRole("button")).toHaveLength(0);
@@ -381,7 +381,7 @@ test("BatchDetail: 사유 막대를 누르면 ?status=&reason= 으로 항목이 
   expect(screen.getByRole("heading", { name: "항목" })).toHaveFocus();
   const count = await screen.findByText("검색 결과 2개");
   expect(count).toHaveAttribute("aria-live", "polite");
-  expect(screen.getByText("사유: 목적지 공간 또는 쿼터가 가득 차 항목을 쓰지 못했습니다")).toBeInTheDocument();
+  expect(screen.getByText("사유: 목적지 공간 또는 쿼터가 가득 차 항목을 쓰거나 만들지 못했습니다")).toBeInTheDocument();
   // 사유 기록 없음 = reason=-
   await userEvent.click(within(failed).getAllByRole("button")[1]);
   await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("?status=Failed&reason=-"));
