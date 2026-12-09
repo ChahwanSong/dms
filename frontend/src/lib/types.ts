@@ -197,6 +197,10 @@ export interface ToolSummary {
   // 항목이 여러 줄을 낸다).
   abort?: { op?: string; errnos?: number[]; site?: string | null };
   metadata_errors?: number;
+  // 2026-12-09(dms-k8s e43cf72b 포탈 이식): write_back_failed = dsync 실행의 지연 쓰기(fsync·close) 실패 줄 수, write_back_truncated =
+  // 그 뒤 포크(c9fa2d9)가 목적지 파일을 0 바이트로 비운 WARN 줄 수(파일당 한 번). 비우기 수가 실패를 덮을 때만 「비웠다」고 말한다
+  // (lib/toolSummary writeBackState). 옛 러너·다른 도구는 싣지 않는다(= 모름).
+  write_back_failed?: number; write_back_truncated?: number;
   // 실행 성공인데 summary.json 을 못 읽었을 때 stepper 가 대신 싣는 표식(개수 모름).
   summary_unavailable?: boolean;
   // drm 전용(2026-10-28 d194): 러너가 drm 직전 lstat 으로 본 삭제 대상 자신의 종류 -- 미리보기·실행 summary 둘 다. link = 대상

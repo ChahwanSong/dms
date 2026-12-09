@@ -98,6 +98,10 @@ export interface ReadSummary {
   metadataIgnored: number | null;
   /** dsync 실행의 속성 적용 실패 줄 수(metadata_errors -- 항목 수가 아니다). nsync 의 metadataFailed(항목 수)와 따로 둔다. */
   metadataErrors: number | null;
+  /** dsync 실행의 지연 쓰기(fsync·close) 실패 줄 수와 그 뒤 포크가 목적지 파일을 0 바이트로 비운 줄 수(2026-12-09, dms-k8s e43cf72b
+   *  이식 -- writeBackState 가 「비웠다」를 말할지 가른다). 옛 잡·다른 도구는 null(모름 -- 0 으로 접지 않는다). */
+  writeBackFailed: number | null;
+  writeBackTruncated: number | null;
   toolErrors: number | null;
   aborted: boolean;
   /** 중단 레코드의 원인(abort -- 러너 parse_dsync_abort). 중단이 아니거나 옛 잡이면 null. */
@@ -118,8 +122,8 @@ const EMPTY: ReadSummary = {
   typeChangeNeedsDelete: false, typeChangeRefused: null, skippedSpecial: null, failuresTotal: null,
   failuresByOp: null, failureSamples: [], notAttempted: null, stoppedEarly: false, stopCause: null,
   scanErrors: null, sourceScanErrors: null, scanIncomplete: false, deleteDisabled: false,
-  metadataFailed: null, metadataIgnored: null, metadataErrors: null, toolErrors: null,
-  aborted: false, abort: null, reason: null, summaryUnavailable: false, detailed: false,
+  metadataFailed: null, metadataIgnored: null, metadataErrors: null, writeBackFailed: null, writeBackTruncated: null,
+  toolErrors: null, aborted: false, abort: null, reason: null, summaryUnavailable: false, detailed: false,
 };
 
 export interface AbortCause {
@@ -213,6 +217,8 @@ export function readSummary(raw: unknown): ReadSummary {
     metadataFailed: count(s.metadata_failed),
     metadataIgnored: count(s.metadata_ignored),
     metadataErrors: count(s.metadata_errors),
+    writeBackFailed: count(s.write_back_failed),
+    writeBackTruncated: count(s.write_back_truncated),
     toolErrors: count(s.tool_errors),
     aborted: s.aborted === true,
     abort: s.aborted === true ? readAbort(s.abort) : null,
@@ -270,6 +276,10 @@ const OP_LABELS: Record<string, string> = {
   "short-read": "소스 읽기가 예상보다 짧음",
   xattr: "확장 속성",
   truncate: "크기 맞춤",
+  // 2026-12-09 지연 쓰기 오류(포크 c9fa2d9 -- 목적지 fd 의 fsync·close 실패를 그 파일의 복사 실패로 센다): NFS 계열이 공간 부족·쿼터
+  // 초과를 쓰기가 아니라 마무리(fsync)·닫기(close) 때 알린다. 러너 parsers._MFU_FAILED_TO_OPS 의 이름(「Failed to fsync|close output file」).
+  fsync: "쓰기 마무리(fsync)",
+  close: "파일 닫기",
   mknod: "파일 생성",
   seek: "위치 이동",
   other: "기타",
@@ -296,10 +306,74 @@ const ERRNO_TEXT: Record<number, string> = {
   95: "지원하지 않는 종류",
   122: "쿼터 초과",
 };
+/** 지연 쓰기 실패 표본(fsync·close -- 포크 c9fa2d9 가 「Failed to fsync|close output file」을 찍는다). 포크는 실패한 목적지 파일을
+ *  0 바이트로 비워(그래야 다음 sync 가 크기가 달라 다시 복사한다) 성공하면 WARN 「Truncated …」, 실패하면 「Failed to truncate
+ *  destination file」 ERROR 를 파일당 한 번 찍는다. */
+const WRITE_BACK_OPS: ReadonlySet<string> = new Set(["fsync", "close"]);
+
+/** 지연 쓰기 실패 표본 하나의 비우기 상태 -- emptied(비웠다) · truncate_failed(비우기 실패가 보인다) · unknown(단정하지 않는다).
+ *  2026-12-09 리뷰(dms-k8s e43cf72b·4874f230 이식): 같은 경로의 truncate 표본이 **안 보이면** 비웠다고 말하면 안 된다 -- 표본은 앞
+ *  10개뿐이고 비우기 실패 줄은 실패 줄보다 늦게(포크의 배리어 뒤) 와 창 밖으로 밀리기 쉬워, 다 쓰이지 않은 채 원래 크기로 남은 파일을
+ *  「비웠다·다시 복사한다」로 보이게 된다. 그래서 판정 순서는 셋이다:
+ *  ① 이 표본 **뒤**에 같은 경로의 truncate 표본이 보이면 카운터와 상관없이 비우기 실패(포크는 비우기를 실패 줄 뒤에 한다 -- 앞의 같은
+ *     모양은 마지막 청크의 크기 맞춤 ftruncate 실패라 비우기와 무관하다). 단 「앞」은 같은 rank 일 때만 보장된다: 크기 맞춤 실패와 비우기
+ *     실패는 러너에서 같은 op truncate 이고, 마지막 청크를 맡은 다른 rank 의 크기 맞춤 실패 줄은 rank 사이 출력 순서가 정해져 있지 않아
+ *     이 지연 쓰기 실패 줄보다 늦게 찍힐 수 있다 -- 그러면 실제로 비운 파일도 truncate_failed 로 보인다(다시 복사를 약속하지 않는 안전한
+ *     쪽, dms-k8s 4874f230 과 같은 판정이다). 둘을 가르는 일은 러너 몫이라 공용 후속(BACKLOG 「비웠다」 판정의 보수성)이다.
+ *  ② 아니면 비웠다는 말은 러너의 줄 카운터로만 한다(writeBackAllEmptied).
+ *  ③ 나머지(중단으로 비우기 전에 끝나는 등 수가 모자람·카운터 없는 옛 러너)는 unknown -- 안전한 쪽. 배리어 전 MPI 중단이면 「Truncated」
+ *     줄도 비우기 실패 줄도 stdout.log 에 없어 unknown 문구의 「stdout.log 에 있습니다」가 맞지 않는다 -- 그 실행은 중단 안내(abortedNote)가
+ *     함께 뜨고, 문구는 dms-k8s 와 같게 둔다(두 라인이 함께 정할 공용 후속).
+ *  카운터 위조(이름에 심은 WARN 줄)는 그 이름을 지은 사람 자신의 잡 안내 문구만 바꾼다(러너 parsers._DSYNC_WRITE_BACK_FAILED 주석). */
+export type WriteBackState = "emptied" | "truncate_failed" | "unknown";
+export function writeBackState(
+  s: Pick<ReadSummary, "failureSamples" | "writeBackFailed" | "writeBackTruncated">, index: number,
+): WriteBackState {
+  const x = s.failureSamples[index];
+  if (x === undefined || !WRITE_BACK_OPS.has(x.op)) return "unknown";
+  if (s.failureSamples.slice(index + 1).some((t) => t.op === "truncate" && t.path === x.path)) return "truncate_failed";
+  return writeBackAllEmptied(s) ? "emptied" : "unknown";
+}
+
+/** 러너 표본 경로 상한(dms_job_runner/parsers._FAILURE_PATH_MAX 256) -- 이 길이의 경로는 잘렸을 수 있어 서로 다른 파일이 같은 글자로
+ *  보일 수 있다. */
+const SAMPLE_PATH_MAX = 256;
+
+/** 지연 쓰기 실패가 난 파일을 **모두** 비웠다고 말할 수 있는가(실패 줄이 없거나 모르면 거짓). 포크는 파일당 한 번 비우고(소유 rank)
+ *  실패 줄은 그 파일 청크를 쓴 rank 마다 낸다 -- 큰 파일 하나가 rank 둘에 걸치면 실패 줄 2·비운 줄 1 이다(k8s d58 실증). 그래서 둘 중
+ *  하나면 참이다: ① 비운 줄 ≥ 실패 줄(파일당 실패 줄 하나), ② 표본이 실패 줄을 **전부** 담고(지연 쓰기 표본 수 == write_back_failed)
+ *  그 서로 다른 경로 수 ≤ 비운 줄(잘렸을 수 있는 256자 경로가 있으면 ② 를 쓰지 않는다). readSummary 가 표본을 앞 10개로 자르므로
+ *  ② 는 실패 줄이 10 이하일 때만 쓰인다. 수가 모자라면 거짓(안전한 쪽). */
+export function writeBackAllEmptied(
+  s: Pick<ReadSummary, "failureSamples" | "writeBackFailed" | "writeBackTruncated">,
+): boolean {
+  const failed = s.writeBackFailed;
+  const truncated = s.writeBackTruncated;
+  if (failed === null || truncated === null || failed <= 0 || truncated < 0) return false;
+  if (truncated >= failed) return true;
+  const wb = s.failureSamples.filter((t) => WRITE_BACK_OPS.has(t.op));
+  if (wb.length !== failed || wb.some((t) => t.path.length >= SAMPLE_PATH_MAX)) return false;
+  return truncated >= new Set(wb.map((t) => t.path)).size;
+}
+
 /** 실패 예시 한 줄의 이유 -- errno 가 있으면 errnoText, 없으면 연산이 말하는 이유(2026-12-09: short-read·대체 표본 copy 는 errno 를
  *  찍지 않는 줄이라 「이유 모름」이 거짓에 가깝다). outputExpired 면 지워진 stdout.log 를 가리키지 않는다 -- dms-ssc 는 결과 파일
- *  만료가 없어 호출부가 늘 false 로 넘긴다. 인자는 dms-k8s 와 같은 자리에 남긴다(뒤에 붙는 인자의 위치가 두 라인에서 같은 뜻이게). */
-export function sampleReasonText(op: string, errno: number | null, outputExpired = false): string {
+ *  만료가 없어 호출부가 늘 false 로 넘긴다. 인자는 dms-k8s 와 같은 자리에 남긴다(네 번째 writeBack 의 위치가 두 라인에서 같은 뜻이게).
+ *  지연 쓰기 실패(fsync·close)는 데이터가 스토리지에 다 쓰이지 않았다는 말과 비우기 상태(writeBack -- writeBackState)를 앞에 붙이고
+ *  errno 이유를 끝에 둔다(호출측이 그 뒤에 「(errno N)」을 붙인다 -- 번호가 이유 바로 뒤에 오게). */
+export function sampleReasonText(
+  op: string, errno: number | null, outputExpired = false, writeBack: WriteBackState = "unknown",
+): string {
+  if (WRITE_BACK_OPS.has(op)) {
+    const lost = "데이터가 스토리지에 다 쓰이지 않았습니다";
+    const what = writeBack === "emptied"
+      ? `${lost} — 이 파일을 0 바이트로 비웠으니 다시 실행하면 다시 복사합니다`
+      : writeBack === "truncate_failed"
+        ? "데이터가 스토리지에 다 쓰이지 않았고 파일 비우기도 실패했습니다(다시 실행해도 다시 복사하지 않을 수 있습니다)"
+        : `${lost} — 이 파일을 0 바이트로 비웠는지(그래야 다시 실행할 때 다시 복사합니다)${
+          outputExpired ? " 확인하지 못했습니다" : "는 stdout.log 에 있습니다"}`;
+    return `${what} · ${errnoText(errno)}`;
+  }
   if (errno !== null) return errnoText(errno);
   if (op === "short-read") return "읽은 크기가 목록의 크기보다 짧았습니다(복사 중 소스가 바뀌었을 수 있습니다)";
   if (op === "copy") return outputExpired ? "원인 줄을 예시로 잡지 못했습니다" : "원인 줄은 stdout.log 에 있습니다";
@@ -369,7 +443,10 @@ export function summaryTool(s: ReadSummary, jobTool: unknown): string | null {
 // dsync·drm 실패 예시(오류 줄의 동사 -- 러너 parsers._mfu_op)를 덮는 수. 복사 실패 한 건은 원인 줄(열기·읽기·쓰기 …)을
 // 예시로 남기고 「Failed to copy」(errno 없음)로 셈에 든다. 여기 없는 연산(속성 chmod·chown·utime·xattr, walk 의 opendir,
 // 모르는 줄 other 등)은 어느 수에도 들지 않는다. short-read(2026-12-09)도 그 파일의 「Failed to copy」로 끝나는 원인 줄이다.
-const COPY_SAMPLE_OPS: ReadonlySet<string> = new Set(["copy", "open", "read", "write", "seek", "truncate", "stat", "short-read"]);
+// 지연 쓰기 실패(fsync·close -- 포크 c9fa2d9)도 포크가 그 파일의 「Failed to copy」로 찍는다(빠지면 덮지 못한 표본이라 총계가 사라진다).
+const COPY_SAMPLE_OPS: ReadonlySet<string> = new Set([
+  "copy", "open", "read", "write", "seek", "truncate", "stat", "short-read", "fsync", "close",
+]);
 const CREATE_SAMPLE_OPS: ReadonlySet<string> = new Set(["mkdir", "symlink", "mknod"]);
 const REMOVE_SAMPLE_OPS: ReadonlySet<string> = new Set(["unlink", "rmdir", "remove"]);
 

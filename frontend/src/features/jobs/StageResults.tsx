@@ -3,7 +3,8 @@ import type { DataJob } from "../../lib/types";
 import { reasonText } from "../../lib/api";
 import {
   ACTION_LABELS, abortedForSpace, errnoText, failureCounts, hasFailureItems, kindsText, opLabel, previewWarnings, readSummary,
-  RM_LINK_ONLY, sampleReasonText, scanSubject, sumKinds, summaryTool, withObj, type ActionKind, type ReadSummary,
+  RM_LINK_ONLY, sampleReasonText, scanSubject, sumKinds, summaryTool, withObj, writeBackAllEmptied, writeBackState,
+  type ActionKind, type ReadSummary,
 } from "../../lib/toolSummary";
 import { bytesText, countText, humanBytes, isPlainObject } from "./format";
 import { SMALL_BTN } from "./ui";
@@ -109,8 +110,10 @@ function FailureBlock({ s, tool, phaseWord, onOpenOutput }: {
             <li key={i} className="min-w-0 text-sm">
               <span className="font-medium">{opLabel(x.op)}</span>
               {/* errno 없는 표본(short-read·대체 copy)은 연산이 말하는 이유(2026-12-09). dms-ssc 는 결과 파일 만료가 없어
-                  outputExpired 는 늘 false -- stdout.log 를 늘 가리킨다. */}
-              <span className="text-ink/70">{` · ${sampleReasonText(x.op, x.errno, false)}${x.errno !== null ? ` (errno ${x.errno})` : ""}`}</span>
+                  outputExpired 는 늘 false -- stdout.log 를 늘 가리킨다. 지연 쓰기 실패(fsync·close)는 러너의 줄 카운터가 비웠다고
+                  말할 때만 「0 바이트로 비웠다」고 한다(writeBackState -- 표본 창에 비우기 실패 줄이 안 보인다는 것은 근거가 아니다). */}
+              <span className="text-ink/70">{` · ${sampleReasonText(x.op, x.errno, false,
+                writeBackState(s, i))}${x.errno !== null ? ` (errno ${x.errno})` : ""}`}</span>
               <code className="mt-0.5 block font-mono text-xs text-ink break-all">{visiblePath(x.path)}</code>
             </li>
           ))}
@@ -118,10 +121,16 @@ function FailureBlock({ s, tool, phaseWord, onOpenOutput }: {
       )}
       {/* dsync 는 파일을 먼저 만든 뒤(mknod) 내용을 복사한다 -- 복사가 실패한 파일은 목적지에 빈(또는 일부만 쓴) 파일로
           남는다(d192 실증 D2: 0 B·소스 모드). 목적지에 이름이 보인다고 복사된 것이 아니라는 사실을 말한다. 다시 실행하면 크기가
-          달라 다시 복사한다. nsync 는 실패한 전송이 만든·자른 파일을 지운다(포크 nsync.md §13.3) -- 이 줄은 dsync 만. */}
+          달라 다시 복사한다. nsync 는 실패한 전송이 만든·자른 파일을 지운다(포크 nsync.md §13.3) -- 이 줄은 dsync 만.
+          지연 쓰기 실패(fsync·close -- 포크 c9fa2d9)는 원래 크기로 남을 수 있어 포크가 0 바이트로 비운다 -- 비우기가 확인되지 않으면
+          (비우기 실패·비우기 전 중단) 「크기가 달라」를 장담하지 않는다(writeBackUnsettled -- 실패 줄이 없으면 말하지 않는다, dms-k8s
+          0572cf01 이식). */}
       {tool === "dsync" && s.copyFailed !== null && s.copyFailed > 0 && (
         <p className="mt-2 text-xs text-ink/80 break-keep">
           {`복사에 실패한 파일 ${countText(s.copyFailed)}는 목적지에 빈 파일(또는 일부만 쓴 파일)로 남아 있을 수 있습니다 — 원인을 고친 뒤 다시 실행하면 크기가 달라 다시 복사합니다.`}
+          {writeBackUnsettled(s)
+            ? " 단, 쓰기 마무리(fsync·닫기)에 실패한 파일을 0 바이트로 비우지 못했으면 원래 크기로 남아 다시 실행해도 다시 복사하지 않을 수 있습니다."
+            : ""}
         </p>
       )}
       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-ink/70">
@@ -154,6 +163,17 @@ const ABORTED_NOTE = "도구가 비정상 종료했습니다(MPI 중단) — 끝
 // 러너가 stderr 레코드로 destination_full 을 판정한다). 쓰던 파일은 덜 쓰인 채 남는다 -- 다시 실행하면 크기가 달라 다시 복사한다.
 const ABORTED_SPACE_NOTE = "목적지 공간 또는 쿼터가 가득 차 파일을 쓰는 도중 도구가 멈췄습니다(MPI 중단) — 쓰던 파일은 덜 쓰인 채 "
   + "남았을 수 있고, 무엇이 반영됐는지 도구가 보고하지 않았습니다. 공간을 확보한 뒤 다시 실행하면 크기가 다른 파일을 다시 복사합니다";
+
+/** 지연 쓰기 실패 줄(write_back_failed)이 있는데 모든 실패 파일을 비웠다고 확인되지 않는다(writeBackAllEmptied) -- 그 파일들은 원래
+ *  크기로 남아 다음 sync 가 같은 파일로 볼 수 있다(복사 실패 일반 문구의 「크기가 달라 다시 복사」를 장담하지 않는다). 실패 줄이
+ *  없거나 모르면(옛 러너 -- 카운터 없음) 거짓: 0 은 「지연 쓰기 실패 없음」이라는 정상값이고 null 은 모름이라 둘 다 단서를 달 근거가 없다. */
+export function writeBackUnsettled(
+  s: Pick<ReadSummary, "failureSamples" | "writeBackFailed" | "writeBackTruncated">,
+): boolean {
+  const failed = s.writeBackFailed;
+  if (failed === null || failed <= 0) return false;
+  return !writeBackAllEmptied(s);
+}
 
 /** 중단 안내 한 줄 -- 원인 레코드가 공간 부족 쓰기면 그 사실을, 아니면 일반 문장 + (있으면) 레코드가 말한 연산·이유·자리.
  *  실행 결과(resultNotes)와 scan 원 키 결과(rawNotes)가 같은 판정을 쓴다(화면마다 따로 쓰면 한 곳만 고쳐진다). */

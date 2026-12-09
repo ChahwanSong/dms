@@ -7,10 +7,12 @@ import { kstStamp, kstStampBare } from "../../lib/datetime";
 import { batchStatusLabel } from "../../lib/jobState";
 import { outcomeLabel, outcomeTone } from "../../lib/batchSchedule";
 import type { BatchScheduleRun } from "../../lib/types";
+import { FAILED_COUNT_LABEL } from "./batchView";
 import { useBatchScheduleRuns } from "./useBatchSchedules";
 
 // 회차 기록(최근 50회): 언제(예정 시각) 무엇으로 판정했고(시작함·건너뜀·놓침·일시정지) 왜 그랬는지. 시작한 회차는 리셋이
 // 0 으로 만든 직전 회차의 결과를 서버가 스냅숏으로 남겨 두므로(prev_*) 여기서 「직전 회차」로 보인다.
+// prev_failed 는 그 순간의 배치 failed_count(Failed + Rejected)라 상세 머리와 같은 이름(FAILED_COUNT_LABEL)으로 부른다(2026-12-09).
 function detail(r: BatchScheduleRun): string {
   if (r.outcome === "fired") {
     const parts: string[] = [];
@@ -19,7 +21,7 @@ function detail(r: BatchScheduleRun): string {
     if (r.prev_status !== null || r.prev_item_count !== null) {
       const n = (v: number | null) => (v === null ? "?" : v.toLocaleString("ko-KR"));
       parts.push(`직전 회차 ${r.prev_status === null ? "?" : batchStatusLabel(r.prev_status)} · 성공 ${n(r.prev_succeeded)}`
-        + ` · 실패 ${n(r.prev_failed)} · 전체 ${n(r.prev_item_count)}`);
+        + ` · ${FAILED_COUNT_LABEL} ${n(r.prev_failed)} · 전체 ${n(r.prev_item_count)}`);
     }
     return parts.length > 0 ? parts.join(" · ") : "—";
   }

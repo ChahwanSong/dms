@@ -352,7 +352,8 @@ test("실행 기록 창: 결과·사유·세부(0 은 「0개」, null 은 표�
   await userEvent.click(await screen.findByRole("button", { name: "정기 스캔 기록" }));
   const dlg = await screen.findByRole("dialog", { name: "실행 기록 — 정기 스캔" });
   await within(dlg).findByText("2026-11-16 02:00:00");
-  expect(within(dlg).getByText("항목 3개 다시 실행 · 직전 회차 Completed · 성공 2 · 실패 1 · 전체 3")).toBeInTheDocument();
+  // prev_failed 는 그 순간의 배치 failed_count(Failed + Rejected)라 상세 머리와 같은 이름 「실패·거부」(2026-12-09, dms-k8s 77486025 이식)
+  expect(within(dlg).getByText("항목 3개 다시 실행 · 직전 회차 Completed · 성공 2 · 실패·거부 1 · 전체 3")).toBeInTheDocument();
   expect(within(dlg).getByText("건너뜀")).toBeInTheDocument();
   expect(within(dlg).getByText(reasonText("maintenance_mode"))).toBeInTheDocument();
   expect(within(dlg).getByText("배치 상태 Running")).toBeInTheDocument();

@@ -37,7 +37,7 @@ export function buildPillVariant(state: string): PillVariant {
 // 를 고치면 잡/요청 배지까지 바뀌므로 별도 함수(buildPillVariant 와 같은 M5 관례).
 // Cancelled 를 bad(적색)가 아니라 neutral 로 두는 이유: 배치 취소는 운영자의
 // 의도된 중지지 실패가 아니다 — 적색은 "실패"라는 거짓말이 되고, 실제 실패 수는
-// 헤더의 성공/실패 카운터가 따로 말한다. 항목 상태(Queued/Materialized/Succeeded/
+// 헤더의 성공 / 「실패·거부」 카운터(2026-12-09 — 거부도 센다)가 따로 말한다. 항목 상태(Queued/Materialized/Succeeded/
 // Failed/Cancelled — 요청/잡 판정 축)는 이 함수의 도메인이 아니다: 그쪽은 공유
 // pillVariant 를 그대로 쓴다(항목 Cancelled 는 실행이 끊긴 것이라 bad 가 정직).
 // PreviewReady 는 action(2026-10-07): 운영자가 「배치 확인」을 눌러야만 실행되는 유일한 상태인데, Running 과 같은

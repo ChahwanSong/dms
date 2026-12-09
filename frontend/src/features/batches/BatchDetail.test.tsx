@@ -943,6 +943,14 @@ test("편집 취소는 PATCH 없이 닫힌다", async () => {
   expect(screen.queryByLabelText("배치 이름")).toBeNull();
   expect(patchCalls).toBe(0);
 });
+
+test("머리의 세 수: 가운데는 failed_count(실패 + 거부)라 「실패·거부」 — 사유 카드가 둘을 따로 세는 수와 어긋나지 않게", async () => {
+  // 2026-12-09 (dms-k8s 77486025 이식 -- k8s d57 실증): 머리 「실패 2」, 같은 화면의 사유 카드 「실패 1·거부 1」. 서버 failed_count 는
+  // Failed + Rejected 다(BatchesRepository._recount). 목록 열은 dms-ssc 에서 숫자만 보여(「진행」 머리) 그대로 둔다.
+  renderBatch({ status: "Completed", item_count: 5, succeeded_count: 1, failed_count: 2 });
+  expect(await screen.findByText("sync · 성공 1/실패·거부 2/전체 5")).toBeInTheDocument();
+  expect(screen.queryByText(/성공 1\/실패 2/)).toBeNull();
+});
 // --- 항목 편집(수정·삭제·추가): 종단 배치는 전 항목, 활성 배치는 Queued 만 ---
 
 function renderBatch(over: any) {

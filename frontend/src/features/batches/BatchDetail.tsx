@@ -7,7 +7,7 @@ import { useBatch, useBatchAll, useBatchItems, useBatchPayloads, useConfirmBatch
          useAddBatchItem, useReplaceBatchItems, useRerunBatchItems,
          useDisableAutoConfirm, useDisableSkipPreview, needsBatchConfirm, autoConfirmable, isSkipPreview,
          skipPreviewLive, skipHoldHoldsAutoConfirm } from "./useBatches";
-import { BATCH_ITEMS_PAGE_SIZE, directToolsOf, ITEM_NOT_RUN, REASON_NONE, reasonPickable,
+import { BATCH_ITEMS_PAGE_SIZE, directToolsOf, FAILED_COUNT_LABEL, ITEM_NOT_RUN, REASON_NONE, reasonPickable,
          type BatchHeader } from "./batchView";
 import { BatchReasonSummary, shortReason } from "./BatchReasonSummary";
 import { Pager } from "../../components/ui/Pager";
@@ -1689,7 +1689,9 @@ export function BatchDetail() {
                         variant={b ? batchPillVariant(b.status) : undefined}
                         label={b ? batchStatusLabel(b.status) : undefined}
                         help={b ? batchStateHelp(b.status) : null} />
-            <span className="text-muted text-sm">{b?.operation} · 성공 {b?.succeeded_count}/실패 {b?.failed_count}/전체 {b?.item_count}</span>
+            {/* 가운데 수는 failed_count(Failed + Rejected)라 「실패·거부」(FAILED_COUNT_LABEL, 2026-12-09 dms-k8s 77486025 이식:
+                「실패」라고만 부르면 바로 아래 사유 카드의 실패·거부 수와 어긋났다). 스케줄 회차 기록도 같은 이름이다. */}
+            <span className="text-muted text-sm">{b?.operation} · 성공 {b?.succeeded_count}/{FAILED_COUNT_LABEL} {b?.failed_count}/전체 {b?.item_count}</span>
             {/* 특권 실행 문구는 로드되면 항상 -- 통일 게이트 후 배치는 전부 관리자
                 특권(root) 실행이다. 행별 auth_method/owner 유무로 재판정하지 않는다:
                 프론트는 allowlist 를 모르므로 판정 흉내가 더 큰 거짓말이 된다(구형

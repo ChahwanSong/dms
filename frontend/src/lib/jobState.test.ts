@@ -61,7 +61,7 @@ test("M5: batchPillVariant — 배치 상태 전용 매핑, 공유 pillVariant �
   // 확인 대기(PreviewReady)는 운영자 행동이 필요한 유일한 상태 -- busy(진행 중)와 구별되는 action(2026-10-07).
   expect(batchPillVariant("PreviewReady")).toBe("action");
   // Cancelled 는 운영자의 의도된 중지지 실패가 아니다 — bad(적색)는 "실패"라는
-  // 거짓말이 된다(실패 수는 성공/실패 카운터가 따로 말한다). neutral.
+  // 거짓말이 된다(실패 수는 성공 / 「실패·거부」 카운터가 따로 말한다). neutral.
   expect(batchPillVariant("Cancelled")).toBe("neutral");
   // 취소 처리 중(2026-10-16)은 아직 끝나지 않았다 -- busy.
   expect(batchPillVariant("Cancelling")).toBe("busy");

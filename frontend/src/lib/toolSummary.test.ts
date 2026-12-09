@@ -110,6 +110,19 @@ describe("readSummary", () => {
     expect(readSummary({ detail_version: 2, metadata_failed: 2 })).toMatchObject({ metadataFailed: 2, metadataErrors: null });
   });
 
+  test("write_back_failed·write_back_truncated(2026-12-09 지연 쓰기 줄 카운터): 0 은 정상값, 모양이 틀리거나 없으면 null(옛 러너)", () => {
+    expect(readSummary({ detail_version: 2, tool: "dsync", write_back_failed: 2, write_back_truncated: 1 }))
+      .toMatchObject({ writeBackFailed: 2, writeBackTruncated: 1 });
+    expect(readSummary({ detail_version: 2, tool: "dsync", write_back_failed: 0, write_back_truncated: 0 }))
+      .toMatchObject({ writeBackFailed: 0, writeBackTruncated: 0 });
+    for (const v of [-1, 1.5, "2", null, true]) {
+      expect(readSummary({ detail_version: 2, write_back_failed: v, write_back_truncated: v }))
+        .toMatchObject({ writeBackFailed: null, writeBackTruncated: null });
+    }
+    expect(readSummary({ detail_version: 2 })).toMatchObject({ writeBackFailed: null, writeBackTruncated: null });
+    expect(readSummary(null)).toMatchObject({ writeBackFailed: null, writeBackTruncated: null });
+  });
+
   test("by_op 의 모양이 틀린 값은 버리고, 남는 것이 없으면 null", () => {
     expect(readSummary({ failures: { total: 3, by_op: { copy: 2, meta: "1" } } }).failuresByOp).toEqual({ copy: 2 });
     expect(readSummary({ failures: { total: 3, by_op: { meta: "1" } } }).failuresByOp).toBeNull();
@@ -146,6 +159,8 @@ describe("합·문구 헬퍼", () => {
       .toEqual(["복사", "디렉토리 교체", "스캔(읽기)", "삭제", "디렉토리 삭제", "속성", "타입 교체", "소유자 변경", "디렉토리 열기"]);
     // 2026-12-09: dsync 「Source file … shorter than expected」 표본(errno 없음)
     expect(opLabel("short-read")).toBe("소스 읽기가 예상보다 짧음");
+    // 2026-12-09: 포크 c9fa2d9 의 지연 쓰기 실패(「Failed to fsync|close output file」) 표본
+    expect(["fsync", "close"].map(opLabel)).toEqual(["쓰기 마무리(fsync)", "파일 닫기"]);
     expect(opLabel("meta")).toBe("meta");
     expect(opLabel("frobnicate")).toBe("frobnicate");
     expect(opLabel("toString")).toBe("toString");          // 프로토타입 키를 읽지 않는다
@@ -230,6 +245,10 @@ describe("failureCounts · hasFailureItems(결과의 「실패 항목」 -- 화�
     expect(ds({ copy_failed: 1, failure_samples: [{ op: "open", path: "/s/no", errno: 13 }] })).toEqual({ total: 1, byOp: [["복사", 1]] });
     // 2026-12-09: short-read(읽기가 목록의 크기보다 일찍 끝남)도 그 파일의 「Failed to copy」로 셈에 든다 -- 복사 실패가 덮는다
     expect(ds({ copy_failed: 1, failure_samples: [{ op: "short-read", path: "/s/f", errno: null }] })).toEqual({ total: 1, byOp: [["복사", 1]] });
+    // 2026-12-09: 지연 쓰기 실패(fsync·close -- 포크 c9fa2d9)도 그 파일의 「Failed to copy」로 셈에 든다 -- 복사 실패가 덮는다
+    // (빠지면 「어느 수에도 들지 않는 표본」이 돼 총계가 null 로 사라진다)
+    expect(ds({ copy_failed: 2, failure_samples: [{ op: "fsync", path: "/d/a", errno: 28 }, { op: "close", path: "/d/b", errno: 122 }] }))
+      .toEqual({ total: 2, byOp: [["복사", 2]] });
     // 속성 적용 실패(chmod·utime)는 어느 수에도 들지 않는다 -- rc 0 dsync 에서도 나온다
     expect(ds({ copy_failed: 0, failure_samples: [{ op: "chmod", path: "/d/a", errno: 1 }, { op: "utime", path: "/d/a", errno: 1 }] }))
       .toEqual({ total: null, byOp: [] });

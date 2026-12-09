@@ -8,6 +8,13 @@ import type { Batch, BatchDirectTools, BatchItem, BatchItemsPage, BatchPayloadIt
 // 항목 종단 중 「실행되지 않은 것」(거부·실패·취소) -- 확인 창의 미실행 원인·direct 안내의 「미정」 제외가 같은 한 벌을 쓴다.
 export const ITEM_NOT_RUN = ["Rejected", "Failed", "Cancelled"];
 
+// 배치의 failed_count 를 부르는 이름(2026-12-09, dms-k8s 77486025 이식 -- k8s d57 실증: 머리 「실패 2」, 사유 카드 「실패 1·거부 1」).
+// 서버 failed_count 는 Failed + Rejected 다(BatchesRepository._recount·reset_failed_items, batch_cancel.record_item_terminal -- 자식을
+// 만들기 전에 거부된 항목도 실패 1). 같은 화면의 사유 카드(BatchReasonSummary)는 실패와 거부를 따로 세므로 그 수를 「실패」라고만
+// 부르면 둘이 어긋난다 -- 상세 머리·스케줄 회차 기록이 이 한 이름을 쓴다. dms-ssc 목록은 「진행」 머리 아래 숫자만 보이고 그 수를
+// 「실패」라 부르지 않아 그대로 둔다(열 이름·칸 title 을 바꾸는 k8s B80 은 이식하지 않았다).
+export const FAILED_COUNT_LABEL = "실패·거부";
+
 export const BATCH_ITEMS_PAGE_SIZE = 100;
 
 // 화면이 보는 머리: 집계 키가 늘 있다(옛 파드면 items 에서 파생). items 는 싣지 않는다 -- 항목은 쪽 조회가 따로 받는다(머리에
