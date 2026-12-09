@@ -135,6 +135,11 @@ def _apply_migrations(db: Database) -> None:
             reason_code TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
+            -- 실패 근거(2026-12-09 dms-k8s 이식 -- batch_reasons 「항목 근거」): 항목이 Failed 로 종단할 때 자식 최신 잡에서 뽑은 작은
+            -- 정규 JSON(finish_item_if_materialized 의 같은 CAS UPDATE). Failed 가 아니면 NULL(Queued 로 되돌리는 모든 경로가 지운다 --
+            -- 스케줄 회차 포함), 잡 없는 Failed 는 잡 없음 표지. NULL 인 Failed = 이 칸 이전(또는 롤링 배포 중 옛 파드)에 끝난 항목 --
+            -- 사유 요약이 result_summary 로 읽는다(상한 FAILED_DETAIL_CAP). 경로는 담지 않는다.
+            failure_evidence TEXT,
             PRIMARY KEY (batch_id, seq))""",
         "CREATE INDEX IF NOT EXISTS idx_batch_items_status ON batch_items (batch_id, status)",
         # 요청 삭제 게이트(2026-10-09, request_purges.delete_terminal)가 요청마다 「이 요청을 가리키는 배치 항목이
@@ -912,6 +917,10 @@ def _ensure_columns(db):
         ("batches", "skip_preview_by", "TEXT"),
         ("batches", "skip_preview_binding", "TEXT"),
         ("data_jobs", "skip_preview_grant", "TEXT"),
+        # 배치 항목 실패 근거(2026-12-09 dms-k8s 이식) -- 이중 경로 규약. 기배포 행은 NULL = 근거를 남기지 않은 옛 항목(사유 요약이
+        # 예전처럼 result_summary 로 읽는다 -- batch_reasons 「항목 근거」). 백필하지 않는다(5만 항목 배치의 잡 summary 를 migrate 가
+        # 읽지 않게 -- migrate 는 api·controller 파드 기동마다 initContainer 로 돈다).
+        ("batch_items", "failure_evidence", "TEXT"),
     ):
         if not _column_exists(db, table, column):
             db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")

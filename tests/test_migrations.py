@@ -633,6 +633,37 @@ def test_prune_columns_are_declared_in_the_create_table_block():
     assert re.search(r"^\s*pruned_total\s+INTEGER\s*\)", sql, re.M)
 
 
+def test_migrate_adds_failure_evidence_to_existing_batch_items(db):
+    # 2026-12-09 배치 항목 실패 근거(dms-k8s b9eaae5a 이식): batch_items 는 처음부터 있던 표라 기배포 DB 는 CREATE 를 다시 안 탄다 --
+    # _ensure_columns 를 빼먹으면 라이브에서만 failure_evidence 가 없어 항목 종단 기록(finish_item_if_materialized)과 사유 요약이
+    # 500 이다. 기존 행은 NULL(= 근거를 남기지 않은 옛 항목 -- 사유 요약이 result_summary 로 읽는다). 백필하지 않는다.
+    db.execute("DROP TABLE batch_items")
+    db.execute("""CREATE TABLE batch_items (batch_id TEXT NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL,
+        status TEXT NOT NULL, request_id TEXT, reason_code TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY (batch_id, seq))""")
+    db.execute("""INSERT INTO batch_items (batch_id, seq, payload, status, request_id, reason_code, created_at, updated_at)
+                  VALUES ('b1', 0, '{}', 'Failed', 'r1', 'tool_aborted', '2026-12-09T00:00:00Z', '2026-12-09T00:00:00Z')""")
+    from dms.migrations import _column_exists
+    migrate(db)
+    assert _column_exists(db, "batch_items", "failure_evidence")
+    if db.dialect == "sqlite":
+        assert _declared_type(db, "batch_items", "failure_evidence") == "TEXT"
+    row = db.query_one("SELECT status, failure_evidence FROM batch_items WHERE batch_id = 'b1' AND seq = 0")
+    assert row == {"status": "Failed", "failure_evidence": None}
+
+
+def test_failure_evidence_is_declared_in_the_create_table_block():
+    # 신규 DB 에선 CREATE 누락도 _ensure_columns 가 흡수한다 -- CREATE 쪽은 소스로 고정한다(diag_logs 와 같은 방식).
+    import inspect
+    import re
+    from dms import migrations
+    src = inspect.getsource(migrations._apply_migrations)
+    block = re.search(r'CREATE TABLE IF NOT EXISTS batch_items \(.*?"""', src, re.S)
+    assert block is not None
+    sql = re.sub(r"--[^\n]*", "", block.group(0))
+    assert re.search(r"^\s*failure_evidence\s+TEXT\s*,\s*$", sql, re.M)
+
+
 def test_purge_group_is_declared_in_the_create_table_block():
     # 2026-11-19 정리 아웃박스 레인(request_purges.purge_group -- 배치 청크 삭제의 due() 공평성): diag_logs 와 같은 이유로 CREATE
     # 쪽 선언을 소스로 고정한다(_ensure_columns 쪽은 위 등식·형 테스트가 본다).
@@ -813,7 +844,7 @@ def test_every_post_v1_column_rides_both_migration_paths(tmp_path):
     db = Database.connect(f"sqlite:///{tmp_path}/t.db")
     migrate(db)
     pairs = _ensure_pairs()
-    assert len(pairs) == 52      # 추출 자기 검증 -- 0 매치면 등식이 공허해진다(프록시 3 + 호스트 네트워크 1 + CA 1 + storages.user_enabled 1 + portal_subtitle 1 + batches.preview_round 1 + batches.auto_confirm_by 1 + accounts.root_granted 1 + data_jobs.pods_gc_at 1 + batch_schedules.storage_binding 1 + batch_schedules.pruned_at·pruned_total 2 + request_purges.purge_group 1 + control_state.artifact_base_check_node 1 + data_jobs.skip_preview_grant·batches.skip_preview_by·skip_preview_binding 3)
+    assert len(pairs) == 53      # 추출 자기 검증 -- 0 매치면 등식이 공허해진다(프록시 3 + 호스트 네트워크 1 + CA 1 + storages.user_enabled 1 + portal_subtitle 1 + batches.preview_round 1 + batches.auto_confirm_by 1 + accounts.root_granted 1 + data_jobs.pods_gc_at 1 + batch_schedules.storage_binding 1 + batch_schedules.pruned_at·pruned_total 2 + request_purges.purge_group 1 + control_state.artifact_base_check_node 1 + data_jobs.skip_preview_grant·batches.skip_preview_by·skip_preview_binding 3 + batch_items.failure_evidence 1)
     for table, v1 in _V1_COLUMNS.items():
         cols = {r["name"] for r in db.query(f"PRAGMA table_info({table})")}
         ensured = {c for t, c, _ in pairs if t == table}
@@ -830,7 +861,7 @@ def test_ensure_columns_types_match_create_declarations(tmp_path):
     pairs = _ensure_pairs()
     # 추출 자기 검증을 이 테스트에도 둔다 -- 위 등식 테스트가 지워지거나 홀로
     # 실행될 때 정규식이 0 매치면 아래 루프가 공허하게 통과하기 때문이다.
-    assert len(pairs) == 52      # + data_jobs.skip_preview_grant·batches.skip_preview_by·skip_preview_binding(2026-12-09)
+    assert len(pairs) == 53      # + batch_items.failure_evidence(2026-12-09 배치 사유 근거)
     for table, column, coltype in pairs:
         assert _declared_type(db, table, column) == coltype, (table, column)
 

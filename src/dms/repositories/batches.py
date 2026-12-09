@@ -1,4 +1,5 @@
 import uuid
+from .. import batch_reasons
 from ..batch_scheduler import item_storage_names
 from ..db import Database, dump_json, load_json, utc_now_iso
 from ..domain import SKIP_PREVIEW_OPERATIONS, TERMINAL_REQUEST_STATES, confirm_gated
@@ -72,6 +73,15 @@ _STORAGE_KEYS = ("storage", "source_storage", "destination_storage")
 _AUTHORITATIVE_JOB_TOOLS = ("dscan", "drm", "dsync", "nsync")
 # list_items_detail 의 seq 부분 조회 한 문장의 IN 목록 상한(sqlite 바인딩 상한보다 넉넉히 작게 -- 상세 쪽 크기 상한과 같다).
 _SEQ_CHUNK = 500
+# 항목 행(SELECT *)에서 응답·호출자에게 내보내지 않는 칸 -- failure_evidence(2026-12-09 dms-k8s 이식)는 사유 요약(reason_overview)의
+# 집계 재료인 DB 원문이라, 검증·집계를 거친 view=reasons 로만 화면에 간다(항목 응답 -- view 없음·all·items·payloads·확인 감사 -- 이
+# 원문 JSON 을 메아리하지 않게: DB 가 신뢰 경계). 부르는 곳 셋: list_items · _item_detail_rows · get_item.
+_ITEM_INTERNAL_COLUMNS = ("failure_evidence",)
+
+
+def _strip_internal(row) -> None:
+    for column in _ITEM_INTERNAL_COLUMNS:
+        row.pop(column, None)
 
 
 def _payload_or_none(text):
@@ -318,27 +328,106 @@ class BatchesRepository:
                 r["preview_summary"] = None
         return rows
 
-    def item_seq_page(self, batch_id, *, status, offset: int, limit: int) -> "tuple[int, list[int]]":
+    def item_seq_page(self, batch_id, *, status, offset: int, limit: int, reason=None) -> "tuple[int, list[int]]":
         """view=items 의 검색어 없는 쪽(2026-11-16 리뷰 -- 기본 화면): (전체 수, [offset, offset+limit) 의 seq 목록)을 SQL 로만
         센다(COUNT + ORDER BY seq LIMIT/OFFSET -- idx_batch_items_status·PK). list_item_heads 로 전 항목 payload 를 읽어 파이썬에서
         거르던 것과 같은 결과다: status None 은 전체, 그 밖은 정확 일치(모르는 값은 0건). payload 를 읽지 않으니 깨진 payload 도
-        세어진다(heads 경로도 검색어가 없으면 거르지 않고 센다 -- 같다)."""
+        세어진다(heads 경로도 검색어가 없으면 거르지 않고 센다 -- 같다).
+        reason(2026-12-09 사유 요약 막대의 거르기 -- dms-k8s 이식): None 은 거르지 않음, batch_reasons.REASON_NONE(「-」)은
+        reason_code IS NULL(사유 기록 없음), 그 밖은 정확 일치 -- 검색어 갈래(routes_batches._item_matches → batch_reasons.
+        reason_matches)와 같은 규칙. 이 갈래에 빠지면 기본 화면에서 reason 이 조용히 무시돼 거르지 않은 목록이 칩 밑에 보인다."""
         where, params = "batch_id = :b", {"b": batch_id}
         if status is not None:
             where, params = where + " AND status = :st", {**params, "st": status}
+        if reason == batch_reasons.REASON_NONE:
+            where += " AND reason_code IS NULL"
+        elif reason is not None:
+            where, params = where + " AND reason_code = :rc", {**params, "rc": reason}
         row = self._db.query_one(f"SELECT COUNT(*) AS n FROM batch_items WHERE {where}", params)
         seqs = self._db.query(f"SELECT seq FROM batch_items WHERE {where} ORDER BY seq LIMIT :n OFFSET :o",
                               {**params, "n": int(limit), "o": int(offset)})
         return (0 if row is None else int(row["n"])), [r["seq"] for r in seqs]
 
     def list_item_heads(self, batch_id):
-        """전 항목의 [{"seq", "payload", "status"}] -- 상세 쪽 조회(view=items)의 거르기(검색·상태) 단계용 가벼운 읽기. 상세
-        조인(list_items_detail)을 돌지 않는다. 깨진 payload JSON 은 None(_payload_or_none -- 그 항목은 어떤 검색어에도
-        걸리지 않고, 다른 쪽·검색은 산다). 응답 행으로 그대로 내보내지 않는다 -- 행의 payload 는 list_items·
-        list_items_detail 이 지금처럼 읽는다(지어낸 None 을 화면에 넘기지 않는다)."""
+        """전 항목의 [{"seq", "payload", "status", "reason_code"}] -- 상세 쪽 조회(view=items)의 검색어 갈래 거르기(검색·상태·사유)
+        단계용 가벼운 읽기. 상세 조인(list_items_detail)을 돌지 않는다. 깨진 payload JSON 은 None(_payload_or_none -- 그 항목은
+        어떤 검색어에도 걸리지 않고, 다른 쪽·검색은 산다). 응답 행으로 그대로 내보내지 않는다 -- 행의 payload 는 list_items·
+        list_items_detail 이 지금처럼 읽는다(지어낸 None 을 화면에 넘기지 않는다). reason_code(2026-12-09)는 사유 요약의 막대를
+        누르면 걸리는 reason 거르기(batch_reasons.reason_matches)의 재료다."""
         rows = self._db.query(
-            "SELECT seq, payload, status FROM batch_items WHERE batch_id = :b ORDER BY seq", {"b": batch_id})
-        return [{"seq": r["seq"], "payload": _payload_or_none(r["payload"]), "status": r["status"]} for r in rows]
+            "SELECT seq, payload, status, reason_code FROM batch_items WHERE batch_id = :b ORDER BY seq", {"b": batch_id})
+        return [{"seq": r["seq"], "payload": _payload_or_none(r["payload"]), "status": r["status"],
+                 "reason_code": r["reason_code"]} for r in rows]
+
+    def reason_overview(self, batch_id) -> dict:
+        """배치 사유 요약(GET /api/admin/batches/{id}?view=reasons, 2026-12-09 dms-k8s 이식 -- batch_reasons 모듈 docstring)의 읽기.
+        질의:
+          ① 상태·사유 집계  GROUP BY (status, reason_code) -- batch_id 는 idx_batch_items_status(batch_id, status)로 좁힌다
+          ② 그룹별 seq 표본  실패·거부·취소 항목에 ROW_NUMBER() OVER (PARTITION BY status, reason_code ORDER BY seq) ≤ 5 -- 그룹마다
+                            LIMIT 질의를 따로 돌지 않는다(그룹이 상태당 50개면 150번 -- 큰 배치에서 그룹마다 상태 행을 다시 훑는다).
+                            창 함수는 sqlite ≥ 3.25 와 PostgreSQL 둘 다 있다(data_jobs 의 ROW_NUMBER 와 같다)
+          ③ 실패 근거       Failed 항목의 failure_evidence 를 **같은 글자끼리** GROUP BY(상한 없음 -- 정규 JSON 이라 같은 근거는 같은
+                            글자다, batch_items 만 읽는다: ①과 같은 인덱스·같은 행). 5만 항목이 대부분 실패해도 응답 행은 서로 다른
+                            근거 수(보통 수십)다. NULL 묶음의 COUNT(request_id) = 근거 없는 옛 항목(legacy) 후보 수 -- 0 이면 아래 둘을
+                            돌지 않는다: 새 항목만 있는 배치의 요약은 data_jobs 를 전혀 읽지 않는다(행마다 잡 서브쿼리 없음).
+          ④ legacy 분모     근거가 NULL 이고 자식 잡이 있는 Failed 항목 수(EXISTS -- idx_data_jobs_request, 근거 NULL 조건이 앞이다).
+                            옛 항목이 남은 배치에서만 돈다(dms-k8s PG 17 실측: 옛 항목 45000 이면 EXISTS 가 Hash Semi Join 으로
+                            data_jobs 를 통째로 훑었다 -- 첫 판은 이 모양을 **모든** 배치의 폴링마다 돌았다)
+          ⑤ legacy 행       근거가 NULL 이고 요청이 있는 Failed 항목을 최신 seq 부터 FAILED_DETAIL_CAP 개로 자르고(PK (batch_id,
+                            seq) 역순 + LIMIT), 그 항목들의 최신 잡(list_items_detail 과 같은 「최신 잡 하나」 -- created_at DESC,
+                            job_id DESC; idx_data_jobs_request)의 result_summary·tool 을 읽는다. **조인하지 않고 스칼라 서브쿼리로만**
+                            읽는다(2026-12-09 ssc PG16 EXPLAIN): 최신 잡 id 는 LIMIT 서브쿼리 x 의 목록 칸(잘린 행만 계산 -- LIMIT 이
+                            x 를 끌어올리지 못하게 막는다)이고, summary·tool 은 그 id 의 PK 탐침 둘이다. dms-k8s 모양(잘린 항목을
+                            `JOIN data_jobs d ON d.job_id = (스칼라 서브쿼리)` 로 잇기)은 PG 플래너가 Hash Join 을 골라 data_jobs 를
+                            **통째로** Seq Scan 해 해시를 만들었다 -- 잡 31만 행에서 157 ms·임시 파일 ~80 MB 를 폴링마다 썼고 비용이
+                            배치가 아니라 시스템 전체 잡 수에 비례했다(「어느 쪽이든 안쪽 LIMIT 이 비용을 묶는다」는 Hash Join 에선
+                            거짓이다). 이 모양은 늘 상한 × 탐침 셋이다(sqlite 엔 LATERAL 이 없어 이렇게 쓴다). 요청은 있는데 잡이
+                            없는 항목(드물다 -- jid NULL)은 빠진다: 잘린 범위에 있으면 그만큼 덜 읽는다 -- capped 는 「분모 ④ > 실제로
+                            읽은 수」라 그대로 말한다. 업그레이드 뒤 옛 항목은 재실행·스케줄 회차가 돌면 줄어든다(Queued 로 되돌리는
+                            경로가 근거를 지우고 다음 종단이 새로 쓴다).
+        한 트랜잭션으로 묶지 않는다(읽기 전용 폴링 -- 진행 중 배치는 질의 사이에 수가 한 틱 움직일 수 있고 다음 폴링이 맞춘다).
+        묘비(Deleting) 배치도 그대로 집계한다(읽기 -- 쓰기 경로만 묘비 가드가 막는다). 응답에 경로 문자열은 없다(payload·
+        failure_samples[].path 를 읽지 않는다 -- 근거에도 경로가 없다)."""
+        counts = self._db.query(
+            "SELECT status, reason_code, COUNT(*) AS n FROM batch_items WHERE batch_id = :b GROUP BY status, reason_code",
+            {"b": batch_id})
+        names = {f"s{i}": s for i, s in enumerate(batch_reasons.REASON_STATUSES)}
+        in_list = ", ".join(":" + k for k in names)
+        samples = self._db.query(
+            f"""SELECT status, reason_code, seq FROM (
+                    SELECT status, reason_code, seq,
+                           ROW_NUMBER() OVER (PARTITION BY status, reason_code ORDER BY seq) AS rn
+                      FROM batch_items WHERE batch_id = :b AND status IN ({in_list})) t
+                 WHERE rn <= :k ORDER BY seq""",
+            {"b": batch_id, "k": batch_reasons.SAMPLE_SEQS, **names})
+        out = batch_reasons.groups_of(counts, samples, statuses_known=_ITEM_STATUSES)
+        evidence = self._db.query(
+            """SELECT failure_evidence, COUNT(*) AS n, COUNT(request_id) AS with_request FROM batch_items
+                WHERE batch_id = :b AND status = 'Failed' GROUP BY failure_evidence""", {"b": batch_id})
+        legacy_total, rows = 0, []
+        if any(r["failure_evidence"] is None and int(r["with_request"]) > 0 for r in evidence):
+            total = self._db.query_one(
+                """SELECT COUNT(*) AS n FROM batch_items bi
+                    WHERE bi.batch_id = :b AND bi.status = 'Failed' AND bi.failure_evidence IS NULL
+                      AND EXISTS (SELECT 1 FROM data_jobs d WHERE d.request_id = bi.request_id)""", {"b": batch_id})
+            legacy_total = 0 if total is None else int(total["n"])
+            rows = self._db.query(
+                """SELECT x.seq,
+                          (SELECT d.result_summary FROM data_jobs d WHERE d.job_id = x.jid) AS result_summary,
+                          (SELECT d.tool FROM data_jobs d WHERE d.job_id = x.jid) AS tool
+                     FROM (SELECT bi.seq,
+                                  (SELECT d2.job_id FROM data_jobs d2
+                                    WHERE d2.request_id = bi.request_id
+                                    ORDER BY d2.created_at DESC, d2.job_id DESC LIMIT 1) AS jid
+                             FROM batch_items bi
+                            WHERE bi.batch_id = :b AND bi.status = 'Failed' AND bi.failure_evidence IS NULL
+                              AND bi.request_id IS NOT NULL
+                            ORDER BY bi.seq DESC LIMIT :cap) x
+                    WHERE x.jid IS NOT NULL
+                    ORDER BY x.seq DESC""", {"b": batch_id, "cap": batch_reasons.FAILED_DETAIL_CAP})
+        out["failed_detail"] = batch_reasons.failed_detail(
+            rows, legacy_total=legacy_total, evidence_rows=[r for r in evidence if r["failure_evidence"] is not None])
+        return out
 
     def list_summaries(self, batch_ids, *, cap: int, with_scans: bool = True) -> dict:
         """작업 목록(GET /api/user/requests, 관리자 응답)의 배치 자식 행에 붙이는 배치 요약 -- {batch_id: 요약}.
@@ -481,6 +570,7 @@ class BatchesRepository:
             "SELECT * FROM batch_items WHERE batch_id = :b ORDER BY seq", {"b": batch_id})
         for r in rows:
             r["payload"] = load_json(r["payload"])
+            _strip_internal(r)
         return rows
 
     def list_items_detail(self, batch_id, seqs=None):
@@ -550,6 +640,7 @@ class BatchesRepository:
                 WHERE bi.batch_id = :b""" + seq_filter + " ORDER BY bi.seq", {"b": batch_id, **params})
         for r in rows:
             r["payload"] = load_json(r["payload"])
+            _strip_internal(r)
             r["preview_summary"] = (load_json(r["preview_summary"])
                                     if r.get("preview_summary") is not None else None)
         return rows
@@ -560,6 +651,7 @@ class BatchesRepository:
             {"b": batch_id, "s": seq})
         if row is not None:
             row["payload"] = load_json(row["payload"])
+            _strip_internal(row)
         return row
 
     def _recount(self, batch_id):
@@ -626,7 +718,7 @@ class BatchesRepository:
 
     def update_item_payload(self, batch_id, seq, payload, *, only_queued: bool, validate=None,
                             queued_audit_actor=None) -> bool:
-        """항목 편집 = payload 교체 + **Queued 리셋**(request_id/reason_code NULL).
+        """항목 편집 = payload 교체 + **Queued 리셋**(request_id/reason_code/failure_evidence NULL).
         종단 항목의 payload 만 바꾸면 "이 payload 가 그 결과를 냈다"는 거짓 기록이
         된다(실행 기록 위조 금지) — 편집된 항목은 항상 미실행으로 되돌린다(리셋
         모양은 reset_item_to_queued 와 동일).
@@ -651,7 +743,7 @@ class BatchesRepository:
                 validate(batch, items)
             n = self._db.execute_count(
                 f"""UPDATE batch_items SET payload = :p, status = 'Queued',
-                        request_id = NULL, reason_code = NULL, updated_at = :now
+                        request_id = NULL, reason_code = NULL, failure_evidence = NULL, updated_at = :now
                       WHERE batch_id = :b AND seq = :s{guard}""",
                 {"p": dump_json(payload), "now": utc_now_iso(),
                  "b": batch_id, "s": seq})
@@ -790,17 +882,61 @@ class BatchesRepository:
             {"b": batch_id, "s": seq})
         return None if row is None else row["payload"]
 
+    def _failure_evidence_text(self, request_id) -> str:
+        """Failed 로 가는 항목의 실패 근거 글자(2026-12-09 dms-k8s 이식 -- batch_reasons 「항목 근거」): 자식 요청의 최신 잡
+        (list_items_detail·reason_overview 와 같은 「최신 잡 하나」 -- created_at DESC, job_id DESC; idx_data_jobs_request)의
+        result_summary·tool 을 batch_reasons.failure_evidence 로 접은 정규 JSON. 요청이 없거나 잡이 없으면 잡 없음 표지(NULL 이
+        아니다 -- NULL 은 옛 항목 뜻). 자식 요청이 종단한 뒤에 부르므로(stepper 는 set_artifact 로 summary 를 쓴 **뒤** _finalize 로
+        요청을 끝낸다 -- 실행·미리보기 실패 모두 _surface_failed_artifact 가 먼저다) 그 잡의 summary 는 끝난 값이다. 미리보기 생략 배치
+        자식(원자 승인 -- skip_preview_grant)도 같은 행·같은 순서다(확인 도장·미리보기 사본을 보지 않는다). 예외를 던지지 않는 순수
+        접기라 깨진 summary 는 「읽지 못함」 근거가 된다."""
+        job = None if request_id is None else self._db.query_one(
+            """SELECT result_summary, tool FROM data_jobs WHERE request_id = :r
+                ORDER BY created_at DESC, job_id DESC LIMIT 1""", {"r": request_id})
+        ev = batch_reasons.NO_JOB_EVIDENCE if job is None else batch_reasons.failure_evidence(job["result_summary"],
+                                                                                              job["tool"])
+        return batch_reasons.evidence_json(ev)
+
     def set_item_status(self, batch_id, seq, status, *, reason_code=None):
-        self._touch_item(batch_id, seq, status=status, reason_code=reason_code)
+        # 가드 없는 직접 쓰기(시험 픽스처용 -- src 호출자 없음, 운영 경로는 finish_item_if_materialized). Failed 면 실패 근거도 같은
+        # UPDATE 로 남긴다(항목을 Failed 로 만드는 모든 길이 근거를 남긴다 -- 그 밖은 NULL).
+        evidence = None
+        if status == "Failed":
+            row = self._db.query_one("SELECT request_id FROM batch_items WHERE batch_id = :b AND seq = :s",
+                                     {"b": batch_id, "s": seq})
+            evidence = self._failure_evidence_text(None if row is None else row["request_id"])
+        self._touch_item(batch_id, seq, status=status, reason_code=reason_code, failure_evidence=evidence)
 
     def finish_item_if_materialized(self, batch_id, seq, status, *, reason_code=None) -> bool:
         """Materialized 항목 → 종단(status) CAS(2026-10-16). 자식 결과를 항목에 옮기는 세 곳 -- orchestrator 의 기록, 배치
         취소 라우트, 컨트롤러의 취소 그물 -- 이 같은 항목을 동시에 기록할 수 있다: 무조건 쓰기면 늦은 쪽이 앞의 결과를
-        덮고 집계(bump_counts)가 두 번 오른다. True 를 받은 쪽만 집계한다."""
+        덮고 집계(bump_counts)가 두 번 오른다. True 를 받은 쪽만 집계한다.
+
+        실패 근거(2026-12-09 dms-k8s b9eaae5a 이식 -- batch_reasons 「항목 근거」): Failed 면 항목이 가리키는 자식 요청의 최신 잡에서
+        근거를 접어(_failure_evidence_text) **이 CAS UPDATE 에** 함께 쓴다 -- 사유 요약이 폴링마다 큰 summary 를 다시 읽지 않게.
+        근거를 읽은 그 요청을 아직 가리킬 때만 이긴다(request_id 가드 -- 읽고 쓰는 사이에 항목이 다른 자식에 묶였으면 그 결과를 옛
+        자식 것으로 덮지 않는다; Materialized 인데 요청이 NULL 인 비정상 행은 IS NULL 로 같은 판정 -- 그물의 「요청 행 없음 →
+        Cancelled」와 같은 행). Failed 가 아닌 종단은 NULL(재실행으로 남은 옛 근거를 지운다 -- 취소 그물이 요청 없는 항목에 이 함수를
+        "Cancelled" 로 직접 부르는 길(batch_cancel.sweep_cancelled)도 그래서 NULL 이다; Failed 진입이 record_item_terminal 하나뿐이라고
+        가정하지 않는다). 트랜잭션은 열지 않는다(record_item_terminal 이 Failed 갈래를 집계와 묶어 연다 -- 중첩 BEGIN 없음); 읽기
+        둘은 잠그지 않는다(항목 행은 CAS 가, 끝난 요청의 잡은 더 바뀌지 않는다)."""
+        params = {"st": status, "rc": reason_code, "now": utc_now_iso(), "b": batch_id, "s": seq, "ev": None}
+        guard = ""
+        if status == "Failed":
+            row = self._db.query_one(
+                "SELECT request_id FROM batch_items WHERE batch_id = :b AND seq = :s AND status = 'Materialized'",
+                {"b": batch_id, "s": seq})
+            if row is None:
+                return False
+            rid = row["request_id"]
+            params["ev"] = self._failure_evidence_text(rid)
+            if rid is None:
+                guard = " AND request_id IS NULL"
+            else:
+                guard, params["rid"] = " AND request_id = :rid", rid
         return self._db.execute_count(
-            """UPDATE batch_items SET status = :st, reason_code = :rc, updated_at = :now
-                  WHERE batch_id = :b AND seq = :s AND status = 'Materialized'""",
-            {"st": status, "rc": reason_code, "now": utc_now_iso(), "b": batch_id, "s": seq}) == 1
+            f"""UPDATE batch_items SET status = :st, reason_code = :rc, failure_evidence = :ev, updated_at = :now
+                  WHERE batch_id = :b AND seq = :s AND status = 'Materialized'{guard}""", params) == 1
 
     def begin_cancel(self, batch_id, *, from_states) -> bool:
         """배치 취소의 시작(2026-10-16 사용자 보고: 「배치작업 Cancel 했는데 몇분 후에 ... 아직 돌아가고 있는 launcher/worker
@@ -818,7 +954,8 @@ class BatchesRepository:
             with self._db.transaction():
                 now = utc_now_iso()
                 self._db.execute(
-                    """UPDATE batch_items SET status = 'Cancelled', reason_code = 'cancelled_by_batch', updated_at = :now
+                    """UPDATE batch_items SET status = 'Cancelled', reason_code = 'cancelled_by_batch', failure_evidence = NULL,
+                              updated_at = :now
                           WHERE batch_id = :b AND status = 'Queued'""", {"now": now, "b": batch_id})
                 moved = self._db.execute_count(
                     f"UPDATE batches SET status = 'Cancelling', updated_at = :now "
@@ -862,7 +999,8 @@ class BatchesRepository:
         """Cancelling 배치에 경합으로 끼어든 Queued 항목을 다시 막는다(컨트롤러 그물 -- 자가 치유). 배치가 지금 Cancelling 일
         때만(한 문장)."""
         return self._db.execute_count(
-            """UPDATE batch_items SET status = 'Cancelled', reason_code = 'cancelled_by_batch', updated_at = :now
+            """UPDATE batch_items SET status = 'Cancelled', reason_code = 'cancelled_by_batch', failure_evidence = NULL,
+                      updated_at = :now
                   WHERE batch_id = :b AND status = 'Queued'
                     AND EXISTS (SELECT 1 FROM batches WHERE batch_id = :b AND status = 'Cancelling')""",
             {"now": utc_now_iso(), "b": batch_id})
@@ -904,7 +1042,7 @@ class BatchesRepository:
             if row is None or load_json(row["payload"]) != expected_payload:
                 return False
             changed = self._db.execute_count(
-                """UPDATE batch_items SET status = 'Rejected', reason_code = :r, updated_at = :now
+                """UPDATE batch_items SET status = 'Rejected', reason_code = :r, failure_evidence = NULL, updated_at = :now
                    WHERE batch_id = :b AND seq = :s AND status = 'Queued' AND payload = :p""",
                 {"r": reason_code, "now": utc_now_iso(), "b": batch_id, "s": seq, "p": row["payload"]})
             if changed == 1:
@@ -912,7 +1050,9 @@ class BatchesRepository:
         return changed == 1
 
     def reset_item_to_queued(self, batch_id, seq):
-        self._touch_item(batch_id, seq, status="Queued", request_id=None, reason_code=None)
+        # 실패 근거도 지운다(2026-12-09) -- Queued 로 되돌리는 모든 길이 지워야 「Failed 가 아닌 항목의 근거 = NULL」이 선다
+        # (reset_failed_items·reset_all_items 가 이 함수를 지난다).
+        self._touch_item(batch_id, seq, status="Queued", request_id=None, reason_code=None, failure_evidence=None)
 
     def update_meta(self, batch_id, **fields):
         """메타데이터 부분 갱신(name/note): **넘어온 키만** 만진다 — 키 부재는
@@ -1310,8 +1450,9 @@ class BatchesRepository:
 
         배치 상태 CAS 가 먼저다(WHERE status IN 종단 → to_status, 카운터 0 -- 전체 재시작이라 절대값이 진실). 0 행이면(그 사이
         재실행·항목 추가로 되살아났거나 취소 중) 아무것도 쓰지 않고 None -- 호출자가 409(라우트) 또는 롤백(스케줄)한다. 이긴
-        쪽만 종단 항목 전부를 Queued 로 되돌린다(request_id·reason_code NULL -- reset_item_to_queued 와 같은 모양; 성공 항목도
-        -- 용도가 성장 모니터링이다). 비종단(Queued/Materialized) 항목은 무접촉. 반환 = 되돌린 항목 수(0 은 정상값).
+        쪽만 종단 항목 전부를 Queued 로 되돌린다(request_id·reason_code·failure_evidence NULL -- reset_item_to_queued 와 같은 모양;
+        성공 항목도 -- 용도가 성장 모니터링이다). 비종단(Queued/Materialized) 항목은 무접촉. 반환 = 되돌린 항목 수(0 은 정상값).
+        실패 근거(2026-12-09)를 여기서 지우므로 스케줄 회차도 앞 회차의 근거를 남기지 않는다(다음 종단이 새로 쓴다).
 
         예전 라우트는 상태를 읽고 → reset_all_items(자체 트랜잭션) → 무조건 set_status 라, 읽기와 쓰기 사이에 버튼 두 번·재실행
         → 취소가 끼면 이미 확인돼 Running 인 배치를 Previewing 으로, Cancelling 을 Previewing 으로 덮었다(2026-11-16 리뷰).
@@ -1340,7 +1481,8 @@ class BatchesRepository:
             return None
         requeued = self._db.execute_count(
             # IN 목록 = batch_orchestrator._ITEM_TERMINAL 과 같은 집합
-            """UPDATE batch_items SET status = 'Queued', request_id = NULL, reason_code = NULL, updated_at = :now
+            """UPDATE batch_items SET status = 'Queued', request_id = NULL, reason_code = NULL, failure_evidence = NULL,
+                      updated_at = :now
                   WHERE batch_id = :b AND status IN ('Succeeded','Failed','Rejected','Cancelled')""",
             {"now": now, "b": batch_id})
         # 회차 경계 -- idx_requests_batch_order 역방향 1행(batch_match + 인덱스 순서, requests.batch_match docstring).
@@ -1462,7 +1604,7 @@ class BatchesRepository:
                 n = self._db.execute_count(
                     # IN 목록 = batch_orchestrator._ITEM_TERMINAL 과 같은 집합
                     """UPDATE batch_items SET status = 'Queued', request_id = NULL,
-                           reason_code = NULL, updated_at = :now
+                           reason_code = NULL, failure_evidence = NULL, updated_at = :now
                          WHERE batch_id = :b AND seq = :s
                            AND status IN ('Succeeded','Failed','Rejected','Cancelled')""",
                     {"now": utc_now_iso(), "b": batch_id, "s": seq})

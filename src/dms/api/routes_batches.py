@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, StrictBool
 from ..batch_orchestrator import auto_confirm_hold, direct_tool_counts, preview_files
+from ..batch_reasons import reason_matches
 from ..batch_cancel import mark_cancel_reached, record_item_terminal, settle_child
 from ..batch_scheduler import is_destructive, item_storage_names, storage_binding
 from ..domain import (DataJobState, DomainValidationError, Operation, auto_confirmable, build_data_payload,
@@ -450,8 +451,10 @@ def delete_batch(batch_id: str, request: Request,
 
 
 # 상세 조회 방식(2026-11-16 -- 큰 배치에서 폴링마다 전 항목 상세 조인·수 MB 응답을 내던 것을 쪼갰다). 밖의 값은 pydantic
-# pattern 422(http_422 일반 문구 -- 새 사유 코드 없음).
-_DETAIL_VIEW = "^(summary|items|payloads|all)$"
+# pattern 422(http_422 일반 문구 -- 새 사유 코드 없음). reasons 와 view=items 의 reason 거르기·filters 메아리(2026-12-09)는 dms-k8s
+# 3f039ceb 이식이다 -- 패턴 한 줄만으론 reasons 가 패턴만 통과한다: batch_reasons 모듈·BatchesRepository.reason_overview·
+# list_item_heads 의 reason_code·item_seq_page 의 reason(검색어 없는 갈래)과 한 묶음이다.
+_DETAIL_VIEW = "^(summary|items|payloads|reasons|all)$"
 # view=items 한 쪽 크기: 기본은 화면의 쪽 크기, 1–500 으로 접는다(거부하지 않는다 -- 상한은 상세 조인 한 번의 크기다).
 _ITEM_PAGE_DEFAULT = 100
 _ITEM_PAGE_MAX = 500
@@ -481,11 +484,15 @@ def _skip_preview_hold_for(request, b):
             if b["skip_preview"] and b["status"] in _SKIP_HOLD_STATES else None)
 
 
-def _item_matches(head, q, status) -> bool:
-    """view=items 거르기: status 는 항목 상태 정확 일치(모르는 값은 아무것도 걸리지 않는다 -- 빈 결과), q 는 경로
-    (target·source·destination) 부분 문자열 -- 대소문자를 접지 않는다(사용량 분석 검색과 같다). 둘 다 None·빈 문자열이면
-    거르지 않는다. 깨진 payload(None)는 어떤 검색어에도 걸리지 않는다."""
+def _item_matches(head, q, status, reason=None) -> bool:
+    """view=items 거르기(검색어 갈래): status 는 항목 상태 정확 일치(모르는 값은 아무것도 걸리지 않는다 -- 빈 결과), q 는 경로
+    (target·source·destination) 부분 문자열 -- 대소문자를 접지 않는다(사용량 분석 검색과 같다). reason(2026-12-09 사유 요약 막대의
+    거르기)은 항목 reason_code 정확 일치이고 「-」(batch_reasons.REASON_NONE)는 사유 기록 없음(batch_reasons.reason_matches -- 검색어
+    없는 SQL 갈래 item_seq_page 와 같은 규칙). 셋은 AND 이고 None·빈 문자열이면 그 조건으로 거르지 않는다. 깨진 payload(None)는
+    어떤 검색어에도 걸리지 않는다."""
     if status is not None and status != "" and head["status"] != status:
+        return False
+    if reason is not None and reason != "" and not reason_matches(head["reason_code"], reason):
         return False
     if q is None or q == "":
         return True
@@ -500,6 +507,7 @@ def get_batch(batch_id: str, request: Request,
               limit: "int | None" = Query(None),
               q: "str | None" = Query(None, max_length=512),
               status: "str | None" = Query(None),
+              reason: "str | None" = Query(None, max_length=512),
               identity: Identity = Depends(require_admin)):
     """배치 상세. view 로 무게를 고른다(2026-11-16):
       없음·all  배치 행 + items(전 항목 상세 조인) + auto_confirm_hold -- 지금 그대로. view 없음을 바꾸지 않는 이유: 롤링 중
@@ -513,13 +521,26 @@ def get_batch(batch_id: str, request: Request,
                 머리). executing_count 는 확인 게이트 배치가 미리보기 단계(Previewing·PreviewReady)일 때만 세고 그 밖은
                 null(배너가 없다 -- null 은 「말할 것 없음」, 0 은 정상값). direct_tools 는 options.direct 가 명시 true 일
                 때만 {tools_known, nsync, undecided}, 아니면 null(포탈 directNote 의 첫 판정과 같다).
-      items     {total, offset, limit, items}: 가벼운 읽기(list_item_heads)로 거르고(q·status -- _item_matches) 센 뒤 -- q 가
-                없으면 payload 를 읽지 않고 SQL 로 센다(item_seq_page, 같은 결과) --
-                [offset, offset+limit) 를 잘라 **그 쪽의 seq 만** 상세 조인(list_items_detail(seqs) -- 행 모양은 전체 조회와
-                같다). limit 은 1–500 으로 접는다(없으면 100), offset ≥ 0(음수 422). 쪽 행의 payload 는 지금처럼 읽는다 --
-                깨진 JSON 항목이 든 쪽만 view 없음과 같이 실패하고(행 payload 를 지어내지 않는다), 요약·다른 쪽·검색은 산다.
+      items     {total, offset, limit, items, filters:{q, status, reason}}: 가벼운 읽기(list_item_heads)로 거르고(q·status·reason
+                -- _item_matches, 셋은 AND) 센 뒤 -- q 가 없으면 payload 를 읽지 않고 SQL 로 센다(item_seq_page, 같은 결과 --
+                reason 도 이 갈래에 건다) -- [offset, offset+limit) 를 잘라 **그 쪽의 seq 만** 상세 조인(list_items_detail(seqs)
+                -- 행 모양은 전체 조회와 같다). reason(2026-12-09) = 항목 reason_code 정확 일치이고 「-」는 사유 기록 없음
+                (batch_reasons.REASON_NONE -- 사유 요약 막대의 클릭), 512자 상한(넘으면 422). limit 은 1–500 으로 접는다(없으면 100),
+                offset ≥ 0(음수 422). filters 는 받은 값의 메아리다(2026-12-09 dms-k8s 이식 -- 새 포탈이 reason 키 없는 응답을 「사유
+                거르기를 모르는 옛 파드」로 알아채는 표지, batchView.pageOf). 쪽 행의 payload 는 지금처럼 읽는다 -- 깨진 JSON 항목이
+                든 쪽만 view 없음과 같이 실패하고(행 payload 를 지어내지 않는다), 요약·다른 쪽·검색은 산다.
+      reasons   (2026-12-09 dms-k8s 이식 -- 사유 요약 카드) {item_total, status_counts(summary 와 같은 뜻), groups:[{status,
+                reason_code, count, seqs}](실패·거부·취소 순 → 수 내림차순, 상태당 50 그룹 -- 넘친 것은 groups_omitted{상태:
+                {groups, count}}), group_cap, failed_detail{jobs_total, jobs_scanned, jobs_read, aborted, abort_ops, errnos, ops,
+                tools, capped, cap, legacy_total, legacy_scanned}} -- BatchesRepository.reason_overview + batch_reasons. 집계만
+                싣는다(경로 없음). 깨진 summary·근거는 모름으로 접어 500 이 되지 않는다. 실패 근거는 항목이 Failed 로 끝날 때 남긴
+                근거(상한 없음)이고, 근거가 없는 옛 항목만 최신 cap 개의 result_summary 를 읽는다(capped·legacy_* 는 그 옛 항목 몫 --
+                batch_reasons 「항목 근거」). 묘비(Deleting) 배치도 그대로 집계한다(읽기). ssc 의 요청 종단 사유(LDAP 신원 거부 등)와
+                reject_queued_item 의 DomainValidationError 코드가 코드 그대로 그룹이 된다 -- 화면 문구는 포탈 REASON_MESSAGES.
       payloads  {items: [{seq, payload, status}]} 전 항목(상세 조인 없음) -- CSV 내보내기·rm 겹침 미리 검사가 열 때 1회.
-                행 payload 라 list_items 그대로 읽는다(깨진 JSON 이면 view 없음과 같이 실패 -- CSV 왕복에 None 을 섞지 않는다)."""
+                행 payload 라 list_items 그대로 읽는다(깨진 JSON 이면 view 없음과 같이 실패 -- CSV 왕복에 None 을 섞지 않는다).
+    모두 읽기라 require_admin 이다(공유 토큰 GET 도 받는다 -- 변경 라우트가 아니다). 항목 행에는 실패 근거 원문(failure_evidence)을
+    싣지 않는다(저장소 _strip_internal -- 검증·집계를 거친 reasons 로만 화면에 간다)."""
     repo = request.app.state.repos.batches
     b = repo.get(batch_id)
     if b is None:
@@ -532,14 +553,20 @@ def get_batch(batch_id: str, request: Request,
         size = _ITEM_PAGE_DEFAULT if limit is None else max(1, min(_ITEM_PAGE_MAX, limit))
         if q is None or q == "":
             # 검색어가 없으면(기본 화면·2.5초 폴링) 거르기에 payload 가 필요 없다 -- SQL 로 세고 그 쪽 seq 만(전 항목 payload 를
-            # 폴링마다 읽어 파싱하지 않는다, 2026-11-16 리뷰). 결과는 아래 경로와 같다(_item_matches 의 status 규칙 그대로).
+            # 폴링마다 읽어 파싱하지 않는다, 2026-11-16 리뷰). 결과는 아래 경로와 같다(_item_matches 의 status·reason 규칙 그대로 --
+            # reason 을 이 갈래에서 빼면 사유 막대를 누른 기본 화면이 거르지 않은 목록을 보인다).
             total, page = repo.item_seq_page(batch_id, status=status if status not in (None, "") else None,
+                                             reason=reason if reason not in (None, "") else None,
                                              offset=offset, limit=size)
         else:
-            hits = [h for h in repo.list_item_heads(batch_id) if _item_matches(h, q, status)]
+            hits = [h for h in repo.list_item_heads(batch_id) if _item_matches(h, q, status, reason)]
             total, page = len(hits), [h["seq"] for h in hits[offset:offset + size]]
+        # filters.reason 은 새 포탈이 「이 파드가 사유 거르기를 안다」를 알아채는 표지이기도 하다(batchView.pageOf).
         return {"total": total, "offset": offset, "limit": size,
-                "items": repo.list_items_detail(batch_id, seqs=page)}
+                "items": repo.list_items_detail(batch_id, seqs=page),
+                "filters": {"q": q, "status": status, "reason": reason}}
+    if view == "reasons":
+        return repo.reason_overview(batch_id)
     if view == "payloads":
         return {"items": [{"seq": it["seq"], "payload": it["payload"], "status": it["status"]}
                           for it in repo.list_items(batch_id)]}
