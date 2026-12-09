@@ -213,11 +213,15 @@ export const itemPageCount = (total: number | undefined): number | null =>
 // 실패·거부·취소 항목의 reason_code 를 상태별로 센 그룹 + 실패 항목의 자식 최신 잡 summary(v2)에서 본 근거. 경로는 싣지 않는다.
 export interface BatchReasonGroup { status: string; reason_code: string | null; count: number; seqs: number[] }
 export interface BatchFailedDetail {
-  // jobs_total = 자식 잡이 있는 Failed 항목 수, jobs_scanned = 실제로 살핀 수(상한 cap), jobs_read = 그중 summary v2 를 읽은 수.
+  // jobs_total = 자식 잡이 있는 Failed 항목 수, jobs_scanned = 실제로 살핀 수, jobs_read = 그중 summary v2 를 읽은 수.
   // errnos·ops 의 비율 분모는 jobs_read 다(읽지 못한 잡의 근거는 모름 -- 0 이 아니다).
+  // 2026-12-09 항목 근거(서버 batch_reasons 「항목 근거」): 항목이 Failed 로 끝날 때 남긴 근거는 상한 없이 전부 센다. 상한 cap 은
+  // 근거가 없는 옛 항목(legacy_total -- 그 기능 전에 끝난 항목)에만 걸리고, legacy_scanned 는 그중 실제로 읽은 수, capped 는 「옛
+  // 항목 중 상한 밖은 읽지 않았다」. legacy_* null = 옛 파드(롤링 배포 창 -- 그때 cap 은 실패 항목 전체에 걸린 상한이다).
   jobs_total: number; jobs_scanned: number; jobs_read: number; aborted: number;
   abort_ops: Record<string, number>; errnos: Record<string, number>; ops: Record<string, number>;
   tools: Record<string, number>; capped: boolean; cap: number;
+  legacy_total: number | null; legacy_scanned: number | null;
 }
 export interface BatchReasons {
   item_total: number;
@@ -230,6 +234,8 @@ export interface BatchReasons {
 }
 
 const isInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v);
+// 0 이상 정수 또는 null(키 없음·이상한 값 -- 모름; 0 을 지어내지 않는다).
+const countOrNull = (v: unknown): number | null => (isCount(v) && Number.isInteger(v) ? v : null);
 // {키: 0 이상 정수} 만 남긴다(서버 값 불신 -- 이상한 칸은 빼고 지어내지 않는다).
 const countMap = (v: unknown): Record<string, number> => {
   if (!isObj(v)) return {};
@@ -247,7 +253,8 @@ const detailOf = (v: unknown): BatchFailedDetail | null => {
   const { jobs_total: total, jobs_scanned: scanned, jobs_read: read, aborted, cap } = v;
   if (!isCount(total) || !isCount(scanned) || !isCount(read) || !isCount(aborted) || !isCount(cap)) return null;
   return { jobs_total: total, jobs_scanned: scanned, jobs_read: read, aborted, cap, capped: v.capped === true,
-           abort_ops: countMap(v.abort_ops), errnos: countMap(v.errnos), ops: countMap(v.ops), tools: countMap(v.tools) };
+           abort_ops: countMap(v.abort_ops), errnos: countMap(v.errnos), ops: countMap(v.ops), tools: countMap(v.tools),
+           legacy_total: countOrNull(v.legacy_total), legacy_scanned: countOrNull(v.legacy_scanned) };
 };
 
 // ?view=reasons 응답 → 화면 모양. 사유 요약 모양이 아니면 null: 2026-11-16 이전 파드는 view 를 무시하고 전체 배치 응답을 주고, 직전

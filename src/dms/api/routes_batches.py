@@ -595,9 +595,10 @@ def get_batch(batch_id: str, request: Request,
                 JSON 항목이 든 쪽만 view 없음과 같이 실패하고(행 payload 를 지어내지 않는다), 요약·다른 쪽·검색은 산다.
       reasons   (2026-12-09 -- 사유 요약 카드) {item_total, status_counts(summary 와 같은 뜻), groups:[{status, reason_code, count,
                 seqs}](실패·거부·취소 순 → 수 내림차순, 상태당 50 그룹 -- 넘친 것은 groups_omitted{상태: {groups, count}}),
-                group_cap, failed_detail{jobs_total, jobs_scanned, jobs_read, aborted, abort_ops, errnos, ops, tools, capped, cap}}
-                -- BatchesRepository.reason_overview + batch_reasons. 집계만 싣는다(경로 없음). 깨진 summary 는 모름으로 접어
-                500 이 되지 않는다.
+                group_cap, failed_detail{jobs_total, jobs_scanned, jobs_read, aborted, abort_ops, errnos, ops, tools, capped, cap,
+                legacy_total, legacy_scanned}} -- BatchesRepository.reason_overview + batch_reasons. 집계만 싣는다(경로 없음). 깨진
+                summary·근거는 모름으로 접어 500 이 되지 않는다. 실패 근거는 항목이 Failed 로 끝날 때 남긴 근거(상한 없음)이고, 근거가
+                없는 옛 항목만 최신 cap 개의 result_summary 를 읽는다(capped·legacy_* 는 그 옛 항목 몫 -- batch_reasons 「항목 근거」).
       payloads  {items: [{seq, payload, status}]} 전 항목(상세 조인 없음) -- 「현재 항목 CSV」·rm 항목 추가의 겹침 즉답이 창을
                 열 때 1회. 행 payload 라 list_items 그대로 읽는다(깨진 JSON 이면 view 없음과 같이 실패 -- CSV 왕복에 None 을
                 섞지 않는다).

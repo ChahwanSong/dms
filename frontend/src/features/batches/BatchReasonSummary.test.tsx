@@ -21,7 +21,7 @@ beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); after
 const detail = (over: Record<string, unknown> = {}) => ({
   jobs_total: 236, jobs_scanned: 236, jobs_read: 230, aborted: 61, abort_ops: { write: 50, read: 8, other: 3 },
   errnos: { 28: 163, 5: 12, 77: 2 }, ops: { write: 170, copy: 4, unknown: 1 }, tools: { dsync: 200, nsync: 36 },
-  capped: false, cap: 5000, ...over });
+  capped: false, cap: 5000, legacy_total: 0, legacy_scanned: 0, ...over });
 const body = (over: Record<string, unknown> = {}) => ({
   item_total: 1316,
   status_counts: { Queued: 0, Materialized: 0, Succeeded: 1077, Failed: 237, Rejected: 0, Cancelled: 2 },
@@ -74,6 +74,12 @@ describe("순수 도우미", () => {
                                failed_detail: { jobs_total: "a" } }))!;
     expect(r.groups).toEqual([{ status: "Failed", reason_code: "ok", count: 2, seqs: [1] }]);
     expect(r.failed_detail).toBeNull();
+    // 옛 항목 수(legacy_*)는 0 이상 정수만, 없거나 이상하면 null(모름 -- 0 을 지어내지 않는다)
+    const d = (over: Record<string, unknown>) => reasonsOf(body({ failed_detail: detail(over) }))!.failed_detail!;
+    expect([d({}).legacy_total, d({}).legacy_scanned]).toEqual([0, 0]);
+    expect([d({ legacy_total: 7, legacy_scanned: 3 }).legacy_total, d({ legacy_scanned: 3 }).legacy_scanned]).toEqual([7, 3]);
+    expect([d({ legacy_total: undefined }).legacy_total, d({ legacy_total: -1 }).legacy_total,
+            d({ legacy_total: 1.5 }).legacy_total, d({ legacy_scanned: "2" }).legacy_scanned]).toEqual([null, null, null, null]);
     expect(reasonsOf({ batch_id: "b1", item_total: 2, groups: [], items: [] })).toBeNull();
     expect(reasonsOf({ detail: "x" })).toBeNull();
   });
@@ -231,9 +237,18 @@ test("실패 근거 막대는 칸을 넘지 않는다 -- other 가 읽은 잡 �
 });
 
 test("실패 근거: 상한에 닿으면 그 사실, 읽은 요약이 0 이면 「없음」(0% 를 지어내지 않는다), 잡이 없으면 그 말", async () => {
-  const { unmount } = renderSummary(body({ failed_detail: detail({ jobs_total: 9000, jobs_scanned: 5000, capped: true }) }));
-  expect(await screen.findByText(/그중 가장 최근 5,000개만 살폈습니다\(상한 5,000\)/)).toBeInTheDocument();
+  // 상한은 근거가 저장되기 전에 끝난 옛 항목에만 걸린다(서버 항목 근거, 2026-12-09) -- 각주도 옛 항목의 말이다
+  const { unmount } = renderSummary(body({ failed_detail: detail({
+    jobs_total: 9000, jobs_scanned: 7000, capped: true, legacy_total: 7000, legacy_scanned: 5000 }) }));
+  expect(await screen.findByText(
+    /그중 근거가 저장되기 전에 끝난 옛 항목 7,000개는 가장 최근 5,000개만 살폈습니다\(옛 항목 상한 5,000\)/)).toBeInTheDocument();
+  expect(screen.queryByText(/그중 가장 최근 7,000개만/)).toBeNull();
   unmount();
+  // 옛 파드(legacy_* 없음 -- 롤링 배포 창)는 그 파드의 뜻 그대로: 실패 항목 전체에 걸린 상한
+  const old = renderSummary(body({ failed_detail: detail({ jobs_total: 9000, jobs_scanned: 5000, capped: true,
+                                                           legacy_total: undefined, legacy_scanned: undefined }) }));
+  expect(await screen.findByText(/그중 가장 최근 5,000개만 살폈습니다\(상한 5,000\)/)).toBeInTheDocument();
+  old.unmount();
   const r2 = renderSummary(body({ failed_detail: detail({ jobs_read: 0, errnos: {}, ops: {}, aborted: 0, abort_ops: {} }) }));
   expect(await screen.findByText("잡 236개를 살폈지만 읽을 수 있는 결과 요약이 없습니다(요약 없음·옛 형식).")).toBeInTheDocument();
   expect(screen.queryByRole("list", { name: "오류(errno)별 잡 수" })).toBeNull();

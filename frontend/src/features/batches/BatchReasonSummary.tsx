@@ -311,10 +311,21 @@ function reasonTip(g: BatchReasonGroup): string {
 }
 
 // --- 실패 근거(실패 잡의 결과 요약 v2) ---
+// 상한 각주(2026-12-09 항목 근거): 서버는 항목이 Failed 로 끝날 때 남긴 근거를 상한 없이 전부 세고, 상한은 근거가 없는 옛 항목(그
+// 기능 전에 끝난 항목 -- legacy_total)에만 건다. 그래서 「가장 최근 N개만」은 옛 항목의 말이다. legacy_* 가 없으면(null -- 롤링 배포 중
+// 옛 파드) 그 파드의 뜻 그대로 실패 항목 전체에 걸린 상한으로 말한다.
+function cappedNote(d: BatchFailedDetail): string {
+  if (!d.capped) return "";
+  if (d.legacy_total === null || d.legacy_scanned === null) {
+    return ` · 그중 가장 최근 ${n0(d.jobs_scanned)}개만 살폈습니다(상한 ${n0(d.cap)})`;
+  }
+  return ` · 그중 근거가 저장되기 전에 끝난 옛 항목 ${n0(d.legacy_total)}개는 가장 최근 ${n0(d.legacy_scanned)}개만 `
+    + `살폈습니다(옛 항목 상한 ${n0(d.cap)})`;
+}
+
 function evidenceNote(d: BatchFailedDetail, failed: number): string {
   const base = `Failed 항목 ${n0(failed)}개 중 잡이 있는 ${n0(d.jobs_total)}개`;
-  const scanned = d.capped ? ` · 그중 가장 최근 ${n0(d.jobs_scanned)}개만 살폈습니다(상한 ${n0(d.cap)})` : "";
-  return `${base}${scanned} · 결과 요약을 읽은 ${n0(d.jobs_read)}개 기준 — 잡 하나가 여러 오류를 가질 수 있어 비율의 합은 `
+  return `${base}${cappedNote(d)} · 결과 요약을 읽은 ${n0(d.jobs_read)}개 기준 — 잡 하나가 여러 오류를 가질 수 있어 비율의 합은 `
     + "100%를 넘을 수 있습니다";
 }
 

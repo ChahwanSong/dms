@@ -205,18 +205,43 @@ def test_detail_views_are_readable_with_the_shared_token(client):
 
 # --- 사유 요약(view=reasons, 2026-12-09) · 사유 거르기(view=items&reason=) ---
 
-def _fail_with_job(repos, bid, seq, *, summary=None, raw=None, tool="dsync", reason="tool_aborted"):
-    """항목 seq 를 자식 요청·잡이 있는 Failed 로 -- 최신 잡의 result_summary 는 summary(dict → JSON) 또는 raw(원문 그대로)."""
-    rid = repos.requests.create(operation="scan", requester_id="admin", actor="admin", resource_key=f"k-{bid}-{seq}",
-                                payload={}, priority="mid", batch_id=bid)
-    repos.batches.set_item_materialized(bid, seq, rid)
+def _add_job(repos, rid, seq, *, summary=None, raw=None, tool="dsync"):
+    """요청 rid 에 잡 하나 -- result_summary 는 summary(dict → JSON) 또는 raw(원문 그대로)."""
     plan = repos.data_jobs.create_plan(rid, actor="planner")
     jid = repos.data_jobs.create_job(rid, plan, operation="scan", priority="mid", storage_name="s1", target=f"t{seq}",
                                      options={}, tool=tool, worker_pool={}, precondition={}, actor="planner")
     text = json.dumps(summary) if summary is not None else raw
     repos.batches._db.execute("UPDATE data_jobs SET result_summary = :s WHERE job_id = :j", {"s": text, "j": jid})
-    repos.batches.set_item_status(bid, seq, "Failed", reason_code=reason)
     return jid
+
+
+def _child(repos, bid, seq):
+    rid = repos.requests.create(operation="scan", requester_id="admin", actor="admin", resource_key=f"k-{bid}-{seq}",
+                                payload={}, priority="mid", batch_id=bid)
+    repos.batches.set_item_materialized(bid, seq, rid)
+    return rid
+
+
+def _forget_evidence(repos, bid, seq):
+    """근거 칸 이전에 끝난 옛 항목 흉내(failure_evidence NULL -- 업그레이드 전 행·롤링 배포 중 옛 파드가 기록한 행)."""
+    repos.batches._db.execute("UPDATE batch_items SET failure_evidence = NULL WHERE batch_id = :b AND seq = :s",
+                              {"b": bid, "s": seq})
+
+
+def _fail_with_job(repos, bid, seq, *, summary=None, raw=None, tool="dsync", reason="tool_aborted", legacy=False):
+    """항목 seq 를 자식 요청·잡이 있는 Failed 로 -- 최신 잡의 result_summary 는 summary(dict → JSON) 또는 raw(원문 그대로).
+    Failed 로 만드는 순간 근거가 남는다(set_item_status -- 운영 경로 finish_item_if_materialized 와 같은 접기). legacy=True 면 그
+    근거를 지워 옛 항목(result_summary 를 읽는 상한 경로)으로 만든다."""
+    rid = _child(repos, bid, seq)
+    jid = _add_job(repos, rid, seq, summary=summary, raw=raw, tool=tool)
+    repos.batches.set_item_status(bid, seq, "Failed", reason_code=reason)
+    if legacy:
+        _forget_evidence(repos, bid, seq)
+    return jid
+
+
+# failed_detail 응답 키 -- 2026-12-09 첫 판의 열 개 그대로 + 옛 항목 둘(legacy_*, 항목 근거). 옛 포탈은 모르는 키를 무시한다.
+_DETAIL_KEYS_V1 = {"jobs_total", "jobs_scanned", "jobs_read", "aborted", "abort_ops", "errnos", "ops", "tools", "capped", "cap"}
 
 
 def _v2(**detail):
@@ -237,6 +262,8 @@ def test_reasons_on_an_empty_batch_is_all_zero_not_unknown(client):
     assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"], d["aborted"]) == (0, 0, 0, 0)
     assert d["errnos"] == {} and d["ops"] == {} and d["tools"] == {} and d["abort_ops"] == {}
     assert d["capped"] is False and d["cap"] == batch_reasons.FAILED_DETAIL_CAP
+    assert (d["legacy_total"], d["legacy_scanned"]) == (0, 0)
+    assert set(d) == _DETAIL_KEYS_V1 | {"legacy_total", "legacy_scanned"}                 # 옛 키는 그대로, 둘만 더했다
     assert client.get("/api/admin/batches/nope", params={"view": "reasons"}).status_code == 404
 
 
@@ -277,30 +304,36 @@ def test_reasons_group_cap_reports_what_was_left_out(client, monkeypatch):
     assert r["groups_omitted"] == {"Failed": {"groups": 1, "count": 1}} and r["group_cap"] == 2
 
 
-def test_reasons_failed_detail_reads_the_latest_job_summary_once_per_job(client):
+@pytest.mark.parametrize("legacy", [False, True], ids=["evidence", "legacy"])
+def test_reasons_failed_detail_reads_the_latest_job_summary_once_per_job(client, legacy):
+    # 근거(항목이 Failed 로 끝날 때 남긴 것)든 옛 항목의 result_summary 든 같은 판정·같은 집계다(batch_reasons._normalized·_aggregate)
     _admin(client)
     repos = client.app.state.repos
     bid = _scan_batch(repos, [f"t{i}" for i in range(9)])
+    fail = lambda seq, **kw: _fail_with_job(repos, bid, seq, legacy=legacy, **kw)  # noqa: E731
     # #0: 같은 errno 28 을 두 번 + abort 키(새 러너) -- 잡 하나는 errno 28 을 한 번만 센다(abort.errnos 와 합쳐도)
-    _fail_with_job(repos, bid, 0, reason="destination_full", summary=_v2(
+    fail(0, reason="destination_full", summary=_v2(
         aborted=True, abort={"op": "write", "errnos": [28, 5], "site": "mfu_io.c:1055"},
         failure_samples=[{"op": "write", "path": "/secret/a", "errno": 28},
                          {"op": "write", "path": "/secret/b", "errno": 28},
                          {"op": "mkdir", "path": "/secret/c", "errno": None}]))
     # #1: 지금 러너(abort 키 없음) -- aborted 만, abort_ops 에는 없다
-    _fail_with_job(repos, bid, 1, summary=_v2(aborted=True, failure_samples=[{"op": "read", "path": "x", "errno": 5}]))
+    fail(1, summary=_v2(aborted=True, failure_samples=[{"op": "read", "path": "x", "errno": 5}]))
     # #2: 이상한 모양 -- 이름이 아닌 op·bool/0/큰 errno·dict 아닌 표본·모르는 abort.op 는 세지 않거나 unknown
-    _fail_with_job(repos, bid, 2, tool="Weird Tool", summary=_v2(
+    fail(2, tool="Weird Tool", summary=_v2(
         abort={"op": "explode", "errnos": "28"},
         failure_samples=[{"op": "DROP TABLE", "errno": True}, {"op": 7, "errno": 0}, "nope", {"errno": 99999}]))
-    _fail_with_job(repos, bid, 3, raw="{broken")                                       # 깨진 JSON = 모름
-    _fail_with_job(repos, bid, 4, summary={"returncode": 1, "files": None, "bytes": None})   # 옛 3키 = 모름
-    _fail_with_job(repos, bid, 5, raw="[1, 2]")                                        # dict 아님 = 모름
-    _fail_with_job(repos, bid, 6, summary=_v2(detail_version=True))                    # bool 은 2 가 아니다
-    _fail_with_job(repos, bid, 7, raw=None, tool="nsync")                              # 요약 없음 = 모름
+    fail(3, raw="{broken")                                                              # 깨진 JSON = 모름
+    fail(4, summary={"returncode": 1, "files": None, "bytes": None})                    # 옛 3키 = 모름
+    fail(5, raw="[1, 2]")                                                               # dict 아님 = 모름
+    fail(6, summary=_v2(detail_version=True))                                           # bool 은 2 가 아니다
+    fail(7, raw=None, tool="nsync")                                                     # 요약 없음 = 모름
     repos.batches.set_item_status(bid, 8, "Failed", reason_code="materialize_failed")  # 자식 잡 없음 = 분모 밖
+    if legacy:
+        _forget_evidence(repos, bid, 8)
     d = _view(client, bid, view="reasons")["failed_detail"]
     assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"]) == (8, 8, 3)
+    assert (d["legacy_total"], d["legacy_scanned"]) == ((8, 8) if legacy else (0, 0))
     assert d["aborted"] == 3                                                            # #0·#1(aborted) + #2(abort 키)
     assert d["abort_ops"] == {"write": 1, "unknown": 1}
     assert d["errnos"] == {"5": 2, "28": 1}
@@ -310,41 +343,74 @@ def test_reasons_failed_detail_reads_the_latest_job_summary_once_per_job(client)
     assert "secret" not in json.dumps(d)                                                # 경로 없음
 
 
-def test_reasons_failed_detail_uses_the_newest_job_of_a_request(client):
+@pytest.mark.parametrize("legacy", [False, True], ids=["evidence", "legacy"])
+def test_reasons_failed_detail_uses_the_newest_job_of_a_request(client, legacy):
+    # 「최신 잡 하나」(created_at DESC, job_id DESC) -- 근거는 Failed 로 끝나는 순간에, 옛 항목은 요약을 읽을 때 같은 규칙으로 고른다
     _admin(client)
     repos = client.app.state.repos
     bid = _scan_batch(repos, ["a"])
-    old = _fail_with_job(repos, bid, 0, summary=_v2(failure_samples=[{"op": "read", "errno": 5}]))
-    rid = repos.batches.get_item(bid, 0)["request_id"]
-    plan = repos.data_jobs.create_plan(rid, actor="planner")
-    new = repos.data_jobs.create_job(rid, plan, operation="scan", priority="mid", storage_name="s1", target="a",
-                                     options={}, tool="dsync", worker_pool={}, precondition={}, actor="planner")
-    db = repos.batches._db
-    db.execute("UPDATE data_jobs SET created_at = '2000-01-01T00:00:00Z' WHERE job_id = :j", {"j": old})
-    db.execute("UPDATE data_jobs SET result_summary = :s WHERE job_id = :j",
-               {"s": json.dumps(_v2(failure_samples=[{"op": "write", "errno": 28}])), "j": new})
+    rid = _child(repos, bid, 0)
+    old = _add_job(repos, rid, 0, summary=_v2(failure_samples=[{"op": "read", "errno": 5}]))
+    _add_job(repos, rid, 0, summary=_v2(failure_samples=[{"op": "write", "errno": 28}]))
+    repos.batches._db.execute("UPDATE data_jobs SET created_at = '2000-01-01T00:00:00Z' WHERE job_id = :j", {"j": old})
+    repos.batches.set_item_status(bid, 0, "Failed", reason_code="tool_aborted")
+    if legacy:
+        _forget_evidence(repos, bid, 0)
     d = _view(client, bid, view="reasons")["failed_detail"]
     assert d["jobs_total"] == 1 and d["errnos"] == {"28": 1} and d["ops"] == {"write": 1}
 
 
-def test_reasons_failed_detail_cap_reads_the_newest_seqs_and_says_so(client, monkeypatch):
+def test_reasons_failed_detail_cap_reads_the_newest_legacy_seqs_and_says_so(client, monkeypatch):
+    # 상한은 근거가 없는 옛 항목(result_summary 를 읽는 경로)에만 걸린다 -- capped = 「옛 항목 중 상한 밖은 읽지 않았다」
     _admin(client)
     repos = client.app.state.repos
     monkeypatch.setattr(batch_reasons, "FAILED_DETAIL_CAP", 2)
     bid = _scan_batch(repos, ["a", "b", "c"])
-    _fail_with_job(repos, bid, 0, summary=_v2(failure_samples=[{"op": "read", "errno": 5}]))
-    _fail_with_job(repos, bid, 1, summary=_v2(failure_samples=[{"op": "write", "errno": 28}]))
-    _fail_with_job(repos, bid, 2, summary=_v2(failure_samples=[{"op": "write", "errno": 28}]))
+    _fail_with_job(repos, bid, 0, legacy=True, summary=_v2(failure_samples=[{"op": "read", "errno": 5}]))
+    _fail_with_job(repos, bid, 1, legacy=True, summary=_v2(failure_samples=[{"op": "write", "errno": 28}]))
+    _fail_with_job(repos, bid, 2, legacy=True, summary=_v2(failure_samples=[{"op": "write", "errno": 28}]))
     d = _view(client, bid, view="reasons")["failed_detail"]
     assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"], d["capped"], d["cap"]) == (3, 2, 2, True, 2)
+    assert (d["legacy_total"], d["legacy_scanned"]) == (3, 2)
     assert d["errnos"] == {"28": 2}                                                      # 최신 seq(#2·#1)만 읽었다
+
+
+def test_reasons_evidence_rows_have_no_cap(client, monkeypatch):
+    # 근거가 남은 항목은 상한 없이 전부 센다(BACKLOG 「사유 요약의 실패 근거 상한」 -- 5만 항목이 대부분 실패해도 표본이 아니다)
+    _admin(client)
+    repos = client.app.state.repos
+    monkeypatch.setattr(batch_reasons, "FAILED_DETAIL_CAP", 2)
+    bid = _scan_batch(repos, [f"t{i}" for i in range(5)])
+    for seq in range(5):
+        _fail_with_job(repos, bid, seq, summary=_v2(failure_samples=[{"op": "write", "errno": 28 if seq else 5}]))
+    d = _view(client, bid, view="reasons")["failed_detail"]
+    assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"], d["capped"]) == (5, 5, 5, False)
+    assert (d["legacy_total"], d["legacy_scanned"]) == (0, 0)
+    assert d["errnos"] == {"28": 4, "5": 1}
+
+
+def test_reasons_mixes_evidence_rows_with_capped_legacy_rows(client, monkeypatch):
+    # 업그레이드 뒤 한동안: 새 항목(근거)은 전부, 옛 항목은 최신 cap 개 -- 둘이 한 집계에 섞인다
+    _admin(client)
+    repos = client.app.state.repos
+    monkeypatch.setattr(batch_reasons, "FAILED_DETAIL_CAP", 2)
+    bid = _scan_batch(repos, [f"t{i}" for i in range(7)])
+    for seq in (0, 1, 2):                                                                # 옛 항목 셋(#0 은 상한 밖)
+        _fail_with_job(repos, bid, seq, legacy=True, summary=_v2(failure_samples=[{"op": "read", "errno": 5}]))
+    for seq in (3, 4, 5):                                                                # 새 항목 셋(근거)
+        _fail_with_job(repos, bid, seq, tool="nsync", summary=_v2(failure_samples=[{"op": "write", "errno": 28}]))
+    repos.batches.set_item_status(bid, 6, "Failed", reason_code="materialize_failed")   # 잡 없음(표지) -- 분모 밖
+    d = _view(client, bid, view="reasons")["failed_detail"]
+    assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"]) == (6, 5, 5)
+    assert (d["legacy_total"], d["legacy_scanned"], d["capped"]) == (3, 2, True)
+    assert d["errnos"] == {"28": 3, "5": 2} and d["tools"] == {"nsync": 3, "dsync": 2}
 
 
 def test_reasons_detail_keys_fold_past_the_cap(monkeypatch):
     monkeypatch.setattr(batch_reasons, "DETAIL_KEY_CAP", 3)
     rows = [{"seq": i, "tool": "dsync", "result_summary": json.dumps(_v2(failure_samples=[{"op": "write", "errno": e}]))}
             for i, e in enumerate((1, 1, 1, 2, 2, 3, 4))]
-    d = batch_reasons.failed_detail(rows, jobs_total=7)
+    d = batch_reasons.failed_detail(rows, legacy_total=7)
     assert d["errnos"] == {"1": 3, "2": 2, "other": 2}                                   # 상위 2 + 나머지 합
 
 
@@ -355,7 +421,7 @@ def test_reasons_folded_other_counts_jobs_not_keys(monkeypatch):
     many = lambda *es: [{"op": "op" + chr(96 + e), "errno": e} for e in es]  # noqa: E731 -- 연산 이름은 소문자만(_OP_RE)
     rows = [{"seq": i, "tool": "dsync", "result_summary": json.dumps(_v2(failure_samples=s))}
             for i, s in enumerate((many(1, 2), many(1, 2), many(1, 3, 4, 5), many(6, 7, 8)))]
-    d = batch_reasons.failed_detail(rows, jobs_total=4)
+    d = batch_reasons.failed_detail(rows, legacy_total=4)
     assert d["jobs_read"] == 4
     assert d["errnos"] == {"1": 3, "2": 2, "other": 2}                                   # 접힌 3·4·5 를 가진 #2 와 6·7·8 의 #3
     assert d["ops"] == {"opa": 3, "opb": 2, "other": 2}
@@ -364,21 +430,26 @@ def test_reasons_folded_other_counts_jobs_not_keys(monkeypatch):
     rows = [{"seq": i, "tool": "dsync", "result_summary": json.dumps(_v2(failure_samples=[
         {"op": o, "errno": None} for o in ops]))}
         for i, ops in enumerate((["other", "a"], ["other", "zz"], ["other", "a"], ["b"], ["a"]))]
-    d = batch_reasons.failed_detail(rows, jobs_total=5)
+    d = batch_reasons.failed_detail(rows, legacy_total=5)
     assert d["ops"] == {"a": 3, "other": 4}             # other 키 #0·#1·#2 + 접힌 zz·b 의 #1·#3 -- #1 은 한 번(더하면 5)
 
 
-def test_reasons_never_read_the_preview_summary_as_failure_evidence(client):
+@pytest.mark.parametrize("legacy", [False, True], ids=["evidence", "legacy"])
+def test_reasons_never_read_the_preview_summary_as_failure_evidence(client, legacy):
     # preview_summary 는 **성공한** 미리보기의 dry-run 사본이다(set_preview) -- 미리보기를 통과하고 실행 전(exec_preflight·제출)에
     # 실패한 잡은 result_summary 가 없고 preview_summary 만 있다. 그것을 실패 근거로 세면 지어낸 근거다(batch_reasons docstring).
+    # 근거는 미리보기 사본이 이미 있는 채로 Failed 가 될 때 남긴다(실제 순서).
     _admin(client)
     repos = client.app.state.repos
     bid = _scan_batch(repos, ["a", "b"])
-    jid = _fail_with_job(repos, bid, 0, raw=None, reason="execution_failed")
+    jid = _add_job(repos, _child(repos, bid, 0), 0, raw=None)
     repos.data_jobs.set_preview(jid, fingerprint="f", expires_at="2999-01-01T00:00:00Z", artifact_uri=None,
                                 summary=_v2(dryrun=True, failure_samples=[{"op": "write", "errno": 28}],
                                             abort={"op": "write", "errnos": [28], "site": "x"}))
-    _fail_with_job(repos, bid, 1, summary=_v2(failure_samples=[{"op": "read", "errno": 5}]))
+    repos.batches.set_item_status(bid, 0, "Failed", reason_code="execution_failed")
+    if legacy:
+        _forget_evidence(repos, bid, 0)
+    _fail_with_job(repos, bid, 1, legacy=legacy, summary=_v2(failure_samples=[{"op": "read", "errno": 5}]))
     d = _view(client, bid, view="reasons")["failed_detail"]
     assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"]) == (2, 2, 1)             # #0 은 읽지 못함 = 모름
     assert d["errnos"] == {"5": 1} and d["ops"] == {"read": 1}                           # dry-run 의 28·write 는 없다
