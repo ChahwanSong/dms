@@ -207,6 +207,34 @@ def test_failed_without_a_job_or_request_stores_the_no_job_marker(db):
     assert (d["jobs_total"], d["legacy_total"]) == (0, 0)                                # 잡 없음 = 분모 밖, 옛 항목도 아님
 
 
+@pytest.mark.parametrize("bound", [True, False], ids=["request_changed", "null_request_bound"])
+def test_failed_cas_loses_when_the_item_was_rebound_between_evidence_read_and_update(db, monkeypatch, bound):
+    # request_id 가드(리뷰 지적 bl1209-batch-nit-1): 근거를 읽은 뒤 UPDATE 전에 항목이 다른 자식에 묶이면(Materialized(r1) →
+    # 종단 → Queued → Materialized(r2)) 옛 자식 r1 의 잡에서 접은 근거·Failed·실패 수를 r2 를 가리키는 항목에 쓰지 않는다.
+    # 두 갈래 -- 요청 = :rid, 비정상 행의 요청 IS NULL -- 모두 CAS 에 진다. 가드를 빼면 이 시험이 빨간불이다.
+    repos = Repositories(db)
+    bid = _batch(repos)
+    r1 = _child(repos, bid, 0, summary=W28)
+    if not bound:
+        db.execute("UPDATE batch_items SET request_id = NULL WHERE batch_id = :b AND seq = 0", {"b": bid})
+    r2 = repos.requests.create(operation="scan", requester_id="admin", actor="admin", resource_key=f"k-{bid}-0b",
+                               payload={}, priority="mid", batch_id=bid)
+    real = batches_module.BatchesRepository._failure_evidence_text
+
+    def rebinding(self, request_id):
+        text = real(self, request_id)                                                    # 옛 자식(또는 NULL)의 근거
+        self._db.execute("UPDATE batch_items SET request_id = :r WHERE batch_id = :b AND seq = 0", {"r": r2, "b": bid})
+        return text
+
+    monkeypatch.setattr(batches_module.BatchesRepository, "_failure_evidence_text", rebinding)
+    assert record_item_terminal(repos, bid, 0, r1, RequestState.FAILED.value, reason_code="destination_full") is False
+    item = repos.db.query_one(
+        "SELECT status, request_id, reason_code, failure_evidence FROM batch_items WHERE batch_id = :b AND seq = 0",
+        {"b": bid})
+    assert dict(item) == {"status": "Materialized", "request_id": r2, "reason_code": None, "failure_evidence": None}
+    assert repos.batches.get(bid)["failed_count"] == 0
+
+
 def test_finish_does_not_touch_an_item_that_is_not_materialized(db):
     repos = Repositories(db)
     bid = _batch(repos)
