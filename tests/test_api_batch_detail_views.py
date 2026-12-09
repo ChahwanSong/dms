@@ -1,9 +1,12 @@
-"""배치 상세 조회 방식(GET /api/admin/batches/{id}?view=summary|items|payloads|all, 2026-11-16 -- 큰 배치 상세가 폴링마다 전 항목
-상세 조인·수 MB 응답을 내던 것을 쪼갰다)과 항목 검색(q -- 경로·PV 이름, batch_item_search)의 계약."""
+"""배치 상세 조회 방식(GET /api/admin/batches/{id}?view=summary|items|payloads|reasons|all, 2026-11-16 -- 큰 배치 상세가 폴링마다 전
+항목 상세 조인·수 MB 응답을 내던 것을 쪼갰다)과 항목 검색(q -- 경로·PV 이름, batch_item_search)의 계약. reasons(2026-12-09)는 실패·
+거부·취소 사유 요약(batch_reasons), items 의 reason 은 그 막대를 누른 거르기다."""
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
-from dms import batch_item_search
+from dms import batch_item_search, batch_reasons
 from dms.api.app import create_app
 
 from test_k8s_submit import _k8s_settings, _login, world  # noqa: F401 -- world 는 픽스처(k8s 실데이터 동기화)
@@ -91,7 +94,7 @@ def test_items_pages_cover_the_whole_list_in_seq_order(client):
     while True:
         p = _view(client, bid, view="items", offset=offset, limit=100)
         assert p["total"] == 226 and p["offset"] == offset and p["limit"] == 100
-        assert p["filters"] == {"q": None, "status": None}
+        assert p["filters"] == {"q": None, "status": None, "reason": None}
         if not p["items"]:
             break
         got += [it["seq"] for it in p["items"]]
@@ -118,6 +121,7 @@ def test_items_limit_is_clamped_and_bad_values_are_422(client):
     assert client.get(f"/api/admin/batches/{bid}", params={"view": "items", "offset": -1}).status_code == 422
     assert client.get(f"/api/admin/batches/{bid}", params={"view": "bogus"}).status_code == 422
     assert client.get(f"/api/admin/batches/{bid}", params={"view": "items", "q": "x" * 513}).status_code == 422
+    assert client.get(f"/api/admin/batches/{bid}", params={"view": "items", "reason": "x" * 513}).status_code == 422
     assert client.get("/api/admin/batches/nope", params={"view": "items"}).status_code == 404
 
 
@@ -129,7 +133,7 @@ def test_items_status_filter_is_exact_and_unknown_is_empty(client):
     repos.batches.set_item_status(bid, 3, "Failed", reason_code="x")
     p = _view(client, bid, view="items", status="Failed")
     assert [it["seq"] for it in p["items"]] == [1, 3] and p["total"] == 2
-    assert p["filters"] == {"q": None, "status": "Failed"}
+    assert p["filters"] == {"q": None, "status": "Failed", "reason": None}
     none = _view(client, bid, view="items", status="Nope")
     assert none["items"] == [] and none["total"] == 0                              # 0 = 결과 없음(정상값)
     assert _view(client, bid, view="items", status="")["total"] == 4             # 빈 값 = 거르지 않음
@@ -149,7 +153,7 @@ def test_items_search_tokens_and_case_insensitive_on_paths(client):
     assert seqs(q="   ") == [0, 1, 2, 3]                                            # 토큰 없음 = 거르지 않음
     p = _view(client, bid, view="items", q="alpha", status="Queued", limit=1)
     assert p["total"] == 2 and [it["seq"] for it in p["items"]] == [0]
-    assert p["filters"] == {"q": "alpha", "status": "Queued"}
+    assert p["filters"] == {"q": "alpha", "status": "Queued", "reason": None}
 
 
 def test_items_search_never_matches_a_broken_payload_and_only_that_page_fails(db, settings):
@@ -193,10 +197,174 @@ def test_detail_views_are_readable_with_the_shared_token(client):
     # 읽기라 require_admin(다른 관리 GET 과 같다) -- 공유 토큰 조회는 지금도 된다(변경 라우트가 아니다).
     repos = client.app.state.repos
     bid = _scan_batch(repos, ["a"])
-    for view in ("summary", "items", "payloads", "all"):
+    for view in ("summary", "items", "payloads", "reasons", "all"):
         r = client.get(f"/api/admin/batches/{bid}", params={"view": view},
                        headers={"Authorization": "Bearer tok-shared"})
         assert r.status_code == 200, (view, r.text)
+
+
+# --- 사유 요약(view=reasons, 2026-12-09) · 사유 거르기(view=items&reason=) ---
+
+def _fail_with_job(repos, bid, seq, *, summary=None, raw=None, tool="dsync", reason="tool_aborted"):
+    """항목 seq 를 자식 요청·잡이 있는 Failed 로 -- 최신 잡의 result_summary 는 summary(dict → JSON) 또는 raw(원문 그대로)."""
+    rid = repos.requests.create(operation="scan", requester_id="admin", actor="admin", resource_key=f"k-{bid}-{seq}",
+                                payload={}, priority="mid", batch_id=bid)
+    repos.batches.set_item_materialized(bid, seq, rid)
+    plan = repos.data_jobs.create_plan(rid, actor="planner")
+    jid = repos.data_jobs.create_job(rid, plan, operation="scan", priority="mid", storage_name="s1", target=f"t{seq}",
+                                     options={}, tool=tool, worker_pool={}, precondition={}, actor="planner")
+    text = json.dumps(summary) if summary is not None else raw
+    repos.batches._db.execute("UPDATE data_jobs SET result_summary = :s WHERE job_id = :j", {"s": text, "j": jid})
+    repos.batches.set_item_status(bid, seq, "Failed", reason_code=reason)
+    return jid
+
+
+def _v2(**detail):
+    return {"returncode": 1, "files": None, "bytes": None, "detail_version": 2, "tool": "dsync", "dryrun": False, **detail}
+
+
+def test_reasons_on_an_empty_batch_is_all_zero_not_unknown(client):
+    _admin(client)
+    repos = client.app.state.repos
+    bid = _scan_batch(repos, ["a"])
+    repos.batches.delete_item(bid, 0, only_queued=False)
+    r = _view(client, bid, view="reasons")
+    assert r["item_total"] == 0 and r["groups"] == [] and r["groups_omitted"] == {}
+    assert r["status_counts"] == {s: 0 for s in ("Queued", "Materialized", "Succeeded", "Failed", "Rejected",
+                                                 "Cancelled")}
+    d = r["failed_detail"]
+    # 0 은 정상값(실패 항목이 없다) -- null(모름)이 아니다
+    assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"], d["aborted"]) == (0, 0, 0, 0)
+    assert d["errnos"] == {} and d["ops"] == {} and d["tools"] == {} and d["abort_ops"] == {}
+    assert d["capped"] is False and d["cap"] == batch_reasons.FAILED_DETAIL_CAP
+    assert client.get("/api/admin/batches/nope", params={"view": "reasons"}).status_code == 404
+
+
+def test_reasons_groups_by_status_then_count_with_smallest_seqs(client):
+    _admin(client)
+    repos = client.app.state.repos
+    bid = _scan_batch(repos, [f"t{i}" for i in range(14)])
+    for seq in (9, 2, 4, 6, 8, 11, 13):
+        repos.batches.set_item_status(bid, seq, "Failed", reason_code="destination_full")
+    repos.batches.set_item_status(bid, 3, "Failed", reason_code="tool_aborted")
+    repos.batches.set_item_status(bid, 5, "Failed", reason_code=None)              # 사유 기록 없음 = 자기 그룹(null)
+    repos.batches.set_item_status(bid, 7, "Rejected", reason_code="pv_moved")
+    repos.batches.set_item_status(bid, 10, "Cancelled", reason_code="cancelled_by_batch")
+    repos.batches.set_item_status(bid, 12, "Succeeded")
+    r = _view(client, bid, view="reasons")
+    assert r["item_total"] == 14
+    assert r["status_counts"] == {"Queued": 2, "Materialized": 0, "Succeeded": 1, "Failed": 9, "Rejected": 1,
+                                  "Cancelled": 1}
+    assert r["groups"] == [
+        {"status": "Failed", "reason_code": "destination_full", "count": 7, "seqs": [2, 4, 6, 8, 9]},  # 작은 seq 5개
+        {"status": "Failed", "reason_code": "tool_aborted", "count": 1, "seqs": [3]},
+        {"status": "Failed", "reason_code": None, "count": 1, "seqs": [5]},                            # 같은 수면 없음이 끝
+        {"status": "Rejected", "reason_code": "pv_moved", "count": 1, "seqs": [7]},
+        {"status": "Cancelled", "reason_code": "cancelled_by_batch", "count": 1, "seqs": [10]},
+    ]
+    assert "t2" not in json.dumps(r)                                                   # 경로는 싣지 않는다(집계만)
+
+
+def test_reasons_group_cap_reports_what_was_left_out(client, monkeypatch):
+    _admin(client)
+    repos = client.app.state.repos
+    monkeypatch.setattr(batch_reasons, "GROUP_CAP", 2)
+    bid = _scan_batch(repos, [f"t{i}" for i in range(6)])
+    for seq, code in ((0, "a"), (1, "a"), (2, "a"), (3, "b"), (4, "b"), (5, "c:detail")):
+        repos.batches.set_item_status(bid, seq, "Failed", reason_code=code)
+    r = _view(client, bid, view="reasons")
+    assert [(g["reason_code"], g["count"]) for g in r["groups"]] == [("a", 3), ("b", 2)]
+    assert r["groups_omitted"] == {"Failed": {"groups": 1, "count": 1}} and r["group_cap"] == 2
+
+
+def test_reasons_failed_detail_reads_the_latest_job_summary_once_per_job(client):
+    _admin(client)
+    repos = client.app.state.repos
+    bid = _scan_batch(repos, [f"t{i}" for i in range(9)])
+    # #0: 같은 errno 28 을 두 번 + abort 키(새 러너) -- 잡 하나는 errno 28 을 한 번만 센다(abort.errnos 와 합쳐도)
+    _fail_with_job(repos, bid, 0, reason="destination_full", summary=_v2(
+        aborted=True, abort={"op": "write", "errnos": [28, 5], "site": "mfu_io.c:1055"},
+        failure_samples=[{"op": "write", "path": "/secret/a", "errno": 28},
+                         {"op": "write", "path": "/secret/b", "errno": 28},
+                         {"op": "mkdir", "path": "/secret/c", "errno": None}]))
+    # #1: 지금 러너(abort 키 없음) -- aborted 만, abort_ops 에는 없다
+    _fail_with_job(repos, bid, 1, summary=_v2(aborted=True, failure_samples=[{"op": "read", "path": "x", "errno": 5}]))
+    # #2: 이상한 모양 -- 이름이 아닌 op·bool/0/큰 errno·dict 아닌 표본·모르는 abort.op 는 세지 않거나 unknown
+    _fail_with_job(repos, bid, 2, tool="Weird Tool", summary=_v2(
+        abort={"op": "explode", "errnos": "28"},
+        failure_samples=[{"op": "DROP TABLE", "errno": True}, {"op": 7, "errno": 0}, "nope", {"errno": 99999}]))
+    _fail_with_job(repos, bid, 3, raw="{broken")                                       # 깨진 JSON = 모름
+    _fail_with_job(repos, bid, 4, summary={"returncode": 1, "files": None, "bytes": None})   # 옛 3키 = 모름
+    _fail_with_job(repos, bid, 5, raw="[1, 2]")                                        # dict 아님 = 모름
+    _fail_with_job(repos, bid, 6, summary=_v2(detail_version=True))                    # bool 은 2 가 아니다
+    _fail_with_job(repos, bid, 7, raw=None, tool="nsync")                              # 요약 없음 = 모름
+    repos.batches.set_item_status(bid, 8, "Failed", reason_code="materialize_failed")  # 자식 잡 없음 = 분모 밖
+    d = _view(client, bid, view="reasons")["failed_detail"]
+    assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"]) == (8, 8, 3)
+    assert d["aborted"] == 3                                                            # #0·#1(aborted) + #2(abort 키)
+    assert d["abort_ops"] == {"write": 1, "unknown": 1}
+    assert d["errnos"] == {"5": 2, "28": 1}
+    assert d["ops"] == {"mkdir": 1, "read": 1, "unknown": 1, "write": 1}
+    assert d["tools"] == {"dsync": 6, "nsync": 1, "unknown": 1}
+    assert d["capped"] is False
+    assert "secret" not in json.dumps(d)                                                # 경로 없음
+
+
+def test_reasons_failed_detail_uses_the_newest_job_of_a_request(client):
+    _admin(client)
+    repos = client.app.state.repos
+    bid = _scan_batch(repos, ["a"])
+    old = _fail_with_job(repos, bid, 0, summary=_v2(failure_samples=[{"op": "read", "errno": 5}]))
+    rid = repos.batches.get_item(bid, 0)["request_id"]
+    plan = repos.data_jobs.create_plan(rid, actor="planner")
+    new = repos.data_jobs.create_job(rid, plan, operation="scan", priority="mid", storage_name="s1", target="a",
+                                     options={}, tool="dsync", worker_pool={}, precondition={}, actor="planner")
+    db = repos.batches._db
+    db.execute("UPDATE data_jobs SET created_at = '2000-01-01T00:00:00Z' WHERE job_id = :j", {"j": old})
+    db.execute("UPDATE data_jobs SET result_summary = :s WHERE job_id = :j",
+               {"s": json.dumps(_v2(failure_samples=[{"op": "write", "errno": 28}])), "j": new})
+    d = _view(client, bid, view="reasons")["failed_detail"]
+    assert d["jobs_total"] == 1 and d["errnos"] == {"28": 1} and d["ops"] == {"write": 1}
+
+
+def test_reasons_failed_detail_cap_reads_the_newest_seqs_and_says_so(client, monkeypatch):
+    _admin(client)
+    repos = client.app.state.repos
+    monkeypatch.setattr(batch_reasons, "FAILED_DETAIL_CAP", 2)
+    bid = _scan_batch(repos, ["a", "b", "c"])
+    _fail_with_job(repos, bid, 0, summary=_v2(failure_samples=[{"op": "read", "errno": 5}]))
+    _fail_with_job(repos, bid, 1, summary=_v2(failure_samples=[{"op": "write", "errno": 28}]))
+    _fail_with_job(repos, bid, 2, summary=_v2(failure_samples=[{"op": "write", "errno": 28}]))
+    d = _view(client, bid, view="reasons")["failed_detail"]
+    assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"], d["capped"], d["cap"]) == (3, 2, 2, True, 2)
+    assert d["errnos"] == {"28": 2}                                                      # 최신 seq(#2·#1)만 읽었다
+
+
+def test_reasons_detail_keys_fold_past_the_cap(monkeypatch):
+    monkeypatch.setattr(batch_reasons, "DETAIL_KEY_CAP", 3)
+    rows = [{"seq": i, "tool": "dsync", "result_summary": json.dumps(_v2(failure_samples=[{"op": "write", "errno": e}]))}
+            for i, e in enumerate((1, 1, 1, 2, 2, 3, 4))]
+    d = batch_reasons.failed_detail(rows, jobs_total=7)
+    assert d["errnos"] == {"1": 3, "2": 2, "other": 2}                                   # 상위 2 + 나머지 합
+
+
+def test_items_reason_filter_is_exact_and_dash_means_no_reason(client):
+    _admin(client)
+    repos = client.app.state.repos
+    bid = _scan_batch(repos, ["a", "b", "c", "d", "e"])
+    repos.batches.set_item_status(bid, 0, "Failed", reason_code="destination_full")
+    repos.batches.set_item_status(bid, 1, "Failed", reason_code="destination_full:x")
+    repos.batches.set_item_status(bid, 2, "Failed", reason_code=None)
+    repos.batches.set_item_status(bid, 3, "Rejected", reason_code="destination_full")
+    seqs = lambda **kw: [it["seq"] for it in _view(client, bid, view="items", **kw)["items"]]  # noqa: E731
+    assert seqs(reason="destination_full") == [0, 3]                                     # 접두가 아니라 정확 일치
+    assert seqs(reason="destination_full", status="Failed") == [0]                       # 상태와 AND
+    assert seqs(reason=batch_reasons.REASON_NONE, status="Failed") == [2]                # 「-」 = 사유 기록 없음
+    assert seqs(reason="-") == [2, 4]                                                    # Queued(#4)도 사유가 없다
+    assert seqs(reason="") == [0, 1, 2, 3, 4]                                           # 빈 값 = 거르지 않음
+    assert seqs(reason="destination_full", q="d") == [3]                                 # 검색과도 AND
+    p = _view(client, bid, view="items", reason="nope")
+    assert p["total"] == 0 and p["filters"] == {"q": None, "status": None, "reason": "nope"}
 
 
 # --- PV 이름 검색(k8s -- 사용량 검색과 같은 판정: 지금 인벤토리의 가장 깊은 PV 루트의 PVC 이름) ---

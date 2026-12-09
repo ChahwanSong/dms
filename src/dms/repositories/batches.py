@@ -1,4 +1,5 @@
 import uuid
+from .. import batch_reasons
 from ..db import Database, dump_json, load_json, utc_now_iso
 from ..domain import SKIP_PREVIEW_OPERATIONS, TERMINAL_REQUEST_STATES, confirm_gated
 from ..skip_preview import SKIP_PREVIEW_ACTOR
@@ -293,13 +294,59 @@ class BatchesRepository:
         return rows
 
     def list_item_heads(self, batch_id):
-        """전 항목의 [{"seq", "payload", "status"}] -- 상세 쪽 조회(view=items)의 거르기(검색·상태) 단계용 가벼운 읽기. 상세
-        조인(list_items_detail)을 돌지 않는다. 깨진 payload JSON 은 None(_payload_or_none -- 그 항목은 어떤 검색어에도
+        """전 항목의 [{"seq", "payload", "status", "reason_code"}] -- 상세 쪽 조회(view=items)의 거르기(검색·상태·사유) 단계용 가벼운
+        읽기. 상세 조인(list_items_detail)을 돌지 않는다. 깨진 payload JSON 은 None(_payload_or_none -- 그 항목은 어떤 검색어에도
         걸리지 않고, 다른 쪽·검색은 산다). 응답 행으로 그대로 내보내지 않는다 -- 행의 payload 는 list_items·
-        list_items_detail 이 지금처럼 읽는다(지어낸 None 을 화면에 넘기지 않는다)."""
+        list_items_detail 이 지금처럼 읽는다(지어낸 None 을 화면에 넘기지 않는다). reason_code(2026-12-09)는 사유 요약의 막대를
+        누르면 걸리는 ?reason= 거르기(batch_reasons.reason_matches)의 재료다."""
         rows = self._db.query(
-            "SELECT seq, payload, status FROM batch_items WHERE batch_id = :b ORDER BY seq", {"b": batch_id})
-        return [{"seq": r["seq"], "payload": _payload_or_none(r["payload"]), "status": r["status"]} for r in rows]
+            "SELECT seq, payload, status, reason_code FROM batch_items WHERE batch_id = :b ORDER BY seq", {"b": batch_id})
+        return [{"seq": r["seq"], "payload": _payload_or_none(r["payload"]), "status": r["status"],
+                 "reason_code": r["reason_code"]} for r in rows]
+
+    def reason_overview(self, batch_id) -> dict:
+        """배치 사유 요약(GET /api/admin/batches/{id}?view=reasons, 2026-12-09 -- batch_reasons 모듈 docstring)의 읽기. 질의 넷:
+          ① 상태·사유 집계  GROUP BY (status, reason_code) -- batch_id 는 idx_batch_items_status(batch_id, status)로 좁힌다
+          ② 그룹별 seq 표본  실패·거부·취소 항목에 ROW_NUMBER() OVER (PARTITION BY status, reason_code ORDER BY seq) ≤ 5 -- 그룹마다
+                            LIMIT 질의를 따로 돌지 않는다(그룹이 상태당 50개면 150번 -- 큰 배치에서 그룹마다 상태 행을 다시 훑는다).
+                            창 함수는 sqlite ≥ 3.25 와 PostgreSQL 둘 다 있다(data_jobs.scan_target_heads 의 COUNT(*) OVER 와 같다)
+          ③ 실패 근거 분모  자식 잡이 있는 Failed 항목 수(EXISTS -- idx_data_jobs_request)
+          ④ 실패 근거 행    요청이 있는 Failed 항목을 최신 seq 부터 FAILED_DETAIL_CAP 개 **먼저** 자르고(PK (batch_id, seq) 역순 --
+                            안쪽 LIMIT), 그 항목들의 최신 잡(list_items_detail 과 같은 「최신 잡 하나」 -- created_at DESC, job_id
+                            DESC)의 result_summary·tool 을 잇는다. 자르기 전에 잇으면 PostgreSQL 이 실패 항목 전부(최대 50000)의 잡
+                            서브쿼리를 돈 뒤에야 정렬·LIMIT 한다(PG 17 EXPLAIN 실측 -- 10초 폴링마다). 최신 잡 id 는 스칼라 서브쿼리로
+                            고르고 PK 로 잇는다(열마다 서브쿼리를 두 번 돌지 않는다 -- sqlite 엔 LATERAL 이 없다). 요청은 있는데 잡이
+                            없는 항목(드물다)이 잘린 범위에 있으면 그만큼 덜 읽는다 -- capped 는 「분모 ③ > 실제로 읽은 수」라 그대로 말한다
+        한 트랜잭션으로 묶지 않는다(읽기 전용 폴링 -- 진행 중 배치는 질의 사이에 수가 한 틱 움직일 수 있고 다음 폴링이 맞춘다).
+        응답에 경로 문자열은 없다(payload·failure_samples[].path 를 읽지 않는다)."""
+        counts = self._db.query(
+            "SELECT status, reason_code, COUNT(*) AS n FROM batch_items WHERE batch_id = :b GROUP BY status, reason_code",
+            {"b": batch_id})
+        names = {f"s{i}": s for i, s in enumerate(batch_reasons.REASON_STATUSES)}
+        in_list = ", ".join(":" + k for k in names)
+        samples = self._db.query(
+            f"""SELECT status, reason_code, seq FROM (
+                    SELECT status, reason_code, seq,
+                           ROW_NUMBER() OVER (PARTITION BY status, reason_code ORDER BY seq) AS rn
+                      FROM batch_items WHERE batch_id = :b AND status IN ({in_list})) t
+                 WHERE rn <= :k ORDER BY seq""",
+            {"b": batch_id, "k": batch_reasons.SAMPLE_SEQS, **names})
+        out = batch_reasons.groups_of(counts, samples, statuses_known=_ITEM_STATUSES)
+        total = self._db.query_one(
+            """SELECT COUNT(*) AS n FROM batch_items bi
+                WHERE bi.batch_id = :b AND bi.status = 'Failed'
+                  AND EXISTS (SELECT 1 FROM data_jobs d WHERE d.request_id = bi.request_id)""", {"b": batch_id})
+        rows = self._db.query(
+            """SELECT bi.seq, d.result_summary, d.tool
+                 FROM (SELECT seq, request_id FROM batch_items
+                        WHERE batch_id = :b AND status = 'Failed' AND request_id IS NOT NULL
+                        ORDER BY seq DESC LIMIT :cap) bi
+                 JOIN data_jobs d ON d.job_id = (SELECT d2.job_id FROM data_jobs d2
+                                                  WHERE d2.request_id = bi.request_id
+                                                  ORDER BY d2.created_at DESC, d2.job_id DESC LIMIT 1)
+                ORDER BY bi.seq DESC""", {"b": batch_id, "cap": batch_reasons.FAILED_DETAIL_CAP})
+        out["failed_detail"] = batch_reasons.failed_detail(rows, jobs_total=0 if total is None else int(total["n"]))
+        return out
 
     def list_summaries(self, batch_ids, *, cap: int, with_scans: bool = True) -> dict:
         """작업 목록(GET /api/user/requests, 관리자 응답)의 배치 자식 행에 붙이는 배치 요약 -- {batch_id: 요약}.

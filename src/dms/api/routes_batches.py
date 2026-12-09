@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, StrictBool
 from ..batch_csv import MAX_CSV_BYTES, export_items_csv, parse_items_csv, template_csv
 from ..batch_item_search import matching_heads
+from ..batch_reasons import reason_matches
 from ..batch_orchestrator import auto_confirm_hold, direct_tool_counts, preview_files
 from ..batch_scheduler import is_destructive
 from ..batch_cancel import mark_cancel_reached, record_item_terminal, settle_child
@@ -529,7 +530,7 @@ def export_batch_items_csv(batch_id: str, request: Request, identity: Identity =
 
 # 상세 조회 방식(2026-11-16 -- 큰 배치에서 폴링마다 전 항목 상세 조인·수 MB 비압축 응답을 내던 것을 쪼갰다). 밖의 값은 pydantic
 # pattern 422(http_422 일반 문구 -- 새 사유 코드 없음). 이름·모양은 dms-ssc 라인과 같다(골라서 cherry-pick).
-_DETAIL_VIEW = "^(summary|items|payloads|all)$"
+_DETAIL_VIEW = "^(summary|items|payloads|reasons|all)$"
 # view=items 한 쪽 크기: 기본은 화면의 쪽 크기, 1–500 으로 접는다(거부하지 않는다 -- 상한은 상세 조인 한 번의 크기다).
 _ITEM_PAGE_DEFAULT = 100
 _ITEM_PAGE_MAX = 500
@@ -564,6 +565,7 @@ def get_batch(batch_id: str, request: Request,
               limit: "int | None" = Query(None),
               q: "str | None" = Query(None, max_length=512),
               status: "str | None" = Query(None, max_length=64),
+              reason: "str | None" = Query(None, max_length=512),
               identity: Identity = Depends(require_admin)):
     """배치 상세. view 로 무게를 고른다(2026-11-16 사용자 보고 「항목이 수백 개를 넘으면 느려지고 응답 없음」 -- 전 항목 상세 조인
     (항목당 잡 서브쿼리 5개)을 2.5초마다 받아 전 행을 다시 그리던 것이 원인이었다):
@@ -580,13 +582,20 @@ def get_batch(batch_id: str, request: Request,
                 0 은 정상값). direct_tools 는 options.direct 가 명시 true 일 때만 {tools_known, nsync, undecided}, 아니면
                 null(포탈 directNote 의 첫 판정과 같다). schedule = 배치 스케줄 요약 | null(_with_schedules -- 상세 머리의
                 스케줄 배지·취소 창의 「스케줄도 끄기」·삭제 창의 「스케줄도 함께 삭제」 재료).
-      items     {total, offset, limit, items, filters:{q, status}}: 가벼운 읽기(list_item_heads)로 거르고(status = 항목 상태
-                정확 일치 -- 모르는 값이면 빈 결과, q = batch_item_search 의 경로·PV 이름 검색) 센 뒤 seq 순 [offset,
+      items     {total, offset, limit, items, filters:{q, status, reason}}: 가벼운 읽기(list_item_heads)로 거르고(status = 항목
+                상태 정확 일치 -- 모르는 값이면 빈 결과, reason(2026-12-09) = 항목 reason_code 정확 일치이고 「-」는 사유 기록 없음
+                (batch_reasons.REASON_NONE -- 사유 요약 막대의 클릭), q = batch_item_search 의 경로·PV 이름 검색 -- 셋은 AND) 센 뒤
+                seq 순 [offset,
                 offset+limit) 를 잘라 **그 쪽의 seq 만** 상세 조인(list_items_detail(seqs) -- 행 모양은 전체 조회와 같다).
                 total = 거른 뒤의 수(0 = 결과 없음 -- 정상값). limit 은 1–500 으로 접는다(없으면 100), offset ≥ 0(음수 422),
                 범위 밖 offset 은 빈 쪽(total 은 그대로 -- 화면이 마지막 쪽으로 당긴다). filters 는 받은 값의 메아리다(dms-k8s
                 -- 새 포탈이 view 를 무시하는 옛 파드의 전체 응답을 알아채는 표지). 쪽 행의 payload 는 지금처럼 읽는다 -- 깨진
                 JSON 항목이 든 쪽만 view 없음과 같이 실패하고(행 payload 를 지어내지 않는다), 요약·다른 쪽·검색은 산다.
+      reasons   (2026-12-09 -- 사유 요약 카드) {item_total, status_counts(summary 와 같은 뜻), groups:[{status, reason_code, count,
+                seqs}](실패·거부·취소 순 → 수 내림차순, 상태당 50 그룹 -- 넘친 것은 groups_omitted{상태: {groups, count}}),
+                group_cap, failed_detail{jobs_total, jobs_scanned, jobs_read, aborted, abort_ops, errnos, ops, tools, capped, cap}}
+                -- BatchesRepository.reason_overview + batch_reasons. 집계만 싣는다(경로 없음). 깨진 summary 는 모름으로 접어
+                500 이 되지 않는다.
       payloads  {items: [{seq, payload, status}]} 전 항목(상세 조인 없음) -- 「현재 항목 CSV」·rm 항목 추가의 겹침 즉답이 창을
                 열 때 1회. 행 payload 라 list_items 그대로 읽는다(깨진 JSON 이면 view 없음과 같이 실패 -- CSV 왕복에 None 을
                 섞지 않는다).
@@ -608,11 +617,16 @@ def get_batch(batch_id: str, request: Request,
         heads = repo.list_item_heads(batch_id)
         if status is not None and status != "":
             heads = [h for h in heads if h["status"] == status]
+        if reason is not None and reason != "":
+            heads = [h for h in heads if reason_matches(h["reason_code"], reason)]
         hits = matching_heads(repos, heads, q)
         page = [h["seq"] for h in hits[offset:offset + size]]
+        # filters.reason 은 새 포탈이 「이 파드가 사유 거르기를 안다」를 알아채는 표지이기도 하다(batchView.pageOf).
         return {"total": len(hits), "offset": offset, "limit": size,
                 "items": repo.list_items_detail(batch_id, seqs=page),
-                "filters": {"q": q, "status": status}}
+                "filters": {"q": q, "status": status, "reason": reason}}
+    if view == "reasons":
+        return repo.reason_overview(batch_id)
     if view == "payloads":
         return {"items": [{"seq": it["seq"], "payload": it["payload"], "status": it["status"]}
                           for it in repo.list_items(batch_id)]}
