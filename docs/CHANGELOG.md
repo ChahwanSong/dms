@@ -95,6 +95,68 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
   10.10.10.11~15. 실 Chrome: 컨트롤 상태 화면 힌트 문구 동일 + 「권장 값 채우기」로
   입력이 그 목록으로 채워짐(캡처 d126-no-proxy-hint.png).
 
+### ✅ 배치 사유 분석·실패 사유 요약 — dsync 쓰기 중단 ENOSPC·summary 사유 폴백·「실패·거부·취소 사유」 카드·항목 실패 근거·포크 c9fa2d9 지연 쓰기 오류·vcjob 시한(dms-k8s 이식) — **d210 출하·실증**(2026-12-10, dms-ssc)
+
+원래 사고는 dms-ssc 프로덕션 배치 「gpu1 전체 sync」(1316 항목, Failed 237)다 — 실패 사유가 대부분 뭉뚱그려진 `tool_aborted`·`execution_failed`
+였다. dms-k8s 가 실 배치의 사유·로그를 다시 분석해 고친 세 묶음(① 배치 사유 분석 6149d550·eaf19640·e43cf72b, ② 배치 상세 「실패·거부·취소 사유」
+요약·시각화 8086db57·3f039ceb·68d61a2a·b12f1ce8·fcd9f3dc, ③ 포크 지연 쓰기 오류 4df7afc6·레코드 잇기·근거 상한 없이 b9eaae5a·a00442f9·「실패·거부」
+77486025 + 포탈 f1b32219·0572cf01·4874f230)과 선행 결함 7434e1c5 #4(vcjob 시한)를 ssc 코드에 **손 이식**했다(k8s 판으로 파일을 덮지 않음 — ssc 는
+LDAP 신원·잡마다 root/사용자·결과 파일 만료 없음·배치 상세 화면 상태가 URL 이 아니다). 이식 지시는 `~/dms-dev/handoff/reason1209-ssc/PROMPT.md`.
+커밋: 62ebad69(P0 vcjob 시한) → 5da1b9d1(P1 ① 러너·제어면·포탈 사유 + ③ 러너) → d5d316c3(P2+P4 백엔드 — 사유 요약 API·항목 근거, (a)안 한
+커밋) → ca921ac9(P2 포탈 사유 카드) → 6bc1f92c(P3 포크 고정값 c9fa2d9 + 고정값 시험) → fd1dfaeb(P4 포탈 「실패·거부」·지연 쓰기 표본) →
+3bdc945c(P5 문서). 테스트베드 **d210**(세 이미지 dms·dms-agent·dms-mpifileutils).
+
+- **무엇이 바뀌나**: dsync 가 데이터 쓰기 ENOSPC·EDQUOT 로 MPI 중단하면 `destination_full`(EROFS 는 `destination_read_only`, 그 밖 `tool_aborted`) —
+  오류 줄 없이 중단 레코드로만 끝나던 경우다. 결과 카드·배너는 중단 원인(연산·errno·위치)을 말한다. 속성만 공간 부족이면
+  `destination_full_attributes`, 미리보기 뒤 소스 링크가 사라지면 `preview_source_link_unreadable`(새 사유 둘 — 양쪽 등록). 실행 마커가 없을 때
+  stepper 가 summary 의 사유로 물러선다(`execution_manifests.summary_failure_reason` — detail_version 2·rc 1/255·TOOL_FAILURE_REASONS·단계 대조).
+  끝난 vcjob 의 task 파드 `DeadlineExceeded` 는 시간초과(TimedOut)로. 배치 상세에 「실패·거부·취소 사유」 카드(상태 타일·분할 막대·상태별 사유 순위
+  막대·실패 근거 errno·연산·도구·표로 보기, 막대를 누르면 항목 목록이 상태 + 사유로 걸림), 서버 `?view=reasons`·항목 `reason` 거르기·`filters`
+  메아리, Failed 로 끝난 항목마다 `batch_items.failure_evidence`(사유 요약이 잡 31만 건을 다시 읽지 않게). 포크 c9fa2d9 는 목적지 fd 의
+  fsync·close 실패를 그 파일의 복사 실패로 세고 0 바이트로 비운다 — 러너 카운터 `write_back_failed`·`write_back_truncated`, 포탈은 「비웠으니 다시
+  실행하면 다시 복사합니다」/「비우기도 실패」/모름 세 갈래. 상세 머리·스케줄 회차 기록의 `failed_count` 이름은 「실패·거부」.
+- **ssc 차이**(dms-k8s 와 다르게 한 것):
+  - P0 은 #4 만(`_task_pod_deadline_exceeded` + 실 클라이언트 `list_pod_briefs` 의 status.reason). #5(점검 파드 고정 시한)는 범위 밖.
+  - ssc `parse_execution_reason(entries)` 는 `operation=` 없이 그대로 — k8s 호출 키워드를 옮기면 모든 실패가 TypeError(step_error 루프)다.
+  - `summary_failure_reason` 의 rc 는 int 만(바꿔 쓴 summary 의 해시 불가 값이 TypeError 루프가 되지 않게 — dms-k8s 엔 남아 있다, 보고만).
+    신뢰 docstring 은 ssc 사실로(phase 디렉터리는 실행 신원 소유·리더는 소유자 uid ∈ {0, 실행 신원} — 최악은 그 신원 자기 잡의 화이트리스트 문구).
+  - 항목 `reason` 거르기는 **두 갈래 모두**(검색어 없는 SQL `item_seq_page`, 검색어 갈래 `list_item_heads` + `_item_matches`)에 max_length 512, 응답에
+    `filters {q,status,reason}` 메아리 — 포탈 `pageOf` 는 메아리의 reason 이 보낸 값과 같을 때만 사유 거른 쪽을 믿는다(롤링 창의 옛 파드).
+  - 배치 상세의 쪽·검색·상태가 컴포넌트 상태라 사유 거르기도 `useState`(k8s 의 `?status=&reason=` 주소 연결 없음) — 대신 `reasonPickable`(512자
+    초과·빈 코드·글자 그대로 「-」는 누를 수 없는 행), 포커스는 항목 머리로.
+  - 배치 목록의 「진행」 열은 그대로(ssc 목록은 그 수를 「실패」라 부르지 않는다 — k8s B80 미이식).
+  - `tests/test_job_image_pin.py` 신설 — ssc 엔 MPIFILEUTILS_REF 를 읽는 시험이 없어 옛 커밋으로 되돌려도 빨개지지 않았다(누적 거부 집합·40자 SHA).
+  - 비 root(LDAP) 잡의 남의 소유 기존 항목 utime·chmod EPERM 만이면 사유 없음 → `execution_failed`(지금 동작 유지, 경고 문구는 「같은 계정으로 다시
+    실행해도 맞춰지지 않습니다」 — k8s 문구는 ssc 에서 거짓), EPERM + EDQUOT 은 `destination_full_attributes`. lchown EPERM 은 포크가 보고하지 않는다.
+  - (a)/(b) 중 **(a)**: ②판 `batch_reasons`·`reason_overview` 를 먼저 커밋하고 ③판으로 다시 쓰는 대신 P2+P4 백엔드를 한 커밋으로.
+  - `reason_overview` ⑤(근거 없는 옛 항목의 상한 행)를 **PG16 EXPLAIN 으로 고쳤다**: k8s 모양 `JOIN data_jobs d ON d.job_id = (스칼라 서브쿼리)` 는
+    Hash Join 으로 data_jobs 를 통째로 Seq Scan(잡 31만 157 ms·임시 파일 ~80 MB/조회) → LIMIT 서브쿼리 안 최신 잡 id + PK 스칼라 탐침(모양을 시험이
+    고정; 옛 항목 45000 에서 341 → 233 ms, 새 항목만인 5만 배치는 71 ms·data_jobs 안 읽음). dms-k8s ⑤ 도 같은 모양이다(보고만).
+- **스키마·운영**: `batch_items.failure_evidence TEXT` 는 CREATE 와 `_ensure_columns` 양쪽(ALTER 짝 52 → 53), **채워 넣기 없음** — 옛 Failed 항목은
+  legacy 경로(자식 최신 잡 summary, 상한 5000)가 읽는다. 옛 이미지는 이 칸을 모르고 무시한다. **릴리스 순서는 제어면(api·controller) → 잡 이미지**
+  (새 포크의 fsync·close 줄을 옛 제어면이 모른다; 러너는 옛 포크에서 카운터가 0 이라 먼저 나가도 해가 없다 — 에이전트 → api → controller → job-image).
+- **시험**: 백엔드 4779+ → **5072 passed·41 skipped**(전수 74분, 디스크 TMPDIR), vitest 2009/109 파일 → **2075/111**, tsc -b 0, e2e **35 passed**.
+  트랙마다 수정 전 붉음 먼저·변이 리뷰 생존자를 시험으로 죽임(커밋 본문). PG16 일회용 클러스터에서 두 방언 시험·트랙 파일 148 passed.
+- **라이브 실증(d210, 2026-12-10 KST 05:24~05:53, 컨텍스트 dms)** — 빌드 3bdc945c Succeeded(세 이미지), 릴리스 에이전트 → api(migrate 가 칸 추가 확인)
+  → controller(30초 대기) → job-image, 드리프트 없음, 사전 점검 PASS. 데이터는 `/cephfs/managed/proof-reason-20261209`(쿼터 8 MB 디렉터리 셋):
+  - L1a root 단건 sync(40 MiB → 쿼터 8 MB): Failed `destination_full`, `abort {op: write, errnos: [122], site: mfu_io.c:1055}`, rc 255, CephFS 라
+    `write_back_failed`·`write_back_truncated` 0. 요청 상세가 「쓰는 도중 도구가 멈췄습니다(MPI 중단) — 쓰던 파일은 덜 쓰인 채…」를 말한다.
+  - L1b LDAP alice(10001:10000, 보조 gid 10010, 비 root) 단건: 같은 판정.
+  - L2 혼합 배치(성공·쿼터 실패·소스 없음·취소 둘): API 13 PASS — `?view=reasons` status_counts 1/1/1/2, `failed_detail` 이 항목 근거에서(jobs_total 1·
+    legacy 0·errno 122), DB 근거는 Failed 항목에만(나머지 NULL), 응답 행에 `failure_evidence` 없음, reason 거르기 두 갈래·`-`·메아리·513자 422.
+    화면 1440·390: 머리 「성공 1/실패·거부 2/전체 5」, 카드 타일·막대·실패 근거(쿼터 초과 EDQUOT · errno 122, 쓰기 중 중단 1), 막대 누름 → 주소 그대로·
+    포커스 「항목」 머리·사유 칩·「검색 결과 1개」·항목 1 만, 다시 누름 풀림, 칩 ✕, 표로 보기, 가로 넘침 0, 콘솔 오류 0.
+  - ③ NFS 지연 쓰기(사용자 승인 임시 NFS — 호스트 16 MiB loop ext4 를 ssc 워커 셋에만 export, 실증 디렉터리 안에 마운트): L3a 단건 24 MiB → Failed
+    `destination_full`, fsync errno 28 표본, `write_back_failed 1`·`write_back_truncated 1`, 서버의 `big.bin` 0 바이트, 요청 상세 「쓰기 마무리(fsync) ·
+    데이터가 스토리지에 다 쓰이지 않았습니다 — 이 파일을 0 바이트로 비웠으니 다시 실행하면 다시 복사합니다 · 공간 부족 (errno 28)」. L4 배치(성공·
+    지연 쓰기 실패 둘·거부): 근거 errnos {28: 2}·ops {fsync: 2}, 이름에 개행이 든 파일의 표본 경로가 `nl\nname.bin` 으로 이어짐, 카드 「공간 부족 ENOSPC ·
+    errno 28」「실패한 연산 쓰기 마무리(fsync) 2」. 파일시스템을 64 MiB 로 키운 뒤 L3b 재실행 Succeeded — 비운 파일을 다시 복사해 sha256 이 소스와 같다.
+  - 실증 중 본 것(BACKLOG): 다중 노드 NFS 목적지에서 미리보기가 캐시한 부정 조회 때문에 실행 직후 다른 노드 rank 가 ENOENT(L3a — `lookupcache=positive`
+    로 다시 붙인 뒤 L4·L3b 는 깨끗). 스케줄 회차 기록의 「실패·거부」 이름은 테스트베드에 스케줄이 없어 vitest 로만 확인했다.
+  - 정리: 실증 배치 2·단건 4 단위 삭제, 임시 NFS(워커 마운트 셋·export 파일·loop·이미지) 전부 되돌림, 픽스처 삭제. 사용자 관리 값(스토리지·sync 쌍·
+    계정 역할/비활성/root 부여·유지보수·스케줄·기존 배치 21개) 전후 대조 SAME. 오버레이 `deploy/overlays/testbed` 를 d210(dms·dms-agent·DMS_JOB_IMAGE)
+    으로 맞춤 — `guard-images.sh` 「이미지 변경 없음」.
+
 ### ✅ 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인(dms-k8s 이식) — **d209 출하·실증**(2026-12-09, dms-ssc)
 
 요청(dms-k8s 사용자, 2026-12-08 — 그 라인 포탈): 「포탈 배치작업에서 sync 나 rm 처럼 preview 및 사전작업 진행하는 작업들에서, 지금은 포탈에서

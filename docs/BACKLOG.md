@@ -509,8 +509,15 @@ CHANGELOG 「배치 미리보기 생략 — …」. 지금 동작은 `skip_previ
 CHANGELOG 「배치 사유 분석·실패 사유 요약 — …」. 원래 사고는 dms-ssc 프로덕션 배치 「gpu1 전체 sync」(1316 항목, Failed 237)다. 지금 동작은
 `parsers.parse_dsync_abort`·`parsers` 「레코드 잇기」·`runner._derive_reason` docstring·`execution_manifests.summary_failure_reason`·
 `stepper._run_failure_reason`·`execution_volcano.VolcanoExecutionAdapter._task_pod_deadline_exceeded`·`batch_reasons` 모듈 docstring·
-`BatchesRepository.reason_overview`·`frontend/src/lib/toolSummary.writeBackState`.
+`BatchesRepository.reason_overview`·`frontend/src/lib/toolSummary.writeBackState`. **d210 출하·실증 완료**(2026-12-10 — CHANGELOG 의 라이브 실증 줄:
+쿼터 중단 root·LDAP, 혼합 배치 API·화면 1440/390, 임시 NFS 지연 쓰기·0 바이트·재복사). 아래는 남은 것.
 
+- 📝 **다중 노드 NFS 목적지의 부정 조회 캐시 → 다른 노드 rank 의 ENOENT**(2026-12-10 d210 실증 L3a 에서 봄): 미리보기(dry-run)가 각 노드에서 아직 없는
+  목적지 디렉터리·파일을 조회하면 NFS 클라이언트가 「없음」을 캐시하고(디렉터리 속성 캐시 창 30~60초), 실행이 그 창 안에 시작되면 rank 0 이 만든
+  디렉터리·파일을 다른 노드의 rank 가 못 보고 mknod·open ENOENT 로 실패한다(L3a: 미리보기 → 실행 12초, rank 1·2 의 ENOENT 8줄 + rank 0 의 fsync
+  ENOSPC — 판정은 `destination_full` 로 맞았지만 작은 파일이 만들어지지 않았다). `lookupcache=positive` 로 다시 붙인 뒤 같은 모양(L4)은 깨끗했다.
+  재실행하면 풀린다(캐시가 식은 뒤). DMS 코드 결함이 아니라 NFS close-to-open 의 노드 간 성질이다 — 사이트에 NFS 목적지가 있으면 deploy/README 에
+  마운트 옵션(`lookupcache=positive` 또는 짧은 `acdirmax`) 안내를 넣거나, 확인 → 실행 사이에 대기를 두는 것을 검토. 업스트림 dsync 도 같다.
 - 📝 **포크가 아직 못 잡는 지연 쓰기 오류**(c9fa2d9 — 포크 `dsync.md` §6·§13): 작은 파일마다 fsync 하지 않으므로 close 에서 오류를 알리지 않는
   파일시스템(로컬 디스크·CephFS 커널 클라이언트)의 64 MiB 미만 run 은 rank 의 마지막 파일이 아니면 못 잡는다. NFSv4 쓰기 위임의 space limit
   이 0 이 아닌 서버(close 가 flush 를 건너뜀 — Linux knfsd 는 0)도 같다. 업스트림·nsync 도 같은 한계다. 문턱은 포크 상수 `MFU_COPY_SYNC_RUN_BYTES`.
@@ -547,6 +554,7 @@ CHANGELOG 「배치 사유 분석·실패 사유 요약 — …」. 원래 사�
   `idx_data_jobs_request` 를 일부 훑는다(Index Only, 52 ms) — 인덱스 크기에 비례한다(⑤ 는 조인을 없애 상한 × 탐침 셋으로 묶었다 — d5d316c3). 옛
   항목은 재실행·스케줄 회차마다 줄고 종단 배치는 한 번만 읽으니(폴링 멈춤) 지금은 그대로 둔다. 커지면 SELECT 목록의 상관 EXISTS 합(항목당 탐침)으로.
 - 💡 **7434e1c5 의 나머지 결함 넷은 이식하지 않았다**(사용자 결정 대기): #1 `/api` 404, #2 RequireRole 5xx, #3 390px nowrap, #5 점검 파드 고정 시한.
+  d210 라이브 390px 캡처에서 배치 항목 행의 경로가 한 줄 말줄임(「syn…」)이라 거의 보이지 않는다 — #3 을 정할 때 함께 본다.
 - 🔧 **e2e 03-layout 이 배치 상세(`/admin/batches/<id>`)를 보지 않는다**(2026-12-09 ssc 리뷰): 새 사유 카드·상태 타일·긴 코드 행·사유 칩의 390px
   배치는 vitest(구조)와 라이브 스크린샷으로만 확인했다. 실패 항목이 있는 배치를 하네스에 만들어 L2(table-cell)·가로 넘침 검사를 더한다.
 - 🧹 **벽시계 시험 흔들림**: `test_request_purger::test_waiting_backoff_is_capped`(299 vs 300)·`test_terminating_pods_block_files_and_surface_after_ten_
