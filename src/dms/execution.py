@@ -83,8 +83,10 @@ class StubExecutionAdapter:
 
     def read_log(self, ref: str):
         # 3-튜플 (pod, log, waiting_reason) -- 실 어댑터와 같은 계약(설계 §4).
-        # 스텁은 클러스터가 없으므로 waiting_reason 을 알 수 없다 -- None.
-        return self._logs.get(ref, [(ref, "", None)])
+        # 스텁은 클러스터가 없으므로 waiting_reason 을 알 수 없다 -- None. 기본 항목 이름은 vcjob launcher 를 흉내 낸다(실 어댑터의
+        # "<vcjob>-launcher-0" -- stepper._run_failure_reason 이 '-launcher-' 가 없는 이름을 실패 워커로 보고 summary 사유 폴백을
+        # 막는다, 2026-12-09 dms-k8s 6149d550 이식).
+        return self._logs.get(ref, [(f"{ref}-launcher-0", "", None)])
 
     # --- test helpers ---
     def script(self, ref, statuses):

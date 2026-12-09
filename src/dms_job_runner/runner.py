@@ -16,9 +16,9 @@ from . import progress, stream
 from .commands import (
     getent_hosts_command, mpirun_command, nsync_role_map, passwd_line,
     ssh_key_copy_command, ssh_probe_command)
-from .parsers import (count_lines, failure_samples, parse_aborted, parse_dsync_counts, parse_nsync_counts,
-                      parse_rm_counts, parse_rm_dryrun_counts, parse_scan_counts, parse_sync_dryrun_counts,
-                      parse_tool_detail)
+from .parsers import (DSYNC_RUN_COUNTERS, abort_detail, count_lines, failure_samples, parse_aborted, parse_dsync_counts,
+                      parse_nsync_counts, parse_rm_counts, parse_rm_dryrun_counts, parse_scan_counts,
+                      parse_sync_dryrun_counts, parse_tool_detail)
 
 # 워커 준비 대기(2026-10-02 프로덕션 간헐 실패 수리): 모든 워커가 "IP 로 풀리고 + 그 IP 로 ssh 가 되는" 상태가
 # 될 때까지 기다리는 **전체** 제한 시간. 예전엔 getent 를 한 번만 하고 실패하면 DNS 이름을 그대로 hostfile 에
@@ -52,9 +52,13 @@ RM_ITEMS_FAILED = "rm_items_failed"
 # 미리보기 전용: nsync 스캔 오류(소스·목적지 어느 쪽이든 -- nsync 는 delete 없이 쪽을 말하지 않는다)로 미리보기가 실패했다
 # (아무것도 바뀌지 않았다 -- 실행 사유의 「반영됐습니다」 문구를 쓰지 않는다). dsync 는 walk 오류로 실패하지 않아 해당 없다.
 PREVIEW_SCAN_INCOMPLETE = "preview_scan_incomplete"
+# 2026-12-09 배치 사유 분석(실 배치 Failed 237건): dsync 실행이 공간 부족으로 **속성만**(소유자·권한·시각) 맞추지 못했다(복사·생성 실패
+# 없음 -- _derive_reason 규칙 2a), dsync 미리보기가 목록을 만든 뒤 소스 링크를 읽지 못했다(미리보기 규칙 -- 사라졌거나 바뀌었을 수 있다).
+DESTINATION_FULL_ATTRIBUTES = "destination_full_attributes"
+PREVIEW_SOURCE_LINK_UNREADABLE = "preview_source_link_unreadable"
 TOOL_FAILURE_REASONS = frozenset({TOOL_ABORTED, DESTINATION_FULL, DESTINATION_READ_ONLY, SYNC_STOPPED_MAX_ERRORS,
                                   SYNC_TYPE_CHANGE_REFUSED, SOURCE_SCAN_INCOMPLETE, SYNC_ITEMS_FAILED, RM_ITEMS_FAILED,
-                                  PREVIEW_SCAN_INCOMPLETE})
+                                  PREVIEW_SCAN_INCOMPLETE, DESTINATION_FULL_ATTRIBUTES, PREVIEW_SOURCE_LINK_UNREADABLE})
 # summary v2 표식 -- 이 키가 있으면 상세 키가 계산됐다(없으면 옛 잡·조기 종료·상세 파싱 실패: 핵심 3키뿐).
 SUMMARY_DETAIL_VERSION = 2
 # 실패 시 launcher 로그(포탈 「실행 로그」·진단 박제)에 남기는 도구 출력 꼬리. 도구 출력은 stdout.log/stderr.log 파일에만
@@ -488,7 +492,8 @@ def _build_summary(tool, stdout, returncode, artifact_dir, dryrun=False, quiet=F
     overflow(stream.ToolCapture.overflow -- None 이면 출력이 상한 안이라 입력이 지금과 같은 문자열이고 이 함수의 결과도 같다):
     parse_lost(리더의 파서 소비자가 죽었다)면 핵심 3키(files·bytes 모름)만 -- 상세 파싱 실패와 같은 모양(drm 의 target_kind 는
     그 경로에도 싣는다 -- 아래 「rm 대상 종류」와 같은 이유: 도구 출력이 아니라 러너의 lstat 값이다). stderr 의 넘친 구간에서
-    본 중단 흔적(aborted_seen)은 파서가 보는 stderr 에 한 줄로 덧붙인다(파서가 stderr 에서 쓰는 것은 parse_aborted 하나다).
+    본 중단 흔적(aborted_seen)은 파서가 보는 stderr 에 한 줄로 덧붙인다(파서가 stderr 에서 쓰는 것은 중단 흔적뿐이다 -- parse_aborted·
+    parse_dsync_abort. stderr 머리가 잘렸거나 넘친 구간에서 중단을 봤으면 중단 원인(abort·_abort_class)은 아래에서 버린다).
     stdout 이 넘쳤으면 _overflow_core·_overflow_detail 이 위치·개수 규칙 값을 모름으로 두고 정확한 줄 카운터(_overflow_exact 가
     한 번 센다)·출력 전체의 첫 실패 표본으로 바꾼 뒤에 사유를 정한다(미리보기도 -- 미리보기 summary 는 지문 원천이라 축소된
     개수가 들어가면 안 된다). dsync 실행의 files·copied_items 는 「Failed to copy」 줄이 출력 전체에 0개면 최종 블록 값 그대로다."""
@@ -544,14 +549,18 @@ def _build_summary(tool, stdout, returncode, artifact_dir, dryrun=False, quiet=F
         core["target_kind"] = rm_kind
     try:
         if log_quiet:
-            # 상세도 모름 -- quiet 에서도 남는 것은 MPI 중단 흔적(stderr)뿐이다.
-            detail = {"aborted": True} if parse_aborted(stderr) else {}
+            # 상세도 모름 -- quiet 에서도 남는 것은 MPI 중단 흔적(stderr)뿐이다(중단 레코드의 원인 포함 -- abort_detail).
+            detail = abort_detail(tool, stderr)
         else:
             detail = parse_tool_detail(tool, stdout, stderr, bool(dryrun))
         if not isinstance(detail, dict):
             return core
         if overflow is not None:
             detail = _overflow_detail(tool, bool(dryrun), log_quiet, detail, overflow, exact)
+            if overflow.get("stderr_truncated") or overflow.get("aborted_seen"):
+                # stderr 파서 머리(8 MiB)가 잘렸다 -- 잘린 뒤의 중단 레코드를 못 봤으니 원인(errno 집합·꼬리)을 판정하지 않는다
+                # (parsers.parse_dsync_abort -- 잘린 앞부분만으로 full 이 되면 뒤의 EIO 레코드를 놓친다). 중단 사실은 남는다.
+                detail = {k: v for k, v in detail.items() if k not in ("abort", "_abort_class")}
         summary = dict(core)
         summary["detail_version"] = SUMMARY_DETAIL_VERSION
         summary["tool"] = tool
@@ -579,7 +588,7 @@ _NSYNC_OVERFLOW_KEYS = ("planned", "done", "copied_bytes", "planned_bytes", "abo
 
 
 def _overflow_exact(tool, log_quiet, overflow):
-    """넘침 모드의 정확한 줄 카운터(parsers.LINE_COUNTERS -- tool_errors·copy_failed·create_failed) = 머리 텍스트 findall + 넘친
+    """넘침 모드의 정확한 줄 카운터(parsers.LINE_COUNTERS -- tool_errors + dsync 실행 몫 DSYNC_RUN_COUNTERS) = 머리 텍스트 findall + 넘친
     구간 줄 단위 수(출력 전체의 MULTILINE findall 과 같은 수). 쓰는 곳(_overflow_core·_overflow_detail)이 둘이라 _build_summary 가
     한 번만 센다(64 MiB 머리를 두 번 훑지 않는다). 쓸 일이 없으면 None."""
     if not overflow.get("truncated") or log_quiet or tool not in _LOG_PARSED_TOOLS:
@@ -608,11 +617,14 @@ def _overflow_core(tool, dryrun, log_quiet, files, nbytes, overflow, exact=None)
 
 
 def _overflow_detail(tool, dryrun, log_quiet, detail, overflow, exact=None):
-    """넘침 모드의 상세 키(설계 §1.4 표) -- 사유를 정하기 **전에** 적용한다. 정확한 카운터(tool_errors·copy_failed·
-    create_failed -- exact, _overflow_exact)로 덮어쓴다(keep 에 든 화이트리스트 오류 줄을 두 번 세지 않는다). 못 셌으면(None)
-    상세 실패와 같다(핵심 3키 -- _build_summary 의 except). 실패 표본은 머리 표본 + 넘친 구간 errno 줄 표본의 앞 10개 = 출력
-    전체의 첫 10개(지금 규칙과 같다 -- 머리가 WARN 줄로 차 있어도 넘친 구간의 ENOSPC 가 표본에 들어가 destination_full 이
-    sync_items_failed 로 떨어지지 않는다). dsync 실행 copied_items 는 _overflow_core 의 files 와 같은 규칙(「Failed to copy」 0개면
+    """넘침 모드의 상세 키(설계 §1.4 표) -- 사유를 정하기 **전에** 적용한다. 정확한 카운터(tool_errors + dsync 실행의 copy_failed·
+    create_failed·metadata_errors·write_back_failed·write_back_truncated -- exact, _overflow_exact)로 덮어쓴다(keep 에 든 화이트리스트
+    오류 줄을 두 번 세지 않는다). 못 셌으면(None) 상세 실패와 같다(핵심 3키 -- _build_summary 의 except). 실패 표본은 머리 + 넘친 구간 표본 줄을 한 창
+    (parsers.SampleWindow)에 차례로 넣어 고른다 -- 사유 몫(errno 줄 앞 10개)은 출력 전체와 같다(LineFeed 가 errno 줄 10개를 따로
+    모은다 -- 머리가 WARN 줄로 차 있어도 넘친 구간의 ENOSPC 가 표본에 들어가 destination_full 이 sync_items_failed 로 떨어지지
+    않는다). 표시 몫(errno null)은 LineFeed 가 errno 없는 줄 30개까지 모아 원인 줄 하나 + 「Failed to copy」 하나인 실제 출력에서
+    전체와 같다(같은 경로 copy 줄을 되풀이한 위조 출력은 표시 표본만 줄어든다 -- 사유는 그대로). 이름의 줄바꿈으로 쪼개진 오류 레코드도
+    같다(parsers 「레코드 잇기」 -- LineFeed 가 줄 단위로 잇고, 머리 끝에서 넘친 구간으로 이어진 레코드는 head_sample_end 로 넘긴다). dsync 실행 copied_items 는 _overflow_core 의 files 와 같은 규칙(「Failed to copy」 0개면
     최종 블록 값 그대로, 아니면 뺀다). dsync 타입 교체 사유(규칙 5)의 근거(_type_change_dir_refused·_remove_errnos)는 빼서 그
     규칙을 끈다(일반 항목 실패로 안전하게 떨어진다)."""
     if not overflow.get("truncated"):
@@ -622,26 +634,32 @@ def _overflow_detail(tool, dryrun, log_quiet, detail, overflow, exact=None):
     if exact is None:
         raise ValueError("overflow line counters unavailable")
     head = overflow.get("head_text") or ""
-    samples = (failure_samples(head) + failure_samples("\n".join(overflow.get("errno_lines") or ())))[:10]
+    # 머리 끝의 열린 레코드(이름의 줄바꿈으로 쪼개져 넘친 구간까지 이어진 오류 레코드)는 LineFeed 가 넘친 구간 쪽으로 넘겼다 -- 그
+    # 결과가 errno_lines 의 첫 줄이다(stream.LineFeed._seed_pending). 머리를 그 앞에서 잘라 한 레코드를 두 번 보지 않는다(이상한 값은 무시).
+    cut = overflow.get("head_sample_end")
+    if not isinstance(cut, int) or isinstance(cut, bool) or not 0 <= cut <= len(head):
+        cut = len(head)
+    samples = failure_samples(head[:cut], "\n".join(overflow.get("errno_lines") or ()))
     gap = (overflow.get("keep_gap") or 0) > 0
     if tool == "nsync":
         out = {k: detail[k] for k in _NSYNC_OVERFLOW_KEYS if k in detail}
     elif tool == "dsync" and gap:
-        out = {k: detail[k] for k in ("aborted",) if k in detail}
+        # 중단 원인(abort·_abort_class)은 stderr 에서 왔다 -- stdout 넘침과 무관해 그대로 둔다(stderr 가 잘렸으면 _build_summary 가 뺀다).
+        out = {k: detail[k] for k in ("aborted", "abort", "_abort_class") if k in detail}
         out["tool_errors"] = exact["tool_errors"]
         if not dryrun:
-            out["copy_failed"] = exact["copy_failed"]
-            out["create_failed"] = exact["create_failed"]
+            out.update({key: exact[key] for key in DSYNC_RUN_COUNTERS})
     elif tool == "dsync":
         out = dict(detail)
         out["tool_errors"] = exact["tool_errors"]
+        # 미리보기 링크 근거는 머리 텍스트의 줄 수 등식이다 -- 넘친 구간을 못 셌으니 끈다(미리보기 실패로 안전하게 떨어진다).
+        out.pop("_source_links_gone", None)
         if not dryrun:
             if not _no_copy_failures(exact):
                 out.pop("copied_items", None)
             out.pop("_type_change_dir_refused", None)
             out.pop("_remove_errnos", None)
-            out["copy_failed"] = exact["copy_failed"]
-            out["create_failed"] = exact["create_failed"]
+            out.update({key: exact[key] for key in DSYNC_RUN_COUNTERS})
     else:
         out = dict(detail)
         out["tool_errors"] = exact["tool_errors"]
@@ -662,7 +680,8 @@ def _derive_reason(tool, detail, *, dryrun=False):
     """도구가 0 이 아닌 코드로 끝났을 때의 사유(d192 spec §2 표 -- 처음 맞는 규칙, 리뷰 결정 D1-D4 반영). 없으면 None(스테퍼가
     execution_failed / preview_failed 로 접는다).
 
-    미리보기(dryrun)는 tool_aborted 와 미리보기 전용 preview_scan_incomplete(nsync 만) 만 정한다: 나머지 사유의 문구는 실행
+    미리보기(dryrun)는 tool_aborted 와 미리보기 전용 사유(nsync preview_scan_incomplete · dsync preview_source_link_unreadable -- 아래
+    F4)만 정한다: 나머지 사유의 문구는 실행
     결과라 아무것도 바꾸지 않은 미리보기 실패에 붙이면 거짓이다. nsync 미리보기에서 실제로 생기는 도구 실패는 스캔 오류(비 root
     의 읽을 수 없는 하위 디렉토리, --contents 의 읽을 수 없는 파일)다 -- 소스·목적지 어느 쪽이든(문구가 쪽을 말하지 않는다).
     dsync 의 walk 오류는 종료 코드를 바꾸지 않아(dsync.c walk_rc 는 delete 만 끈다) 실패의 원인이 될 수 없다 -- dsync 에는 스캔
@@ -671,20 +690,41 @@ def _derive_reason(tool, detail, *, dryrun=False):
     errno 규칙(2·3)은 sync 도구만이다: rm 에는 「목적지」가 없고 drm 은 멈추지 않고 전부 시도한 뒤 Remove failed 를 낸다(규칙 8
     의 문구가 맞다). 남는 위험(d192 리뷰 contract-35): dsync 는 경로를 날것으로 찍어 이름에 심은 가짜 실패 줄(errno=28·30)이
     샘플에 **더해질** 수 있다 -- 그러면 진짜 원인 대신 destination_full/read_only 가 될 수 있다. 바뀌는 것은 사유 문구뿐이고
-    (데이터·권한은 그대로, 진짜 실패 줄도 stdout.log 에 남는다) 이름을 지을 수 있는 사람 자신의 잡이라 받아들인다. nsync 는
-    경로를 이스케이프해 이 위조가 없다."""
+    (데이터·권한은 그대로, 진짜 실패 줄도 stdout.log 에 남는다) 이름을 지을 수 있는 사람 자신의 잡이라 받아들인다. 이름의 줄바꿈이
+    쪼갠 레코드를 표본 고르기가 다시 잇는 것(parsers 「레코드 잇기」, 2026-12-09)도 이 위험 안이다 -- 같은 표본을 통째로 심은 줄로 이미
+    만들 수 있었고 줄 카운터(규칙 2a 의 등식)는 움직이지 않는다. nsync 는 경로를 이스케이프해 이 위조가 없다.
+
+    1. 중단(2026-12-09 배치 사유 분석 F1·F3): dsync 실행의 중단은 stderr 의 mfu_abort 레코드가 원인을 말한다 -- 쓰기 ENOSPC·EDQUOT
+       (mfu_io.c)면 destination_full, EROFS 면 destination_read_only, 그 밖은 tool_aborted(판정 근거와 위조 분석은
+       parsers.parse_dsync_abort). 표본 errno 로 대신 판정하지 않는다(앞 단계 줄이라 원인이 아니다). 미리보기·다른 도구는 tool_aborted.
+    미리보기 dsync(F4): 실패가 「목록을 만든 뒤 소스 링크를 읽지 못함」뿐이면 preview_source_link_unreadable(parsers._source_links_gone).
+    2a. 속성만(F6): dsync 실행에서 ENOSPC·EDQUOT 가 표본에 있고, 복사·생성 실패 0, 제거 실패 없음(None·0), 타입 교체 거부 없음, 그리고
+       ERROR 줄 전부가 속성 적용 실패 줄(tool_errors == metadata_errors > 0)이면 destination_full_attributes. 비 0 종료는 이미 있던
+       항목의 속성 갱신 단계(dsync.c 2386-2401)에서만 난다(새로 복사한 항목의 속성 실패는 반환값을 버린다 -- mfu_flist_copy.c 2610·
+       2697). 위조로는 두 수가 같이 늘 뿐이고 진짜 Failed to copy·Create 줄 머리는 지울 수 없어 조건이 깨진다(일반 destination_full 쪽).
+       넘침 모드는 정확한 줄 카운터(parsers.LINE_COUNTERS)라 그대로 선다."""
     if detail.get("aborted") is True:
+        if tool == "dsync" and not dryrun:
+            cause = detail.get("_abort_class")
+            if cause == "full":
+                return DESTINATION_FULL
+            if cause == "read_only":
+                return DESTINATION_READ_ONLY
         return TOOL_ABORTED
     failures = detail.get("failures") if isinstance(detail.get("failures"), dict) else {}
     by_op = failures.get("by_op") if isinstance(failures.get("by_op"), dict) else {}
     if dryrun:
         if tool == "nsync" and (_positive(detail.get("scan_errors")) or _positive(by_op.get("scan"))):
             return PREVIEW_SCAN_INCOMPLETE
+        if tool == "dsync" and detail.get("_source_links_gone") is True:
+            return PREVIEW_SOURCE_LINK_UNREADABLE
         return None
     if tool in _SYNC_TOOLS:
         samples = detail.get("failure_samples")
         errnos = {s.get("errno") for s in samples if isinstance(s, dict)} if isinstance(samples, list) else set()
         stop_cause = detail.get("stop_cause")
+        if tool == "dsync" and errnos & {28, 122} and _attributes_only(detail):
+            return DESTINATION_FULL_ATTRIBUTES
         if stop_cause == "destination_full" or errnos & {28, 122}:          # ENOSPC, EDQUOT
             return DESTINATION_FULL
         if stop_cause == "destination_read_only" or 30 in errnos:            # EROFS
@@ -714,6 +754,15 @@ def _derive_reason(tool, detail, *, dryrun=False):
     if tool == "drm" and _positive(detail.get("remove_failed")):
         return RM_ITEMS_FAILED
     return None
+
+
+def _attributes_only(detail):
+    """dsync 실행의 ERROR 줄이 전부 속성 적용 실패 줄이고 복사·생성·제거·타입 교체 실패가 없는가(_derive_reason 규칙 2a). 0 은
+    정상값이고 None(모름)은 거짓이다 -- copy_failed·create_failed·metadata_errors·tool_errors 는 dsync 실행이 늘 싣는 정수다."""
+    meta = detail.get("metadata_errors")
+    return (detail.get("copy_failed") == 0 and detail.get("create_failed") == 0
+            and detail.get("remove_failed") in (None, 0) and detail.get("type_change_refused") is None
+            and _positive(meta) and detail.get("tool_errors") == meta)
 
 
 # 「비어 있지 않은 디렉토리라 지우지 못했다」로 볼 수 있는 제거 errno: ENOTEMPTY(39), 일부 파일시스템의 EEXIST(17).

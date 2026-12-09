@@ -549,7 +549,8 @@ def test_runner_tool_failure_reasons_match_the_control_plane():
     assert runner.TOOL_FAILURE_REASONS <= EXECUTION_REASONS
     assert {runner.TOOL_ABORTED, runner.DESTINATION_FULL, runner.DESTINATION_READ_ONLY, runner.SYNC_STOPPED_MAX_ERRORS,
             runner.SYNC_TYPE_CHANGE_REFUSED, runner.SOURCE_SCAN_INCOMPLETE, runner.SYNC_ITEMS_FAILED,
-            runner.RM_ITEMS_FAILED, runner.PREVIEW_SCAN_INCOMPLETE} == runner.TOOL_FAILURE_REASONS
+            runner.RM_ITEMS_FAILED, runner.PREVIEW_SCAN_INCOMPLETE, runner.DESTINATION_FULL_ATTRIBUTES,
+            runner.PREVIEW_SOURCE_LINK_UNREADABLE} == runner.TOOL_FAILURE_REASONS
 
 
 # ---- nsync ----
@@ -921,7 +922,7 @@ def test_dsync_delete_ok():
     assert _summary("dsync", DSYNC_EXEC_DELETE_OK, DSYNC_EXEC_DELETE_OK_RC) == {
         "returncode": 0, "files": 1, "bytes": 2, **_head("dsync", False),
         "copy_failed": 0, "create_failed": 0, "copied_items": 1, "copied_bytes": 2, "removed": 3, "skipped_special": 1,
-        "tool_errors": 0}
+        "metadata_errors": 0, "write_back_failed": 0, "write_back_truncated": 0, "tool_errors": 0}
 
 
 def test_dsync_direct_copy_ok():

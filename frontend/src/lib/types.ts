@@ -192,6 +192,11 @@ export interface ToolSummary {
   scan_errors?: number; source_scan_errors?: number; scan_incomplete?: boolean; delete_disabled?: boolean;
   metadata_ignored?: number; metadata_failed?: number; noatime_fallbacks?: number;
   tool_errors?: number; aborted?: boolean; reason?: string;
+  // 2026-12-09(dms-k8s 6149d550 이식): abort = mfu 도구(dsync·drm) 중단 레코드의 원인(stderr -- 경로 없음: op write|read|other,
+  // errno 목록, 꼬리 파일:줄), metadata_errors = dsync 실행의 속성(소유자·권한·시각) 적용 실패 **줄** 수(항목 수가 아니다 -- 한
+  // 항목이 여러 줄을 낸다).
+  abort?: { op?: string; errnos?: number[]; site?: string | null };
+  metadata_errors?: number;
   // 실행 성공인데 summary.json 을 못 읽었을 때 stepper 가 대신 싣는 표식(개수 모름).
   summary_unavailable?: boolean;
   // drm 전용(2026-10-28 d194): 러너가 drm 직전 lstat 으로 본 삭제 대상 자신의 종류 -- 미리보기·실행 summary 둘 다. link = 대상

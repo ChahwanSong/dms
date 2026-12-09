@@ -2,8 +2,8 @@ import { FileText, Info, TriangleAlert } from "lucide-react";
 import type { DataJob } from "../../lib/types";
 import { reasonText } from "../../lib/api";
 import {
-  ACTION_LABELS, errnoText, failureCounts, hasFailureItems, kindsText, opLabel, previewWarnings, readSummary, RM_LINK_ONLY,
-  scanSubject, sumKinds, summaryTool, withObj, type ActionKind, type ReadSummary,
+  ACTION_LABELS, abortedForSpace, errnoText, failureCounts, hasFailureItems, kindsText, opLabel, previewWarnings, readSummary,
+  RM_LINK_ONLY, sampleReasonText, scanSubject, sumKinds, summaryTool, withObj, type ActionKind, type ReadSummary,
 } from "../../lib/toolSummary";
 import { bytesText, countText, humanBytes, isPlainObject } from "./format";
 import { SMALL_BTN } from "./ui";
@@ -108,7 +108,9 @@ function FailureBlock({ s, tool, phaseWord, onOpenOutput }: {
           {samples.map((x, i) => (
             <li key={i} className="min-w-0 text-sm">
               <span className="font-medium">{opLabel(x.op)}</span>
-              <span className="text-ink/70">{` · ${errnoText(x.errno)}${x.errno !== null ? ` (errno ${x.errno})` : ""}`}</span>
+              {/* errno 없는 표본(short-read·대체 copy)은 연산이 말하는 이유(2026-12-09). dms-ssc 는 결과 파일 만료가 없어
+                  outputExpired 는 늘 false -- stdout.log 를 늘 가리킨다. */}
+              <span className="text-ink/70">{` · ${sampleReasonText(x.op, x.errno, false)}${x.errno !== null ? ` (errno ${x.errno})` : ""}`}</span>
               <code className="mt-0.5 block font-mono text-xs text-ink break-all">{visiblePath(x.path)}</code>
             </li>
           ))}
@@ -148,6 +150,22 @@ const STOP_CAUSE: Record<string, string> = {
 // 읽으면 거짓이었다, d192 리뷰 portal-jobs-12). 그래서 「중단 전까지 보고된 값」이라 하지 않는다. ABORT 줄은 stderr 에만 있다.
 const ABORTED_NOTE = "도구가 비정상 종료했습니다(MPI 중단) — 끝까지 실행되지 않아 무엇이 반영됐는지 도구가 보고하지 않았습니다. "
   + "원인은 실행 로그의 stderr 발췌나 stderr.log 의 ABORT 줄에 있습니다";
+// 2026-12-09 배치 사유 분석(dms-k8s 6149d550 이식): dsync 의 데이터 쓰기 ENOSPC 는 오류 줄 없이 MPI 중단으로만 끝난다(mfu_io.c --
+// 러너가 stderr 레코드로 destination_full 을 판정한다). 쓰던 파일은 덜 쓰인 채 남는다 -- 다시 실행하면 크기가 달라 다시 복사한다.
+const ABORTED_SPACE_NOTE = "목적지 공간 또는 쿼터가 가득 차 파일을 쓰는 도중 도구가 멈췄습니다(MPI 중단) — 쓰던 파일은 덜 쓰인 채 "
+  + "남았을 수 있고, 무엇이 반영됐는지 도구가 보고하지 않았습니다. 공간을 확보한 뒤 다시 실행하면 크기가 다른 파일을 다시 복사합니다";
+
+/** 중단 안내 한 줄 -- 원인 레코드가 공간 부족 쓰기면 그 사실을, 아니면 일반 문장 + (있으면) 레코드가 말한 연산·이유·자리.
+ *  실행 결과(resultNotes)와 scan 원 키 결과(rawNotes)가 같은 판정을 쓴다(화면마다 따로 쓰면 한 곳만 고쳐진다). */
+export function abortedNote(s: ReadSummary): string {
+  if (abortedForSpace(s)) return ABORTED_SPACE_NOTE;
+  const a = s.abort;
+  if (a === null || (a.errnos.length === 0 && a.site === null)) return ABORTED_NOTE;
+  const what = [a.op === "other" ? null : `${opLabel(a.op)} 실패`,
+    a.errnos.length > 0 ? a.errnos.map((n) => `${errnoText(n)}(errno ${n})`).join(", ") : null,
+    a.site].filter((x): x is string => x !== null).join(" · ");
+  return `${ABORTED_NOTE} — 중단 레코드: ${what}`;
+}
 
 /** 실행 결과의 주의·안내 줄(순수 -- 테스트가 문장을 고정한다). quiet = summary 의 quiet 또는 잡 옵션의 quiet.
  *  deleteOn = 잡 옵션의 삭제(sync --delete) -- 「삭제를 켜고 다시 실행하면 바뀝니다」 조언은 꺼져 있었을 때만 맞다. */
@@ -158,7 +176,7 @@ export function resultNotes(s: ReadSummary, tool: string | null, quiet: boolean,
   if (quiet) {
     out.push({ tone: "warn", text: "quiet 로 실행돼 도구가 세부 결과를 남기지 않았습니다 — 개수·실패 항목을 알 수 없습니다(quiet 를 끄고 다시 실행하면 기록됩니다)" });
   }
-  if (s.aborted) out.push({ tone: "warn", text: ABORTED_NOTE });
+  if (s.aborted) out.push({ tone: "warn", text: abortedNote(s) });
   if (s.stoppedEarly || (s.notAttempted !== null && s.notAttempted > 0)) {
     const cause = s.stopCause !== null ? STOP_CAUSE[s.stopCause] ?? "" : "";
     const rest = s.notAttempted !== null && s.notAttempted > 0 ? `남은 작업 ${n(s.notAttempted)}개는 시도하지 않았습니다`
@@ -196,6 +214,16 @@ export function resultNotes(s: ReadSummary, tool: string | null, quiet: boolean,
       + (s.deleteDisabled ? " — 안전을 위해 이번 실행에서는 삭제를 하지 않았습니다" : "") + where });
   } else if (s.deleteDisabled) {
     out.push({ tone: "warn", text: "소스를 읽는 중 오류가 있어 안전을 위해 이번 실행에서는 삭제를 하지 않았습니다" });
+  }
+  // dsync 속성 적용 실패(2026-12-09) -- 줄 수다(한 항목이 소유자·권한·시각 줄을 따로 낸다). 다시 복사 여부는 단정하지 않는다
+  // (갱신 단계 실패는 다시 복사하지 않고, 새로 복사한 파일의 시각 실패는 다음 비교에서 다시 맞춘다 -- 2026-12-09 반박 실험 X1·X2).
+  // 사용자 결정: 속성 실패는 경고만이다(실패로 올리지 않는다). 끝 문장은 dms-ssc 고유다: 비 root(LDAP) 잡은 --chown uid:gid 라 chown
+  // EPERM 은 피하지만, 갱신 단계에서 실행 계정이 소유하지 않은 기존 목적지 항목의 utime·chmod 가 EPERM 으로 실패할 수 있다 -- 같은
+  // 계정으로 다시 실행해도 풀리지 않으므로, dms-k8s(모든 잡 root)의 「원인(공간·권한 등)을 해결한 뒤 다시 실행하면 다시 맞춥니다」는
+  // 쓰지 않고 공간 쪽 약속만 조건으로 남긴다.
+  if (tool === "dsync" && s.metadataErrors !== null && s.metadataErrors > 0) {
+    out.push({ tone: "warn", text: `속성(소유자·권한·시각) 적용에 실패한 줄 ${n(s.metadataErrors)}개 — 항목 수가 아니라 줄 수입니다(한 항목이 여러 줄을 낼 수 있습니다). `
+      + "공간 부족이 원인이면 공간을 확보하고 다시 실행할 때 다시 맞춥니다. 실행 계정이 소유하지 않은 기존 항목의 권한 문제라면 같은 계정으로 다시 실행해도 맞춰지지 않습니다" });
   }
   if (s.metadataFailed !== null && s.metadataFailed > 0) {
     out.push({ tone: "warn", text: `속성(소유자·권한·시각)을 적용하지 못한 항목 ${n(s.metadataFailed)}개` });
@@ -278,7 +306,7 @@ const RAW_HIDDEN_KEYS: ReadonlySet<string> = new Set([
 /** scan 원 키 결과의 주의 줄(순수): 비정상 종료와 러너가 정한 사유(비정상 종료 사유는 첫 줄이 이미 말한다). */
 export function rawNotes(s: ReadSummary): ResultNote[] {
   const out: ResultNote[] = [];
-  if (s.aborted) out.push({ tone: "warn", text: ABORTED_NOTE });
+  if (s.aborted) out.push({ tone: "warn", text: abortedNote(s) });
   if (s.reason !== null && !(s.aborted && s.reason === "tool_aborted")) {
     out.push({ tone: "warn", text: `도구 출력으로 정한 사유: ${reasonText(s.reason)}` });
   }

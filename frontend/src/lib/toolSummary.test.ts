@@ -99,6 +99,17 @@ describe("readSummary", () => {
     expect(readSummary(null).targetKind).toBeNull();
   });
 
+  test("metadata_errors(2026-12-09 dsync 속성 적용 실패 줄 수): 0 은 정상값, 모양이 틀리면 null -- nsync 의 metadata_failed 와 따로", () => {
+    expect(readSummary({ detail_version: 2, tool: "dsync", metadata_errors: 4 }).metadataErrors).toBe(4);
+    expect(readSummary({ detail_version: 2, tool: "dsync", metadata_errors: 0 }).metadataErrors).toBe(0);
+    for (const v of [-1, 1.5, "4", null, true]) {
+      expect(readSummary({ detail_version: 2, metadata_errors: v }).metadataErrors).toBeNull();
+    }
+    expect(readSummary({ detail_version: 2 }).metadataErrors).toBeNull();
+    expect(readSummary(null).metadataErrors).toBeNull();
+    expect(readSummary({ detail_version: 2, metadata_failed: 2 })).toMatchObject({ metadataFailed: 2, metadataErrors: null });
+  });
+
   test("by_op 의 모양이 틀린 값은 버리고, 남는 것이 없으면 null", () => {
     expect(readSummary({ failures: { total: 3, by_op: { copy: 2, meta: "1" } } }).failuresByOp).toEqual({ copy: 2 });
     expect(readSummary({ failures: { total: 3, by_op: { meta: "1" } } }).failuresByOp).toBeNull();
@@ -133,6 +144,8 @@ describe("합·문구 헬퍼", () => {
     // nsync 실패 목록의 실제 op 이름(nsync_fail_op_names)과 dsync·drm 동사 -- 옛 「meta」「type」 은 도구가 내지 않는다.
     expect(["copy", "replace-dir", "scan", "unlink", "rmdir", "metadata", "type-change", "chown", "opendir"].map(opLabel))
       .toEqual(["복사", "디렉토리 교체", "스캔(읽기)", "삭제", "디렉토리 삭제", "속성", "타입 교체", "소유자 변경", "디렉토리 열기"]);
+    // 2026-12-09: dsync 「Source file … shorter than expected」 표본(errno 없음)
+    expect(opLabel("short-read")).toBe("소스 읽기가 예상보다 짧음");
     expect(opLabel("meta")).toBe("meta");
     expect(opLabel("frobnicate")).toBe("frobnicate");
     expect(opLabel("toString")).toBe("toString");          // 프로토타입 키를 읽지 않는다
@@ -199,6 +212,8 @@ describe("failureCounts · hasFailureItems(결과의 「실패 항목」 -- 화�
     const ds = (raw: object) => failureCounts(readSummary({ detail_version: 2, tool: "dsync", ...raw }), "dsync");
     // 실 러너 출력(dsync_exec_items_failed): 「Failed to open input file」 예시 1 + Failed to copy 1 -> 복사 실패가 덮는다
     expect(ds({ copy_failed: 1, failure_samples: [{ op: "open", path: "/s/no", errno: 13 }] })).toEqual({ total: 1, byOp: [["복사", 1]] });
+    // 2026-12-09: short-read(읽기가 목록의 크기보다 일찍 끝남)도 그 파일의 「Failed to copy」로 셈에 든다 -- 복사 실패가 덮는다
+    expect(ds({ copy_failed: 1, failure_samples: [{ op: "short-read", path: "/s/f", errno: null }] })).toEqual({ total: 1, byOp: [["복사", 1]] });
     // 속성 적용 실패(chmod·utime)는 어느 수에도 들지 않는다 -- rc 0 dsync 에서도 나온다
     expect(ds({ copy_failed: 0, failure_samples: [{ op: "chmod", path: "/d/a", errno: 1 }, { op: "utime", path: "/d/a", errno: 1 }] }))
       .toEqual({ total: null, byOp: [] });

@@ -11,7 +11,10 @@ SIGKILL 은 메모리의 출력을 전부 잃었고, launcher 메모리와 stdou
   LineFeed       -- 파서 입력. 결합 메모리(문자 수 × 문자 폭) ≤ head_max 이면 원문 그대로(파서 무변경 -- 결과가 지금과 같다).
                     넘치면 앞부분(완결 줄만) + 넘친 구간의 요약 후보 줄(parsers.keep_line, 앞 4 MiB + 끝 4 MiB 링) +
                     정확한 줄 카운터(parsers.LINE_COUNTERS) + 실패 표본 후보 + echo 링. 줄 경계는 "\\n" 하나뿐이다(splitlines 는
-                    \\x0b·\\x85·U+2028 등에서도 잘라 파서의 MULTILINE 과 어긋난다).
+                    \\x0b·\\x85·U+2028 등에서도 잘라 파서의 MULTILINE 과 어긋난다). 실패 표본 후보만은 이름의 줄바꿈(디코더가
+                    \\r·\\r\\n 도 \\n 으로 바꾼다 -- T3)이 쪼갠 오류 레코드를 작은 대기 버퍼(레코드 머리 + 이어진 줄 ≤ 4줄·4096자)로
+                    다시 잇는다(parsers 「레코드 잇기」 -- 전체 텍스트의 SampleWindow 와 같은 규칙, 머리 끝 열린 레코드는
+                    head_sample_end 로 넘친 구간 쪽에 넘긴다). 카운터는 물리 줄 그대로다.
   LogSink        -- 로그 파일 크기 정책(UTF-8 바이트): 앞 head_max(실시간) + 끝 tail_max(메모리 링, 끝날 때 붙임) + 그 사이
                     「DMS_JR_LOG_GAP reason=size …」 한 줄. 끝 링은 줄 경계에서 시작한다. 진행 줄은 솎지 않는다(dsync 10초
                     간격 약 100 B -- 1주 6 MB). 폭주의 원인은 항목별 줄이다.
@@ -26,7 +29,8 @@ SIGKILL 은 메모리의 출력을 전부 잃었고, launcher 메모리와 stdou
                 소비자만 끈다: LineFeed(out) → summary 핵심 3키(parse_lost), Tracker → 진행 기록만 멈춤, LineFeed(err) → aborted 모름.
   T3 원시 fd  -- Popen(bufsize=0) 의 fd 를 os.read 로 읽고 io.IncrementalNewlineDecoder(utf-8 replace, translate=True) 로
                 디코드한다 -- TextIOWrapper 가 쓰는 조합이고 communicate() 텍스트 모드(decode(replace) 뒤 \\r\\n·\\r → \\n)와
-                결과가 같다(청크 경계의 멀티바이트·\\r\\n 포함). 버퍼드 객체의 잠금을 쥐지 않아 종료 때 막힌 daemon 리더가
+                결과가 같다(청크 경계의 멀티바이트·\\r\\n 포함 -- 그래서 경로 이름의 \\r 도 파서에는 줄 끝 \\n 으로 보인다,
+                표본 쪽 보정은 LineFeed). 버퍼드 객체의 잠금을 쥐지 않아 종료 때 막힌 daemon 리더가
                 「could not acquire lock … at interpreter shutdown」 치명 오류로 rc 를 덮어쓸 수 없다.
   T4 잠금     -- 스트림마다 잠금 하나. 리더는 블록 하나를 소비자에 넘기는 동안만(CPU 만, I/O 없음), 메인 tick 은 스냅숏을
                 bytes 로 직렬화해 꺼내는 동안만 쥔다. 끝에서 stopped 를 세운 뒤에는 리더가 블록을 버리기만 한다.
@@ -193,7 +197,7 @@ class LineFeed:
 
     def __init__(self, *, head_max, keep_half=PARSE_KEEP_HALF, line_max=PARSE_LINE_MAX, keep_line_max=KEEP_LINE_MAX,
                  echo_lines=ECHO_LINES, echo_src_max=ECHO_SRC_MAX, keep=None, counters=(), errno_samples=0,
-                 abort=False):
+                 plain_samples=0, abort=False):
         self._head_max = head_max
         self._keep_half = keep_half
         self._line_max = line_max
@@ -202,6 +206,9 @@ class LineFeed:
         self._keep = keep
         self._counter_rx = tuple(counters)
         self._errno_max = errno_samples
+        self._plain_max = plain_samples
+        self._errno_n = 0
+        self._plain_n = 0
         self._abort = abort
         self._blocks = []
         self._widths = []
@@ -213,6 +220,10 @@ class LineFeed:
         self._plen = 0
         self.counters = {name: 0 for name, _ in self._counter_rx}
         self.errno_lines = []
+        # 이어 붙이기 대기(parsers 「레코드 잇기」): [줄 목록, 이은 길이, 단독 몫] -- 레코드 머리 + 이어진 줄 ≤ 1+4줄·4096자.
+        self._pending = None
+        # 넘침 때 표본 창에 넣을 머리 길이(머리 끝의 열린 레코드를 넘친 구간 쪽으로 넘겼으면 그 레코드 시작 -- _seed_pending).
+        self.head_sample_end = None
         self.aborted_seen = False
         self._echo = collections.deque(maxlen=echo_lines)
         self._keep_front = []
@@ -245,6 +256,7 @@ class LineFeed:
         del head
         self.truncated = True
         self._seed_echo(self._head)
+        self._seed_pending(self._head)
         for piece in rest:
             self._overflow(piece)
 
@@ -261,6 +273,22 @@ class LineFeed:
             lines.append(head[start:min(pos, start + ECHO_LINE_MAX)])
             pos = start - 1
         self._echo.extend(reversed(lines))
+
+    def _seed_pending(self, head):
+        """넘침 전환 때 머리 끝의 열린 레코드(parsers.open_record_tail -- 전체 텍스트였다면 넘친 구간의 줄과 이어 붙였을 레코드)를 대기
+        버퍼로 넘긴다. 러너는 표본 창에 머리를 그 레코드 앞까지만 넣는다(head_sample_end -- runner._overflow_detail) -- 그 레코드의
+        결과(이은 줄 또는 단독 줄)는 errno_lines 의 첫 줄로 온다. 그래서 머리·넘친 구간 경계에 걸친 레코드도 전체 텍스트와 같은 표본이다."""
+        self.head_sample_end = len(head)
+        if not (self._errno_max or self._plain_max):
+            return
+        try:
+            tail = parsers.open_record_tail(head)
+        except Exception:  # noqa: BLE001 -- 잇기는 덤이다(T2: 파서 소비자를 끄지 않는다)
+            tail = None
+        if tail is not None:
+            at, lines, size, share = tail
+            self.head_sample_end = at
+            self._pending = [list(lines), size, share]
 
     def _overflow(self, text):
         start = 0
@@ -288,9 +316,16 @@ class LineFeed:
         for name, rx in self._counter_rx:
             if rx.match(line) is not None:
                 self.counters[name] += 1
-        if (self._errno_max and not cut and len(self.errno_lines) < self._errno_max
-                and parsers.errno_line(line)):
-            self.errno_lines.append(line)
+        if self._errno_max or self._plain_max:
+            # 실패 표본 후보 -- errno 를 가진 줄(사유 규칙의 창)과 errno 없는 줄(표시만)을 따로 센다(parsers.SampleWindow 와 같은 몫,
+            # 2026-12-09 리뷰: 한 몫이면 「Failed to copy」 줄이 칸을 차지해 넘친 구간의 ENOSPC 줄을 놓쳤다). 줄은 출력 순서 그대로 한 목록.
+            # 이름의 줄바꿈으로 쪼개진 레코드는 대기 버퍼로 잇는다(_sample_line).
+            try:
+                self._sample_line(line, cut)
+            except Exception:  # noqa: BLE001 -- 잇기는 덤이다: 대기를 버리고 이 줄은 단독으로(카운터·keep 은 그대로 간다)
+                self._pending = None
+                if not cut:
+                    self._take_sample(parsers.sample_line_kind(line), line)
         if self._abort and not self.aborted_seen and parsers.abort_line(line):
             self.aborted_seen = True
         self._echo.append(line[:ECHO_LINE_MAX])
@@ -307,8 +342,50 @@ class LineFeed:
                 self._tail_mem -= old
                 self.keep_gap += 1
 
+    def _sample_line(self, line, cut):
+        """넘친 구간 줄 하나의 표본 몫(parsers 「레코드 잇기」 -- SampleWindow.feed 와 같은 규칙을 줄 단위로). 대기 중인 레코드가 있으면
+        이 줄이 이어지는 줄(새 레코드가 아니고 잘리지 않았고 이은 길이가 상한 안)일 때 붙여 보고 완결되면 이은 글을 표본 줄로 낸다 --
+        이어진 줄은 그 자체로 표본 후보가 아니다(레코드 머리가 아니다). 못 이으면 대기를 비우고(단독 결과) 이 줄을 새로 본다. 단독으로 완결
+        모양이 아닌 레코드 머리는 대기로 들어간다. 출력 순서는 그대로다(대기가 비워질 때까지 다음 표본 줄이 나오지 않는다)."""
+        pending = self._pending
+        if pending is not None:
+            if not cut and parsers.record_continues(line):
+                size = pending[1] + len(parsers.JOIN_SEP) + len(line)
+                if size <= parsers.JOIN_MAX_CHARS:
+                    pending[0].append(line)
+                    pending[1] = size
+                    share = parsers.joined_kind(pending[0])
+                    if share is not None:
+                        self._pending = None
+                        self._take_sample(share, parsers.JOIN_SEP.join(pending[0]))
+                    elif len(pending[0]) > parsers.JOIN_MAX_LINES:
+                        self._flush_pending()
+                    return
+            self._flush_pending()
+        if cut:
+            return
+        share, opened = parsers.sample_record(line)
+        if opened:
+            self._pending = [[line], len(line), share]
+            return
+        self._take_sample(share, line)
+
+    def _flush_pending(self):
+        """대기 레코드를 단독 결과로 낸다(이어 붙여 완결되지 않았다 -- 예전과 같은 표본)."""
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            self._take_sample(pending[2], pending[0][0])
+
+    def _take_sample(self, share, line):
+        if share == "errno" and self._errno_n < self._errno_max:
+            self._errno_n += 1
+            self.errno_lines.append(line)
+        elif share == "plain" and self._plain_n < self._plain_max:
+            self._plain_n += 1
+            self.errno_lines.append(line)
+
     def close(self):
-        """개행 없이 끝난 마지막 줄도 한 줄로 센다(MULTILINE findall 도 그 줄을 센다)."""
+        """개행 없이 끝난 마지막 줄도 한 줄로 센다(MULTILINE findall 도 그 줄을 센다). 이어 붙이기 대기는 단독 결과로 비운다."""
         if self._closed:
             return
         self._closed = True
@@ -316,6 +393,10 @@ class LineFeed:
             line, cut = "".join(self._parts), self._plen > self._line_max
             self._parts, self._plen = [], 0
             self._consume(line, cut)
+        try:
+            self._flush_pending()
+        except Exception:  # noqa: BLE001 -- 잇기는 덤이다
+            self._pending = None
 
     def text(self):
         """파서 입력. 넘침 전 = 원문 그대로(join 뒤 블록을 그 결과 하나로 바꿔 사본 두 벌을 오래 쥐지 않는다). 넘침 = 머리 +
@@ -331,7 +412,8 @@ class LineFeed:
         return self._text
 
     def head_text(self):
-        """넘침 때 머리만(runner._overflow_exact 의 머리 개수·_overflow_detail 의 표본 몫). 넘치지 않았으면 원문 전체."""
+        """넘침 때 머리만(runner._overflow_exact 의 머리 개수·_overflow_detail 의 표본 몫 -- 표본은 head_sample_end 까지만). 넘치지
+        않았으면 원문 전체."""
         return self._head if self.truncated else self.text()
 
     def echo_text(self):
@@ -349,11 +431,11 @@ class LineFeed:
 def stdout_feed(**limits):
     """stdout 파서 입력(카운터·실패 표본·keep)."""
     return LineFeed(head_max=limits.pop("head_max", PARSE_HEAD_MAX), keep=parsers.keep_line,
-                    counters=parsers.LINE_COUNTERS, errno_samples=10, **limits)
+                    counters=parsers.LINE_COUNTERS, errno_samples=10, plain_samples=30, **limits)
 
 
 def stderr_feed(**limits):
-    """stderr 파서 입력(중단 흔적만 -- 파서가 stderr 에서 쓰는 것은 parse_aborted 하나다)."""
+    """stderr 파서 입력(중단 흔적·중단 레코드만 -- 파서가 stderr 에서 쓰는 것은 parse_aborted·parse_dsync_abort(abort_detail) 다)."""
     return LineFeed(head_max=limits.pop("head_max", ERR_PARSE_HEAD_MAX), abort=True, **limits)
 
 
@@ -957,13 +1039,18 @@ def _capture(returncode, out, err):
     stdout, stdout_echo = safe(out, "text"), safe(out, "echo_text")
     stderr, stderr_echo = safe(err, "text"), safe(err, "echo_text")
     out_cut = out.feed_ok and out.feed.truncated
-    err_abort = err.feed_ok and err.feed.truncated and err.feed.aborted_seen
+    err_cut = err.feed_ok and err.feed.truncated
+    err_abort = err_cut and err.feed.aborted_seen
     overflow = None
-    if not out.feed_ok or out_cut or err_abort:
+    if not out.feed_ok or out_cut or err_cut:
+        # stderr_truncated(2026-12-09): stderr 파서 머리(ERR_PARSE_HEAD_MAX)가 잘렸다 -- 러너가 중단 원인(stderr 의 mfu_abort 레코드
+        # 전체로 판정한다)을 버린다(runner._build_summary). stdout 이 상한 안이면 truncated 는 거짓이라 나머지 넘침 규칙은 그대로다.
         overflow = {"truncated": bool(out_cut), "keep_gap": out.feed.keep_gap if out_cut else 0,
                     "parse_lost": not out.feed_ok, "head_text": out.feed.head_text() if out_cut else None,
+                    "head_sample_end": out.feed.head_sample_end if out_cut else None,
                     "counters": dict(out.feed.counters) if out_cut else {},
-                    "errno_lines": list(out.feed.errno_lines) if out_cut else [], "aborted_seen": bool(err_abort)}
+                    "errno_lines": list(out.feed.errno_lines) if out_cut else [], "aborted_seen": bool(err_abort),
+                    "stderr_truncated": bool(err_cut)}
     return ToolCapture(returncode, stdout, stderr, stdout_echo, stderr_echo, overflow)
 
 

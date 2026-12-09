@@ -44,8 +44,9 @@ from .batch_cancel import CANCEL_MARK_EVENT, CANCEL_REASON
 from .db import iso_epoch, iso_plus, utc_now_iso
 from .domain import DataJobState, TERMINAL_DATA_JOB_STATES, chown_problem, managed_abs_path, skip_previewable
 from .execution import ExecStatus, ExecutionError, JobSpec
-from .execution_manifests import (RM_TARGET_KINDS, parse_execution_reason, parse_preflight_reason,
-                                  processes_per_node, worker_pod_count)
+from .execution_manifests import (RM_TARGET_KINDS, TOOL_FAILURE_REASONS, parse_execution_reason,
+                                  parse_preflight_reason, processes_per_node, summary_failure_reason,
+                                  worker_pod_count)
 from .identity import (LDAP_TICK_BUDGET_SECONDS, PRIVILEGE_NEVER, IdentityDeadlineExceeded,
                        IdentityLookupInvalid, IdentityUnavailable, privilege_policy,
                        supplementary_gids_problem, tick_resolve_deadline, valid_supplementary_gids)
@@ -955,14 +956,55 @@ class JobStepper:
             return "ldap_unavailable"
         return reason_code if promoted is None else promoted
 
-    def _run_failure_reason(self, job, phase, ref, *, reason_code):
+    def _run_failure_reason(self, job, phase, ref, *, reason_code, summary=None):
         """미리보기·실행(launcher 가 mpirun 을 돌리는 단계) 실패의 사유 결정 + 진단 로그 박제(read_log 한 번).
         _preflight_reason 과 같은 구조: 러너가 찍은 DMS_EXEC_REASON= 마커(화이트리스트
         execution_manifests.EXECUTION_REASONS)를 잡 사유로 승격하고, 없으면 넘어온 reason_code 로 접는다.
-        2026-10-02: 워커 준비 실패(workers_unreachable)가 첫 마커 -- 예전엔 사유 없는 execution_failed 였다."""
+        2026-10-02: 워커 준비 실패(workers_unreachable)가 첫 마커 -- 예전엔 사유 없는 execution_failed 였다.
+
+        summary(2026-12-09 배치 사유 분석 F2, dms-k8s 6149d550 이식 -- _surface_failed_artifact 가 읽은 summary.json, None = 모름):
+        마커가 없으면 summary 의 도구 사유(execution_manifests.summary_failure_reason -- 단계·화이트리스트 대조)를 쓴다. 단 read_log 에
+        실패한 워커 파드가 있으면 쓰지 않는다 -- 워커가 죽어 도구가 끝난 실행은 summary 사유(도구 출력 판정)가 진짜 원인이 아닐 수
+        있다(execution_failed 가 정직하다). 마커가 늘 이긴다(같은 러너가 같은 값을 쓰므로 도구 사유끼리 어긋나면 exec_reason_mismatch
+        이벤트로 남긴다 -- 워커 셸 마커 identity_groups_not_applied·source/destination_path_redirected 와 러너의 도구 전 거부 마커
+        workers_unreachable·target_path_redirected·target_changed_since_preview 처럼 도구 사유가 아닌 마커는 summary 에 짝이 없어
+        어긋남이 아니다). 시간초과(TimedOut) 분기는 이 함수를 부르지 않는다 -- 시한으로 죽은 실행에 도구 사유를 붙이지 않는다. 실패
+        워커 그물은 read_log 가 돌려주는 파드만 본다(실 어댑터 = launcher + phase Failed 인 워커 -- execution_volcano._read_vcjob_logs 의
+        '-launcher-' 이름 규칙, nsync source-/destination-worker 도 워커다; 지워진·선점된 워커는 안 보인다 -- 그래서 summary 쪽도 도구가
+        스스로 끝낸 종료 코드만 받는다, summary_failure_reason). read_log 가 실패하면(read_failed) 워커를 볼 수 없어 failed_workers 는
+        null(모름)이고 폴백은 쓴다. 취소가 닿은 배치 자식은 폴백을 보지 않는다(_finalize 가 Cancelled 로 바꾼다 -- 취소가 지운 vcjob 의
+        「launcher 없음」이 F2 진단 이벤트에 잡음으로 남지 않게, 2026-12-09 리뷰).
+
+        parse_execution_reason 에 operation 을 넘기지 않는다: dms-k8s 는 옛 잡 이미지의 봉쇄 마커를 쪽별 코드로 다시 가르려고
+        operation= 를 받지만(_LEGACY_REDIRECT_SIDES) ssc 시그니처는 (entries) 하나다 -- 키워드를 옮기면 모든 미리보기·실행 실패가
+        TypeError 로 step_error 루프에 낀다. ssc 고유 신원 종단(identity_changed_at_step·identity_missing_at_step·ldap_unavailable)은
+        큐 재확인·_fail_closed 로 가서 이 함수를 지나지 않는다."""
         raw = self._archive_diag(job, phase, ref)
         promoted = parse_execution_reason(raw)
-        return reason_code if promoted is None else promoted
+        fallback = summary_failure_reason(summary, phase=phase)
+        if promoted is not None:
+            if fallback is not None and promoted in TOOL_FAILURE_REASONS and fallback != promoted:
+                self._repos.observability.record_event(
+                    component="stepper", severity="warning", event_type="exec_reason_mismatch",
+                    payload={"phase": phase, "ref": ref, "marker": promoted, "summary": fallback},
+                    request_id=job.get("request_id"))
+            return promoted
+        if fallback is None:
+            return reason_code
+        if self._batch_cancelling(job) and self._cancel_reached(job):
+            return reason_code
+        entries = list(raw or ())
+        failed_workers = [e[0] for e in entries if "-launcher-" not in str(e[0])]
+        launcher = [e for e in entries if "-launcher-" in str(e[0])]
+        log_state = ("read_failed" if raw is None else "no_launcher" if not launcher
+                     else "launcher_log_missing" if launcher[0][1] is None else "no_marker")
+        used = not failed_workers
+        self._repos.observability.record_event(
+            component="stepper", severity="warning", event_type="exec_reason_from_summary",
+            payload={"phase": phase, "ref": ref, "reason": fallback, "used": used, "log_state": log_state,
+                     "failed_workers": None if raw is None else len(failed_workers)},
+            request_id=job.get("request_id"))
+        return fallback if used else reason_code
 
     def _surface_failed_artifact(self, job, ref, *, promote_counts):
         """실패 잡의 summary 표면화(설계 §2.4). 러너는 도구 비0 종료에도
@@ -988,6 +1030,9 @@ class JobStepper:
                 job["job_id"],
                 artifact_uri=f"{self._artifact_base()}/{job['job_id']}",
                 result_summary=summary, promote_counts=promote_counts)
+        # 읽은 summary 를 돌려준다(2026-12-09 -- _run_failure_reason 의 사유 폴백이 read_summary 를 두 번 하지 않게: 두 번 읽으면
+        # 카드에 남긴 summary 와 사유의 근거가 어긋날 수 있다).
+        return summary
 
     def _job_gone(self, job_id) -> bool:
         """잡 행이 없는가(요청 삭제). 조회 실패는 False(모름 -- 지금처럼 request_id 를 단 채 남긴다)."""
@@ -1390,13 +1435,14 @@ class JobStepper:
                 result_summary=summary)
             self._finalize(job, DataJobState.SUCCEEDED, summary=summary)
             return "Succeeded"
-        self._surface_failed_artifact(job, ref, promote_counts=True)   # 실행 실패의 부분 처리는 실제로 한 일
+        failed_summary = self._surface_failed_artifact(job, ref, promote_counts=True)   # 실행 실패의 부분 처리는 실제로 한 일
         if status == ExecStatus.TIMED_OUT:
             self._finalize(job, DataJobState.TIMED_OUT, reason_code="execution_failed",
                            diag=("execution", ref))
             return DataJobState.TIMED_OUT.value
         # 박제는 _run_failure_reason 이 했다(전이 전) -- diag= 를 다시 넘기지 않는다.
-        reason = self._run_failure_reason(job, "execution", ref, reason_code="execution_failed")
+        reason = self._run_failure_reason(job, "execution", ref, reason_code="execution_failed",
+                                          summary=failed_summary)
         self._finalize(job, DataJobState.FAILED, reason_code=reason)
         return DataJobState.FAILED.value
 
@@ -1493,9 +1539,10 @@ class JobStepper:
             self._finalize(job, DataJobState.TIMED_OUT, reason_code="preview_timed_out",
                            diag=("preview", ref))
             return "TimedOut"
-        self._surface_failed_artifact(job, ref, promote_counts=False)
+        failed_summary = self._surface_failed_artifact(job, ref, promote_counts=False)
         # 박제는 _run_failure_reason 이 했다(전이 전) -- diag= 를 다시 넘기지 않는다(_preflight_reason 과 같은 규칙).
-        reason = self._run_failure_reason(job, "preview", ref, reason_code="preview_failed")
+        reason = self._run_failure_reason(job, "preview", ref, reason_code="preview_failed",
+                                          summary=failed_summary)
         self._finalize(job, DataJobState.FAILED, reason_code=reason)
         return "Failed"
 

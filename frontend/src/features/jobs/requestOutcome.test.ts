@@ -138,6 +138,31 @@ test("실행 실패(도구 사유 + v2): 실제로 반영된 것을 말하고, �
     + "원인은 아래 실행 결과의 「실패 항목」과 실행 출력(stdout.log)에 있습니다.");
 });
 
+test("공간 부족 쓰기 중단(2026-12-09): 배너도 결과 카드와 같은 이야기 -- 원인 위치가 아니라 원인(덜 쓴 파일·공간 확보)", () => {
+  // dms-ssc 는 결과 파일 만료가 없어(DataJob 에 artifacts_expired_at 없음) k8s 시험의 만료 루프 없이 한 번만 본다.
+  const result_summary = { ...V2, returncode: 255, files: null, bytes: null, tool: "dsync", copy_failed: 0, aborted: true,
+    reason: "destination_full", abort: { op: "write", errnos: [28], site: "mfu_io.c:1055" } };
+  const o = outcome({ state: "Failed" }, [job({ state: "Failed", tool: "dsync", reason_code: "destination_full", phase_refs: ALL,
+    transitions: EXEC_TR, result_summary })]);
+  expect(o.next?.text).toContain("목적지 공간 또는 쿼터가 가득 차 파일을 쓰는 도중 도구가 멈췄습니다");
+  expect(o.next?.text).toContain("크기가 다른 파일은 다시 복사됩니다");
+  expect(o.next?.text).not.toContain("stderr.log 의 ABORT 줄");
+  // 러너가 tool_aborted 로 둔 중단(레코드가 섞임·stderr 잘림)은 예전 문장 그대로.
+  const mixed = outcome({ state: "Failed" }, [job({ state: "Failed", tool: "dsync", reason_code: "tool_aborted", phase_refs: ALL,
+    transitions: EXEC_TR, result_summary: { ...result_summary, reason: "tool_aborted" } })]);
+  expect(mixed.next?.text).toContain("stderr.log 의 ABORT 줄");
+  // 중단이 아닌 destination_full(nsync ENOSPC 실패 항목 -- 도구는 멈추지 않고 끝까지 갔다)은 「도구가 멈췄습니다」라 하지 않고
+  // 예전처럼 「실패 항목」을 가리킨다(사유 코드만 보고 공간 중단 문장을 고르지 않는다).
+  const notAborted = { ...V2, returncode: 1, files: 3, bytes: 10, tool: "nsync", dryrun: false, reason: "destination_full",
+    planned: { copy: 5, mkdir: 0, symlink_update: 0, meta_update: 0, remove: 0, skipped_dst_only: 0 },
+    done: { copy: 3, mkdir: 0, symlink_update: 0, meta_update: 0, remove: 0 }, copied_bytes: 10,
+    failures: { total: 2, by_op: { copy: 2 } }, failure_samples: [{ op: "copy", path: "a", errno: 28 }] };
+  const ns = outcome({ state: "Failed" }, [job({ state: "Failed", tool: "nsync", reason_code: "destination_full", phase_refs: ALL,
+    transitions: EXEC_TR, result_summary: notAborted })]);
+  expect(ns.next?.text).not.toContain("도구가 멈췄습니다");
+  expect(ns.next?.text).toContain("「실패 항목」");
+});
+
 test("MPI 중단: 계획 수를 반영으로 말하지 않고(「됐을 수 있습니다」), 원인은 stderr 쪽(ABORT 줄은 stdout.log 에 없다)", () => {
   // d192 리뷰 portal-jobs-12·16: 중단된 dsync 는 마지막 요약 블록이 없다 -- 남은 「Items: 1」은 복사 전 계획 줄이었다. 러너는
   // 이제 수를 null 로 두지만(D6), 옛 값이 실려 와도 aborted 면 반영 수로 읽지 않는다.

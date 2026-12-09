@@ -460,6 +460,45 @@ def test_overflow_head_full_of_item_warnings_still_reports_destination_full():
     assert cap.overflow["truncated"] and "skip the creation" not in cap.stdout[len(cap.overflow["head_text"]):]
 
 
+def _cause_copy(i, errno=13):
+    return (f"{ERR}Failed to open input file `/s/ea{i}' (errno={errno} Permission denied)\n"
+            f"{ERR}Failed to copy `/s/ea{i}' to `/d/ea{i}'\n")
+
+
+_MKNOD_ENOSPC = f"{ERR}File `/d/fifo0' mknod() failed (errno=28 No space left on device)\n"
+_CHOWN_EDQUOT = "".join(f"{ERR}Failed to change ownership on `/d/old{i}' lchown() (errno=122 Disk quota exceeded)\n"
+                        for i in range(6))
+
+
+@pytest.mark.parametrize("pairs", [5, 9])
+def test_overflow_region_sample_lines_match_the_full_text(pairs):
+    # 2026-12-09 리뷰 재현: 넘친 구간의 표본 줄 몫(10)을 「Failed to copy」 줄이 같이 쓰면 원인 5쌍 뒤 ENOSPC 줄을 놓쳐 넘침 모드만
+    # sync_items_failed 였다. errno 줄·errno 없는 줄을 따로 센다 -- 사유·표본이 전체 텍스트와 같다.
+    warns = "".join(f"{TS}Original file exists, skip the creation: `/d/w{i}'\n" for i in range(400))
+    out = _WALKS + warns + "".join(_cause_copy(i) for i in range(pairs)) + _MKNOD_ENOSPC + _FINAL
+    _, s, _ = _run_overflow("dsync", out, rc=1)
+    full = _full("dsync", out, 1)
+    assert s["output_truncated"] is True
+    assert s["reason"] == full["reason"] == "destination_full"
+    assert s["failure_samples"] == full["failure_samples"]
+
+
+def test_overflow_split_between_cause_lines_and_copy_block_matches_the_full_text():
+    # 머리에 원인 9줄, 넘친 구간에 그 copy 9줄 + 속성 EDQUOT -- 머리 표본이 넘친 구간의 같은 경로 copy 줄을 막아야 한다(한 창).
+    causes = "".join(f"{ERR}Failed to open input file `/s/ea{i}' (errno=13 Permission denied)\n" for i in range(9))
+    head = _WALKS + causes
+    rest = ("".join(f"{TS}Original file exists, skip the creation: `/d/w{i}'\n" for i in range(400))
+            + "".join(f"{ERR}Failed to copy `/s/ea{i}' to `/d/ea{i}'\n" for i in range(9)) + _CHOWN_EDQUOT + _FINAL)
+    out = head + rest
+    feeds = _small_feeds(head=len(head) + 8)
+    _, s, _ = _run_overflow("dsync", out, rc=1, feeds=feeds)
+    full = _full("dsync", out, 1)
+    assert s["output_truncated"] is True
+    assert s["reason"] == full["reason"] == "destination_full"
+    assert s["failure_samples"] == full["failure_samples"]
+    assert [x["op"] for x in s["failure_samples"]] == ["open"] * 9 + ["chown"]
+
+
 def test_overflow_dsync_preview_keeps_the_fingerprint_counts_exact():
     walk_errs = "".join(f"{TS}[0] [mfu_flist_walk.c:1] ERROR: Failed to stat: '/s/p{i}' (errno=13 x)\n" for i in range(800))
     out = (f"{TS}Walking source path\n{TS}Walked 9000 items in 0.1 seconds (1.0 items/sec)\n" + walk_errs
@@ -492,7 +531,8 @@ def test_overflow2_ring_drops_lines_and_only_robust_values_remain():
     full = _full("dsync", out, 1)
     assert (s["files"], s["bytes"]) == (None, None)
     assert set(s) == {"returncode", "files", "bytes", "detail_version", "tool", "dryrun", "copy_failed",
-                      "create_failed", "tool_errors", "failure_samples", "output_truncated", "reason"}
+                      "create_failed", "metadata_errors", "write_back_failed", "write_back_truncated", "tool_errors",
+                      "failure_samples", "output_truncated", "reason"}
     assert s["copy_failed"] == full["copy_failed"] == 20 and s["reason"] == "destination_full"
 
 
@@ -520,7 +560,9 @@ def test_overflow_one_huge_line_without_newline_stays_bounded():
     finally:
         tracemalloc.stop()
     assert peak < 2 * 1024 * 1024
-    assert feed.truncated and feed.counters == {"tool_errors": 1, "copy_failed": 1, "create_failed": 0}
+    assert feed.truncated and feed.counters == {"tool_errors": 1, "copy_failed": 1, "create_failed": 0,
+                                                "metadata_errors": 0, "write_back_failed": 0,
+                                                "write_back_truncated": 0}
     assert feed.text() == "" and feed.keep_gap == 0 and feed.errno_lines == []
 
 
@@ -553,6 +595,269 @@ def test_overflow_counters_match_multiline_findall_on_random_output(seed):
     kept = a.stdout[len(head):].split("\n")[:-1]
     it = iter(rest)
     assert all(any(k == r for r in it) for k in kept)
+
+
+# ---- R7b 이름에 \r·\n 이 든 경로의 원인 줄(parsers 「레코드 잇기」, 2026-12-09 BACKLOG) ---------------------------------------------
+# dsync·drm 은 경로를 날것으로 찍어 이름의 줄바꿈(디코더가 \r·\r\n 도 \n 으로 바꾼다)이 오류 레코드를 쪼갠다. 표본 고르기만 이어진 줄(새 레코드가
+# 아닌 줄, ≤ 4줄·4096자)을 붙여 본다 -- 전체 텍스트와 넘침 모드(LineFeed 대기 버퍼, 머리 끝 열린 레코드 넘기기)가 같은 결과여야 한다.
+
+_OPEN = "Failed to open output file"
+_SPACE = "No space left on device"
+
+
+def _split_cause(name, errno=28, text=_SPACE):
+    return f"{ERR}{_OPEN} `/d/{name}' (errno={errno} {text})\n"
+
+
+def _split_copy(name):
+    return f"{ERR}Failed to copy `/s/{name}' to `/d/{name}'\n"
+
+
+def test_split_records_are_joined_for_samples_only():
+    out = (_split_cause("a\nb") + _split_copy("a\nb")                               # 가운데 줄바꿈
+           + _split_cause("c\n", 122, "Disk quota exceeded") + _split_copy("c\n")   # 이름 끝 줄바꿈 -- 이어진 줄이 errno 꼬리뿐
+           + f"{ERR}Source file `/s/d\ne' shorter than expected size of 4 bytes\n" + _split_copy("d\ne")
+           + f"{ERR}Failed to truncate destination file: /d/f\n\ng (errno=28 {_SPACE})\n"
+           + _split_copy("x\ny"))                                                    # 원인 줄을 못 잡은 copy -- 대체 표본
+    s = _full("dsync", out, 1)
+    assert s["failure_samples"] == [
+        {"op": "open", "path": "/d/a\\nb", "errno": 28},
+        {"op": "open", "path": "/d/c\\n", "errno": 122},
+        {"op": "short-read", "path": "/s/d\\ne", "errno": None},
+        {"op": "truncate", "path": "/d/f\\n\\ng", "errno": 28},
+        {"op": "copy", "path": "/s/x\\ny", "errno": None}]
+    assert s["reason"] == "destination_full"
+    # 카운터는 물리 줄의 레코드 머리 그대로다(잇기는 표본만 바꾼다).
+    assert (s["tool_errors"], s["copy_failed"]) == (8, 4) == (len(parsers._ERR_LINE.findall(out)), 4)
+
+
+def test_timestamp_continuations_and_bounds_stop_the_join():
+    # 이어진 줄이 _TS 로 시작하면(진짜 새 레코드와 구별할 수 없다) 잇지 않는다 -- 예전처럼 표본 없음, 카운터도 그대로.
+    forged = f"{ERR}{_OPEN} `/d/a\n{TS}b' (errno=28 {_SPACE})\n"
+    s = _full("dsync", forged, 1)
+    assert "failure_samples" not in s and s["tool_errors"] == 1 and "reason" not in s
+    # 이어 붙일 줄은 4개까지.
+    four = f"{ERR}{_OPEN} `/d/" + "\n".join("abcd") + f"\ne' (errno=28 {_SPACE})\n"
+    assert _full("dsync", four, 1)["failure_samples"] == [{"op": "open", "path": "/d/a\\nb\\nc\\nd\\ne", "errno": 28}]
+    five = f"{ERR}{_OPEN} `/d/" + "\n".join("abcde") + f"\nf' (errno=28 {_SPACE})\n"
+    assert "failure_samples" not in _full("dsync", five, 1)
+    # 이은 글은 4096자까지(레코드 줄 포함).
+    fits = f"{ERR}{_OPEN} `/d/{'x' * 3000}\n{'y' * 800}' (errno=28 {_SPACE})\n"
+    assert len(fits) - 2 <= parsers.JOIN_MAX_CHARS and _full("dsync", fits, 1)["failure_samples"][0]["errno"] == 28
+    over = f"{ERR}{_OPEN} `/d/{'x' * 3000}\n{'y' * 1100}' (errno=28 {_SPACE})\n"
+    assert "failure_samples" not in _full("dsync", over, 1)
+    long_record = f"{ERR}{_OPEN} `/d/{'x' * 4096}\ny' (errno=28 {_SPACE})\n"
+    assert "failure_samples" not in _full("dsync", long_record, 1)
+
+
+def test_join_stops_at_the_first_complete_shape_like_a_planted_line_would():
+    # 이름 "a\nb' (errno=28 x)\nc" 는 앞 조각에서 완결돼 진짜 errno 13 대신 28 을 표본으로 낸다 -- 같은 이름에 「[ts] [r] [f:l] ERROR: …
+    # (errno=28 …)」 줄을 통째로 심어 이미 만들 수 있던 표본이다(parsers 「레코드 잇기」 위조 분석). 카운터는 움직이지 않는다.
+    out = f"{ERR}{_OPEN} `/d/a\nb' (errno=28 x)\nc' (errno=13 Permission denied)\n"
+    s = _full("dsync", out, 1)
+    assert s["failure_samples"] == [{"op": "open", "path": "/d/a\\nb", "errno": 28}] and s["tool_errors"] == 1
+    planted = f"{ERR}{_OPEN} `/d/a\n{ERR}{_OPEN} `/d/b' (errno=28 x)\nc' (errno=13 Permission denied)\n"
+    assert _full("dsync", planted, 1)["reason"] == s["reason"] == "destination_full"
+
+
+def test_joined_samples_leave_the_counter_equations_alone():
+    # 속성만 사유(runner._attributes_only)의 등식은 줄 카운터다. 쪼개진 진짜 utime ENOSPC 레코드는 이제 표본이 되고(예전엔 표본이 없어 사유
+    # 없음), tool_errors == metadata_errors 는 물리 레코드 머리 그대로다.
+    upd = f"{TS}Updating timestamps on newly copied files\n{TS}Completed updating timestamps\n"
+    split = f"{ERR}Failed to change timestamps on `/d/a\nb' utime() (errno=28 {_SPACE})\n"
+    s = _full("dsync", upd + split, 1)
+    assert s["reason"] == "destination_full_attributes" and (s["tool_errors"], s["metadata_errors"]) == (1, 1)
+    assert s["failure_samples"] == [{"op": "utime", "path": "/d/a\\nb", "errno": 28}]
+    # 제거 단계 errno(타입 교체 사유의 근거)는 물리 줄만 본다 -- 쪼개진 unlink 레코드의 errno 는 더하지 않는다.
+    unlink = f"{ERR}Failed to unlink `/d/u\nv' (errno=13 Permission denied)\n"
+    assert parsers._mfu_failures(unlink) == ([{"op": "unlink", "path": "/d/u\\nv", "errno": 13}], [])
+
+
+_SPLIT_BLOCK = (_split_cause("a\nb") + _split_copy("a\nb") + f"{ERR}{_OPEN} `/d/c\n{TS}d' (errno=28 x)\n"
+                + _split_cause("e\n", 30, "Read-only file system") + _split_copy("e\n") + _split_copy("p\nq\nr"))
+
+
+@pytest.mark.parametrize("where", ["head", "overflowed"])
+def test_overflow_split_names_match_the_full_text(where):
+    warns = "".join(f"{TS}Original file exists, skip the creation: `/d/w{i}'\n" for i in range(400))
+    out = _WALKS + (_SPLIT_BLOCK + warns if where == "head" else warns + _SPLIT_BLOCK) + _FINAL
+    _, s, _ = _run_overflow("dsync", out, rc=1)
+    full = _full("dsync", out, 1)
+    assert s["output_truncated"] is True
+    assert s["failure_samples"] == full["failure_samples"] == [
+        {"op": "open", "path": "/d/a\\nb", "errno": 28}, {"op": "open", "path": "/d/e\\n", "errno": 30},
+        {"op": "copy", "path": "/s/p\\nq\\nr", "errno": None}]
+    assert s["reason"] == full["reason"] == "destination_full"
+    assert s["tool_errors"] == full["tool_errors"] and s["copy_failed"] == full["copy_failed"] == 3
+
+
+@pytest.mark.parametrize("cont,in_head", [(1, 0), (2, 0), (2, 1), (4, 0), (4, 3)])
+def test_overflow_record_split_across_the_head_boundary_matches_the_full_text(cont, in_head):
+    # 머리 끝에 레코드 줄(+ 이어진 줄 in_head 개), 나머지 이어진 줄은 넘친 구간 -- LineFeed 가 그 레코드를 넘친 구간 쪽으로 넘기고
+    # (head_sample_end) 러너가 표본 창의 머리를 그 앞에서 자른다. 전체 텍스트와 같은 표본·사유여야 한다.
+    name = "\n".join(f"n{i}" for i in range(cont + 1))
+    pre = _WALKS + "".join(_cause_copy(i) for i in range(3))
+    record = _split_cause(name)
+    in_head_text = "".join(f"{ln}\n" for ln in record.split("\n")[:in_head + 1])
+    out = pre + record + _split_copy(name) + _dir_exists_warns(400) + _FINAL
+    cap = _compat(out, rc=1, feeds=_small_feeds(head=len(pre) + len(in_head_text) + 1))
+    assert cap.overflow["head_text"] == pre + in_head_text and cap.overflow["head_sample_end"] == len(pre)
+    _, s, _ = _run_overflow("dsync", out, rc=1, feeds=_small_feeds(head=len(pre) + len(in_head_text) + 1))
+    full = _full("dsync", out, 1)
+    assert full["failure_samples"][-1] == {"op": "open", "path": "/d/" + name.replace("\n", "\\n"), "errno": 28}
+    assert s["failure_samples"] == full["failure_samples"]
+    assert s["reason"] == full["reason"] == "destination_full"
+
+
+def test_overflow_boundary_record_followed_by_a_timestamp_line_is_not_joined():
+    # 머리 끝의 열린 레코드 다음 줄(넘친 구간 첫 줄)이 _TS 로 시작하면 잇지 않는다 -- 전체 텍스트와 같이 표본 없음.
+    pre = _WALKS + _cause_copy(0)
+    record = f"{ERR}{_OPEN} `/d/c\n"
+    out = pre + record + f"{TS}d' (errno=28 x)\n" + _dir_exists_warns(400) + _FINAL
+    cap = _compat(out, rc=1, feeds=_small_feeds(head=len(pre) + len(record) + 1))
+    assert cap.overflow["head_sample_end"] == len(pre)
+    _, s, _ = _run_overflow("dsync", out, rc=1, feeds=_small_feeds(head=len(pre) + len(record) + 1))
+    full = _full("dsync", out, 1)
+    assert s["failure_samples"] == full["failure_samples"] == [{"op": "open", "path": "/s/ea0", "errno": 13}]
+    assert s["reason"] == full["reason"] == "sync_items_failed"
+
+
+def test_overflow_boundary_record_already_at_the_join_limit_is_closed_like_the_full_text():
+    # 머리가 레코드 줄 + 이어진 줄 4개(JOIN_MAX_LINES)를 이미 담았으면 전체 텍스트도 더 잇지 않는다 -- 열린 레코드로 넘기지 않는다
+    # (parsers.open_record_tail 의 줄 수 상한). 넘겼다면 넘친 구간의 다섯째 줄과 이어 전체 텍스트에 없는 errno 28 표본이 생긴다.
+    name = "\n".join(f"n{i}" for i in range(6))                                   # 이어진 줄 5개
+    pre = _WALKS + "".join(_cause_copy(i) for i in range(3))
+    record = _split_cause(name)
+    in_head_text = "".join(f"{ln}\n" for ln in record.split("\n")[:5])            # 레코드 줄 + 이어진 줄 4개
+    out = pre + record + _dir_exists_warns(400) + _FINAL
+    cap = _compat(out, rc=1, feeds=_small_feeds(head=len(pre) + len(in_head_text) + 1))
+    assert cap.overflow["head_text"] == pre + in_head_text
+    assert cap.overflow["head_sample_end"] == len(pre) + len(in_head_text)
+    _, s, _ = _run_overflow("dsync", out, rc=1, feeds=_small_feeds(head=len(pre) + len(in_head_text) + 1))
+    full = _full("dsync", out, 1)
+    assert [x["errno"] for x in full["failure_samples"]] == [13, 13, 13]
+    assert s["failure_samples"] == full["failure_samples"]
+    assert s["reason"] == full["reason"] == "sync_items_failed"
+
+
+def test_overflow_display_samples_keep_ten_short_read_pairs_like_the_full_text():
+    # 넘친 구간의 errno 없는 후보 몫(stdout_feed plain_samples 30)은 표시 표본 10개를 채울 만큼이다 -- short-read 원인 줄과 같은 경로의
+    # 대체 copy 줄이 쌍으로 와도(copy 는 SampleWindow 의 중복 제거로 빠진다) 전체 텍스트와 같은 10개.
+    pairs = "".join(f"{ERR}Source file `/s/sr{i}' shorter than expected size of 4 bytes\n" + _split_copy(f"sr{i}")
+                    for i in range(10))
+    out = _WALKS + _dir_exists_warns(400) + pairs + _FINAL
+    _, s, _ = _run_overflow("dsync", out, rc=1)
+    full = _full("dsync", out, 1)
+    assert s["output_truncated"] is True
+    assert [x["path"] for x in full["failure_samples"]] == [f"/s/sr{i}" for i in range(10)]
+    assert s["failure_samples"] == full["failure_samples"]
+
+
+def test_overflow_join_respects_the_char_cap_like_the_full_text():
+    # 이은 글 상한(4096자)은 넘친 구간의 대기 버퍼에도 같다 -- 넘으면 잇지 않는다(전체 텍스트와 같은 표본·사유: 숨은 errno 28 을 꺼내지
+    # 않는다).
+    rec = f"{ERR}{_OPEN} `/d/{'a' * 50}\n{'b' * 4100}' (errno=28 {_SPACE})\n"
+    out = _WALKS + _dir_exists_warns(400) + _cause_copy(0) + rec + _FINAL
+    _, s, _ = _run_overflow("dsync", out, rc=1)
+    full = _full("dsync", out, 1)
+    assert s["output_truncated"] is True
+    assert full["failure_samples"] == [{"op": "open", "path": "/s/ea0", "errno": 13}]
+    assert s["failure_samples"] == full["failure_samples"]
+    assert s["reason"] == full["reason"] == "sync_items_failed"
+
+
+def test_overflow_record_that_never_completes_falls_back_like_the_full_text():
+    # 대기 버퍼의 레코드가 끝내 완결되지 않으면 단독 결과(대체 copy 표본)로 낸다 -- 이어진 줄이 상한(4줄)을 넘을 때(_flush_pending)와
+    # 출력이 그 레코드로 끝날 때(close) 모두 전체 텍스트와 같다.
+    over_limit = f"{ERR}Failed to copy `/s/x' to `/d/a\n\n\n\n\nb'\n"
+    at_end = f"{ERR}Failed to copy `/s/y' to `/d/b\n"
+    for out, src in ((_WALKS + _dir_exists_warns(400) + over_limit + _FINAL, "/s/x"),
+                     (_WALKS + _dir_exists_warns(400) + at_end, "/s/y")):
+        _, s, _ = _run_overflow("dsync", out, rc=1)
+        full = _full("dsync", out, 1)
+        assert s["output_truncated"] is True, src
+        assert full["failure_samples"] == [{"op": "copy", "path": src, "errno": None}], src
+        assert s["failure_samples"] == full["failure_samples"], src
+
+
+def test_carriage_return_in_a_name_reads_like_a_newline_after_decoding():
+    # 디코더(T3)가 \r·\r\n 을 \n 으로 바꾼다 -- 이름의 \r 은 표본 경로에 "\n" 으로 보이고 \r\n 은 「\n」 하나다(구별할 수 없다).
+    raw = (f"{ERR}{_OPEN} `/d/a\rb' (errno=28 {_SPACE})\n{ERR}Failed to copy `/s/a\rb' to `/d/a\rb'\n"
+           f"{ERR}{_OPEN} `/d/c\r\nd' (errno=122 Disk quota exceeded)\n")
+    want = [{"op": "open", "path": "/d/a\\nb", "errno": 28}, {"op": "open", "path": "/d/c\\nd", "errno": 122}]
+    cap = _streaming(raw, rc=1, chunk=7)
+    assert "\r" not in cap.stdout and cap.overflow is None
+    assert _build_summary("dsync", cap.stdout, 1, "/x", stderr=cap.stderr)["failure_samples"] == want
+    # 넘침 모드(넘친 구간에 같은 줄)도 같다.
+    out = _WALKS + _dir_exists_warns(400) + raw + _FINAL
+    cap = _streaming(out, rc=1, chunk=7, feeds=_small_feeds())
+    assert cap.overflow["truncated"] is True
+    s = _build_summary("dsync", cap.stdout, 1, "/x", stderr=cap.stderr, overflow=cap.overflow)
+    assert s["failure_samples"] == want and s["reason"] == "destination_full"
+
+
+def test_split_record_flood_stays_bounded_and_linear():
+    # 열린 레코드 + 이어진 줄 5개(상한 4를 넘어 늘 단독 결과 -- 표본 없음)가 끝없이 와도 대기 버퍼는 레코드 하나(≤ 4096자)뿐이고 표본 줄도
+    # 생기지 않는다. 전체 텍스트 쪽도 레코드마다 상수 일이다(이어진 줄 끝 찾기를 4096자 창 안에서만).
+    rec = f"{ERR}{_OPEN} `/d/" + "\n".join("q" * 200 for _ in range(6)) + "\n"
+    feed = stream.stdout_feed(head_max=4096, keep_half=1024)
+    tracemalloc.start()
+    try:
+        for _ in range(2000):
+            feed.push(rec)
+            assert feed._pending is None or len(parsers.JOIN_SEP.join(feed._pending[0])) <= parsers.JOIN_MAX_CHARS
+        feed.close()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert feed.truncated and feed.errno_lines == [] and feed._pending is None and peak < 1 << 20
+    assert feed.counters["tool_errors"] + parsers.count_lines(feed.head_text())["tool_errors"] == 2000
+    text = rec * 2000 + f"{ERR}{_OPEN} `/d/z' (errno=28 {_SPACE})\n"
+    started = time.monotonic()
+    assert parsers.failure_samples(text) == [{"op": "open", "path": "/d/z", "errno": 28}]
+    assert time.monotonic() - started < 5
+
+
+_REC_NAMES = ("a", "a\nb", "c\n", "\nd", "e\n\nf", "g\nh\ni\nj\nk", "l\nm\nn\no\np\nq", "r' (errno=28 z)\ns",
+              "t\n" + TS + "u", "v`w", "x' to `y\nz")
+
+
+def _rand_record(rnd, i):
+    name = f"{i}{rnd.choice(_REC_NAMES)}"
+    kind = rnd.randrange(7)
+    if kind == 0:
+        return f"{ERR}{_OPEN} `/d/{name}' (errno={rnd.choice((2, 5, 13, 28, 30, 122))} x)\n"
+    if kind == 1:
+        return f"{ERR}Failed to copy `/s/{name}' to `/d/{name}'\n"
+    if kind == 2:
+        return f"{ERR}Source file `/s/{name}' shorter than expected size of 4 bytes\n"
+    if kind == 3:
+        return f"{ERR}Failed to truncate destination file: /d/{name} (errno=28 x)\n"
+    if kind == 4:
+        return f"{TS}Original file exists, skip the creation: `/d/{name}'\n"
+    if kind == 5:
+        return f"{ERR}Failed to fsync output file `/d/{name}' (errno={rnd.choice((5, 28))} x)\n"
+    return f"{TS}[0] [mfu_flist_walk.c:1] ERROR: Failed to stat: '/s/{name}' (errno=13 x)\n"
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_overflow_samples_match_the_full_text_on_random_split_names(seed):
+    rnd = random.Random(seed)
+    body = "".join(_rand_record(rnd, i) for i in range(rnd.randint(5, 25)))
+    out = _WALKS + body + _dir_exists_warns(rnd.randint(0, 40)) + _FINAL
+    head = rnd.randint(len(_WALKS) // 2, len(out) - len(_FINAL))
+    # 홀수 시드는 머리가 몸통의 어느 ERROR 레코드 머리 줄 끝에서 끝나게 -- 레코드가 머리·넘친 구간 경계에 걸치는 경우를 자주 만든다.
+    ends = [out.index("\n", m.start()) for m in parsers._ERR_LINE.finditer(out, len(_WALKS), len(_WALKS) + len(body))]
+    if seed % 2 and ends:
+        head = rnd.choice(ends) + 1 + rnd.choice((0, 1))
+    a = _compat(out, rc=1, feeds=_small_feeds(head=head, keep_half=1 << 20))
+    b = _streaming(out, rc=1, feeds=_small_feeds(head=head, keep_half=1 << 20), chunk=rnd.randint(7, 500))
+    assert a == b and a.overflow["truncated"] is True
+    full = _full("dsync", out, 1)
+    over = _build_summary("dsync", a.stdout, 1, "/x", stderr=a.stderr, overflow=a.overflow)
+    assert over.get("failure_samples") == full.get("failure_samples")
+    assert over.get("reason") == full.get("reason")
+    assert (over["tool_errors"], over["copy_failed"]) == (full["tool_errors"], full["copy_failed"])
 
 
 # ---- R8 로그 상한·메모리 -----------------------------------------------------------------------------------------------------
@@ -633,6 +938,16 @@ def test_memory_stays_bounded_on_a_large_mixed_flood():
         tracemalloc.stop()
     assert out.truncated and out.counters["copy_failed"] > 40000
     assert peak <= 4 * sum(caps.values()) + 2 * (1 << 20)
+
+
+def test_overflow_errno_less_sample_candidates_are_capped():
+    # 넘친 구간의 errno 없는 표본 후보(대체 copy·short-read)도 몫 상한(stdout_feed plain_samples 30)에서 멈춘다 -- 넘침 모드는 런처
+    # 메모리를 묶으려고 있다(위 시험의 errno 줄 몫과 짝).
+    feed = stream.stdout_feed(head_max=4096, keep_half=1024)
+    feed.push(_dir_exists_warns(200))
+    feed.push("".join(f"{ERR}Failed to copy `/s/c{i}' to `/d/c{i}'\n" for i in range(2000)))
+    feed.close()
+    assert feed.truncated and len(feed.errno_lines) == 30 and feed.counters["copy_failed"] == 2000
 
 
 # ---- R9 쓰기 백로그·진행 우선 ---------------------------------------------------------------------------------------------------
@@ -941,10 +1256,25 @@ def test_stderr_overflow_still_sees_an_abort_past_the_head():
     feeds = (stream.stdout_feed(), stream.stderr_feed(head_max=512))
     cap = _compat(DSYNC_OK, err, 1, feeds=feeds)
     assert cap.overflow == {"truncated": False, "keep_gap": 0, "parse_lost": False, "head_text": None,
-                            "counters": {}, "errno_lines": [], "aborted_seen": True}
+                            "head_sample_end": None, "counters": {}, "errno_lines": [], "aborted_seen": True,
+                            "stderr_truncated": True}
     s = _build_summary("dsync", cap.stdout, 1, "/x", stderr=cap.stderr, overflow=cap.overflow)
     assert s["aborted"] is True and s["reason"] == "tool_aborted" and s["files"] is None
     assert "output_truncated" not in s
+
+
+def test_stderr_head_cut_without_an_abort_past_it_still_drops_the_cause():
+    # stderr 파서 머리가 잘렸으면 넘친 구간에 ABORT 줄이 없어도 overflow 를 싣는다(_capture 의 err_cut -- stdout 이 작아도). 머리의 쓰기
+    # ENOSPC 레코드 뒤에 못 본 레코드(EIO 일 수 있다)가 있었을 수 있어 러너가 원인을 버린다(tool_aborted, abort 키 없음).
+    err = ("ABORT: rank 0 on h: Failed to write file /d/f errno=28 (No space left on device) @ /b/mfu_io.c:1055\n"
+           + "".join(f"noise line {i} " + "x" * 60 + "\n" for i in range(100)))
+    cap = _compat("", err, 255, feeds=(stream.stdout_feed(), stream.stderr_feed(head_max=2048)))
+    assert cap.overflow is not None and cap.overflow["truncated"] is False
+    assert cap.overflow["stderr_truncated"] is True and cap.overflow["aborted_seen"] is False
+    s = _build_summary("dsync", cap.stdout, 255, "/x", stderr=cap.stderr, overflow=cap.overflow)
+    assert s["aborted"] is True and s["reason"] == "tool_aborted" and "abort" not in s
+    # 잘리지 않았으면 같은 레코드가 원인을 말한다(대조).
+    assert _build_summary("dsync", "", 255, "/x", stderr=err)["reason"] == "destination_full"
 
 
 # ---- R15 조기 종료 ----------------------------------------------------------------------------------------------------------

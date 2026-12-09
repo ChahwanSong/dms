@@ -22,16 +22,21 @@ dsync Items와 일치」는 틀렸다(포탈 괴리 [20]): nsync 합은 계획�
 summary v2 상세 키(parse_tool_detail -- 찾은 것만, 없음 = 모름 또는 해당 없음):
 
   공통          failure_samples([{op, path, errno}] ≤10 -- path 만 도구 문자열, 256자), aborted(stderr 의 MPI 중단 흔적만)
+  dsync·drm 중단 abort({op: write|read|other, errnos: [≤8], site: "파일:줄"|null} -- stderr 의 mfu_abort 레코드, 경로 없음,
+                aborted 일 때만 -- parse_dsync_abort, 2026-12-09)
   nsync         planned·done·copied_bytes(실행)·planned_bytes(미리보기)·type_changes·type_change_needs_delete·failures·
                 type_change_refused(= failures.by_op["replace-dir"])·skipped_special·not_attempted·stopped_early·stop_cause·
                 scan_errors(양쪽 역할 합)·source_scan_errors(그중 소스 쪽 -- 「Source scan had N error(s): --delete is off」,
                 --delete 가 실제로 꺼졌을 때만 찍힌다)·delete_disabled·metadata_ignored·metadata_failed·noatime_fallbacks
   dsync 미리보기 source_items·skipped_special·scan_incomplete·delete_disabled·tool_errors
   dsync 실행    copied_items·copy_failed(「Failed to copy」 줄 수 그대로)·create_failed(mkdir()·symlink()·mknod() 실패 줄 수)·
+                metadata_errors(속성 적용 실패 **줄** 수 -- 2026-12-09)·write_back_failed(지연 쓰기 fsync·close 실패 줄 수)·
+                write_back_truncated(그 뒤 0 바이트로 비운 WARN 줄 수 -- 둘 다 2026-12-09 리뷰, 포탈의 「비웠다」 근거)·
                 copied_bytes·removed·remove_failed·type_change_refused·skipped_special·scan_incomplete(소스 walk 오류가 있었다 --
                 개수는 찍지 않는다, 참일 때만)·delete_disabled·tool_errors
   drm           target_items(미리보기)·removed·remove_failed(실행)·tool_errors
-  내부(_ 머리)  사유 판정 근거 -- 러너가 summary 에 싣지 않는다(_type_change_dir_refused·_remove_errnos, dsync 실행)
+  내부(_ 머리)  사유 판정 근거 -- 러너가 summary 에 싣지 않는다(_type_change_dir_refused·_remove_errnos, dsync 실행;
+                _abort_class(중단 원인 full|read_only), _source_links_gone(dsync 미리보기 -- 2026-12-09))
 
 줄 머리 고정(d192): 요약 줄 정규식은 전부 MFU 로그 접두사 "[YYYY-MM-DDTHH:MM:SS] "(오류 줄은 그 뒤 "[rank] [file:line]
 ERROR: ")에 붙여 MULTILINE 으로 줄 머리부터 맞춘다 -- 앵커가 없으면 경로 텍스트 한가운데의 같은 문구가 요약 행세를 했다.
@@ -41,7 +46,8 @@ ERROR: ")에 붙여 MULTILINE 으로 줄 머리부터 맞춘다 -- 앵커가 없
 찍지 않는다), dsync Removed 는 한 번만(넘치면 모름), Remove failed 는 마지막 Removed **뒤**의 첫 줄만, dsync 최종 블록은
 마지막 walk 요약과 timestamp 단계 머리 줄 사이에 정확히 하나만(_sync_final_block). 남는 위험: dsync·drm 의 항목 실패 줄
 (failure_samples·errno)은 이름에 심은 가짜 줄로 **더해질** 수 있다(진짜 줄을 지우지는 못한다) -- 러너의 사유 규칙이 이를
-어디까지 믿는지는 runner._derive_reason 이 적는다. dsync 최종 블록에 남는 위험은 _sync_final_block 이 적는다.
+어디까지 믿는지는 runner._derive_reason 이 적는다. dsync 최종 블록에 남는 위험은 _sync_final_block 이 적는다. 이름의 줄바꿈이 쪼갠
+오류 레코드는 표본 고르기만 다시 잇는다(「레코드 잇기」 -- 카운터는 물리 줄 그대로, 위조 분석은 그 주석).
 
 넘침 모드(2026-11-26 sync 진행률 설계 §1.4 -- 러너가 출력을 스트리밍으로 받는다, stream.LineFeed): 결합 문자열의 메모리가
 상한(64 MiB) 이하면 파서는 지금과 **같은 문자열**을 받는다(이 모듈의 함수는 그대로). 넘치면 파서 입력은 「앞부분(완결 줄만) +
@@ -50,7 +56,9 @@ ERROR: ")에 붙여 MULTILINE 으로 줄 머리부터 맞춘다 -- 앵커가 없
 화이트리스트(_KEEP_ERROR_LINES)만 남긴다. 그래서 끝에 찍히는 요약(dsync 최종 블록·timestamp 머리 줄·drm Removed·nsync
 Planned/Completed)은 늘 남고, 링이 줄을 밀어내지 않았으면(keep_gap 0) 진짜 요약 줄이 빠지지 않아 「가짜는 더할 수만 있다」와
 개수 상한 규칙이 그대로 선다. 넘친 구간의 항목 줄은 줄 단위로만 센다(LINE_COUNTERS -- MULTILINE findall 과 같은 수,
-errno_line·abort_line). 어느 값을 믿고 어느 값을 모름으로 두는지는 runner._overflow_detail 이 정한다."""
+sample_line_kind·abort_line). 실패 표본 후보는 줄 단위로 고르되 쪼개진 레코드는 작은 대기 버퍼로 잇는다(sample_record·joined_kind·
+open_record_tail -- 전체 텍스트의 SampleWindow 와 같은 규칙, 머리 끝에서 열린 레코드도 넘친 구간 쪽으로 넘겨 같은 결과를 낸다).
+어느 값을 믿고 어느 값을 모름으로 두는지는 runner._overflow_detail 이 정한다."""
 import json
 import re
 
@@ -191,8 +199,10 @@ _ERR_LINE = re.compile(_ERR, re.MULTILINE)
 # 제거 단계(mfu_flist_remove.c remove_type) 실패 연산 -- 복사 단계의 unlink 는 #if 0 이라 dsync 출력의 이 셋은 전부 제거 단계다.
 _REMOVE_OPS = frozenset({"unlink", "rmdir", "remove"})
 # dsync·drm 의 항목 실패 줄: 「`경로'」 하나와 「(errno=N 이유)」 꼬리를 가진 ERROR 줄(mfu_flist_copy.c·mfu_flist_remove.c --
-# "Failed to unlink `p' (errno=13 ...)", "Write error when copying from `a' to `b' (errno=28 ...)", "Create `p' mkdir()
+# "Failed to unlink `p' (errno=13 ...)", "Failed to open output file `p' (errno=28 ...)", "Create `p' mkdir()
 # failed (errno=..."). 머리 = 첫 백틱 앞, 경로 = 마지막 「'」까지(날 경로는 「'」를 품을 수 있다), 꼬리에는 백틱이 없다.
+# 「Write error / Read error when copying … (errno=」(1784·1834)는 POSIX 에서 찍히지 않는다 -- mfu_pwrite·mfu_pread 가 먼저 중단한다
+# (_ABORT_ERRNO 주석). 머리 매핑(write·read)은 다른 백엔드·옛 포크 출력을 위해 남긴다.
 # walk 오류("Failed to stat: '<경로>'")는 작은따옴표라 빠진다 -- 목적지가 아직 없는 정상 상황도 거기 있다.
 _MFU_ERRNO_LINE = re.compile(_ERR + r"([^`\n]*)`(.*)'([^`\n]*?)\(errno=(\d+)[ )][^\n]*$", re.MULTILINE)
 # 머리 → 연산 이름(포탈 opLabel 이 한국어로 바꾼다; 모르는 이름은 원문). 순서 = 우선순위(긴 접두 먼저).
@@ -200,7 +210,15 @@ _MFU_FAILED_TO_OPS = (
     ("open input", "open"), ("open output", "open"), ("open directory", "opendir"),
     ("change ownership", "chown"), ("change permissions", "chmod"), ("change timestamps", "utime"),
     ("changeback timestamps", "utime"), ("chmod", "chmod"), ("read link", "readlink"),
+    # 미리보기 링크 비교(mfu_util.c 1028·1035 -- 2026-12-09 F4: 예전엔 첫 낱말 「read」로 떨어져 「소스 읽기 실패」처럼 보였다).
+    ("read source link", "readlink"), ("read destination link", "readlink"),
     ("get list of extended", "xattr"), ("get value", "xattr"), ("set value", "xattr"),
+    # 지연 쓰기 오류(포크 -- 2026-12-09 BACKLOG 「dsync 지연 쓰기 오류가 버려진다」): 목적지 fd 의 fsync·close 가 실패하면 포크가
+    # "Failed to fsync|close output file `<목적지>' (errno=N …)" + 「Failed to copy」(rc 1)를 찍는다. ENOSPC·EDQUOT 를 close·fsync 로
+    # 미루는 파일시스템(NFS 계열)의 공간 부족이 여기로 온다 -- errno 꼬리 줄이라 사유 규칙 2(표본 errno ∩ {28, 122})가 그대로 가른다.
+    # 뒤따르는 「Truncated `<목적지>' to 0 bytes after a failed write-back …」는 WARN(수준 단어 없음)이라 tool_errors 에 들지 않는다.
+    # 비웠는지는 표본이 아니라 줄 카운터 write_back_failed·write_back_truncated 가 말한다(_DSYNC_WRITE_BACK_FAILED 주석).
+    ("fsync output", "fsync"), ("close output", "close"),
     ("truncate", "truncate"), ("unlink", "unlink"), ("rmdir", "rmdir"), ("remove", "remove"), ("copy", "copy"),
 )
 _FAILURE_SAMPLES_MAX = 10
@@ -210,12 +228,202 @@ _FAILURE_PATH_MAX = 256
 # 예전의 stdout 줄 머리 검사는 진짜 중단을 한 번도 잡지 못하고 위조 통로만 열었다(d192 리뷰: drm·dsync 는 경로를 날것으로 찍어
 # 이름 "a\nABORT: x" 하나가 부분 rm 을 tool_aborted 로 바꿨다) -- 그래서 stdout 은 보지 않는다.
 _ABORT_STDERR = re.compile(r"MPI_ABORT was invoked|(?:^| )ABORT: ", re.MULTILINE)
+# 중단 원인(2026-12-09 배치 사유 분석 F1·F3 -- 실 배치 Failed 61건이 원인 없는 tool_aborted 였다): dsync 의 데이터 쓰기·읽기가 실패하면
+# mfu_pwrite·mfu_pread 가 5번 재시도한 뒤 MFU_ABORT(-1) 한다(포크 7a3189c mfu_io.c 1013·1055 -- rc 255). 그 원인은 stdout ERROR 줄이
+# 아니라 stderr 의 mfu_abort 레코드에만 있다: "ABORT: rank X on HOST: Failed to write file <날 경로> errno=28 (No space left on device)
+# @ <빌드 경로>/mfu_io.c:1055"(rank 마다 한 레코드, mfu_abort 는 세 번 나눠 써서 rank 사이에 섞일 수 있다 -- np8 실측 1/30). 그래서
+# 줄 구조를 믿지 않고 stderr 전체에서 센다(parse_dsync_abort). 「Write error when copying … (errno=28」 ERROR 줄은 POSIX 에서 찍히지
+# 않는다(그 전에 중단한다) -- 데이터 쓰기 ENOSPC 는 늘 이 중단이다.
+_ABORT_ERRNO = re.compile(r"errno=(\d+) \(([^()\n]*)\)")
+_ABORT_TAIL = re.compile(r" @ (\S+):(\d+)[ \t]*$", re.MULTILINE)
+_ABORT_SITE_FILE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_ABORT_WRITE = "Failed to write file "
+_ABORT_READ = "Failed to read file "
+_ABORT_ERRNOS_MAX = 8
+_ABORT_IO_SITE = "mfu_io.c"
+# 속성 적용 실패 줄(mfu_flist_copy.c 485·512·650 -- "Failed to change ownership|permissions|timestamps on `<날 목적지 경로>' …", 2026-12-09
+# F6). 항목 수가 아니라 **줄 수**다: 한 항목이 chown·chmod·utime 줄을 따로 내고, 다시 복사된 파일은 복사 단계와 갱신 단계(dsync.c 2386-2401
+# -- 이미 있는 항목의 uid·gid·모드·시각 맞추기)에서 두 번 낼 수 있다. 그래서 nsync 의 metadata_failed(화면이 「항목 N개」로 읽는다)와
+# 다른 키 metadata_errors 로 싣는다. 머리만 센다(이름의 줄바꿈이 줄을 쪼개도 한 번). 소스 쪽 「changeback timestamps」(drm·noatime)는
+# 넣지 않는다 -- 속성만 실패한 사유(runner._derive_reason)의 「전부 속성 줄」 등식을 깨서 일반 사유로 떨어진다(안전한 쪽).
+_DSYNC_META_ERROR = re.compile(_ERR + r"Failed to change (?:ownership|permissions|timestamps) on `", re.MULTILINE)
+# 지연 쓰기 실패(fsync·close -- _MFU_FAILED_TO_OPS 주석) 줄 수와 그 뒤 비우기 성공 WARN 줄 수(2026-12-09 리뷰: 포탈의 「0 바이트로
+# 비웠다」 근거). 포크(mfu_flist_copy.c mfu_copy_files)는 실패 줄을 복사 루프에서 찍고, 배리어 뒤 그 파일의 「Failed to copy」와 함께
+# 비우기 결과(성공 WARN 「Truncated `<목적지>' …」 또는 「Failed to truncate destination file: …」 ERROR)를 **파일당 한 번** 찍는다 --
+# 한 파일의 청크를 여러 rank 가 쓰면 실패 줄은 rank 마다 날 수 있다. 그래서 비우기 줄 수 ≥ 실패 줄 수면 실패 줄마다 그 파일을 비운
+# 것이고(그때만 포탈이 비웠다고 말한다), 모자라면 비우기 실패·중복·중단 중 하나라 단정하지 않는다(안전한 쪽). 표본(앞 10개)으로는 못
+# 가른다: 비우기 실패 줄은 실패 줄보다 늦게(배리어 뒤) 와 창 밖으로 밀리기 쉽다. 머리만 센다(이름의 줄바꿈이 줄을 쪼개도 한 번 --
+# 줄 카운터 공통). 위조: 이름에 「\n[ts] Truncated `」를 심으면 비우기 수가 늘어 비우지 못한 다른 파일을 「비웠다」로 보일 수 있다 --
+# 바뀌는 것은 그 이름을 지은 사람 자신의 잡의 안내 문구뿐이고(진짜 실패 줄은 stdout.log 에 남는다) 사유·다른 카운터는 이 수를 보지
+# 않는다(runner._derive_reason 의 「가짜 줄은 더할 수만 있다」와 같은 범위).
+_DSYNC_WRITE_BACK_FAILED = re.compile(_ERR + r"Failed to (?:fsync|close) output file `", re.MULTILINE)
+_DSYNC_WRITE_BACK_TRUNCATED = re.compile(_TS + r"Truncated `", re.MULTILINE)
+# 복사 실패의 원인 줄 중 _MFU_ERRNO_LINE(백틱 + errno 꼬리) 밖의 모양(2026-12-09 F5 -- 실 배치 2건이 「Failed to copy」만 세고 표본이
+# 비었다). dsync 는 파일 실패를 「원인 줄 + Failed to copy `src' to `dst'」(mfu_flist_copy.c 2256, errno 없음) 두 줄로 찍는다:
+#   short-read  "Source file `p' shorter than expected size of N bytes"(1791 -- 복사 중 소스가 줄었다, errno 없음 -- 지어내지 않는다)
+#               "… exceeded short read limit, maybe shorter than expected size of N bytes"(1774, --direct 만)
+#   truncate    "Failed to truncate destination file: p (errno=N …)"(1877·2054·2962 -- 백틱 없음, 마지막 「 (errno=」가 꼬리)
+#   copy        원인 줄을 표본으로 못 잡은 「Failed to copy」(대체 표본 -- 같은 소스·목적지 경로의 표본이 이미 있으면 건너뛴다)
+# 이름에 \r·\n 이 든 경로(러너 디코더가 \r 도 줄 끝으로 읽는다)는 원인 줄과 「Failed to copy」 줄이 같은 이름을 담아 함께 쪼개진다 --
+# 예전엔 표본이 비고 copy_failed·tool_errors 수만 남았다(실측 반박 실험 R1-cr·R2-lf·R3-cr-shrink). 표본 고르기만 쪼개진 레코드를 다시
+# 잇는다(아래 「레코드 잇기」 -- _joined_sample).
+_DSYNC_SHORT_READ = re.compile(
+    _ERR + r"Source file `(.*)' (?:shorter than expected|exceeded short read limit, maybe shorter than expected) "
+    r"size of \d+ bytes[ \t]*$", re.MULTILINE)
+_DSYNC_TRUNCATE_BARE = re.compile(_ERR + r"Failed to truncate destination file: ([^`\n]*) \(errno=(\d+)[ )][^\n]*$",
+                                  re.MULTILINE)
+# 미리보기 링크 비교 실패(2026-12-09 F4 -- 실 배치 1건이 원인 없는 preview_failed 였다): dsync dryrun 은 양쪽에 있는 링크의 대상을 비교하려고
+# readlink 한다(mfu_util.c 1028 소스·1035 목적지). 실패하면 그 줄 + 짝 줄(dsync.c 2215 "Failed to readlink on <s> and/or <d>. Assuming
+# contents are different.")을 찍고 rc 1 이다. walk 뒤에 소스 링크가 사라지면(ENOENT) 생긴다. 판정은 _source_links_gone(_dsync_detail).
+_DSYNC_SRC_LINK = re.compile(_ERR + r"Failed to read source link `(.*)' readlink\(\) \(errno=(\d+)[ )][^\n]*$", re.MULTILINE)
+_DSYNC_DST_LINK = re.compile(_ERR + r"Failed to read destination link `", re.MULTILINE)
+_DSYNC_LINK_PAIR = re.compile(_ERR + r"Failed to readlink on ", re.MULTILINE)
+# walk 의 ENOENT(mfu_flist_walk.c 366·402·516 -- 읽은 뒤 사라진 항목, 종료 코드를 바꾸지 않는다). 소스가 바뀌는 중이면 링크 줄과 함께 난다.
+# 마지막 꼬리에 고정되지 않아 이름 속 「' (errno=2 」에도 맞는다 -- _source_links_gone 이 「' (errno=」 부분 문자열 수 == 이 줄 수로 막는다.
+_DSYNC_WALK_ENOENT = re.compile(_ERR + r"Failed to stat: '.*' \(errno=2 [^\n]*$", re.MULTILINE)
+# 진짜 readlink 줄(1028·1035)만 이 꼬리를 갖는다(짝 줄 2215 에는 없다). 이름의 줄바꿈으로 자기 줄을 쪼개 가짜 「errno=2」 앞조각 뒤에
+# 진짜 errno 를 숨기면 꼬리가 하나 더 남아 수가 어긋난다(2026-12-09 반박 실험 R1·R4).
+_READLINK_TAIL = "' readlink() (errno="
+# ENOENT, ENOTDIR(상위가 바뀜), EINVAL(링크가 아닌 것으로 바뀜) -- 「사라졌거나 바뀌었다」로 읽을 수 있는 errno.
+_LINK_GONE_ERRNOS = frozenset({2, 20, 22})
+
+
+# 실패 표본이 되는 줄 모양 전부(SampleWindow·sample_line_kind 공용). 순서 = 같은 줄이 둘에 걸릴 때의 우선순위(합성 「Failed to copy …
+# (errno=」는 errno 꼬리 줄). 0·2 는 errno 를 가진 모양 -- 사유 규칙의 창이다(SampleWindow).
+_SAMPLE_LINES = (_MFU_ERRNO_LINE, _DSYNC_SHORT_READ, _DSYNC_TRUNCATE_BARE, _DSYNC_COPY_FAILED_REST)
+_SAMPLE_ERRNO_KINDS = frozenset({0, 2})
+_COPY_KIND = 3
+
+# ---- 레코드 잇기(2026-12-09 BACKLOG 「이름에 \r·\n 이 든 경로의 원인 줄」 -- 표본 고르기 전용) ----
+# dsync·drm 은 경로를 날것으로 찍는다 -- 이름의 \n(디코더가 \r·\r\n 도 \n 으로 바꾼다, stream T3)이 오류 레코드 하나를 물리 줄 여럿으로
+# 쪼개 errno 꼬리가 뒷줄에 가 표본 모양에 안 맞았다. 그래서 레코드 머리(_ERR 로 시작하는 줄)가 단독으로 **완결** 표본 모양(_sample_shape
+# -- 대체 표본 copy 는 「' to `」와 끝 「'」까지 있어야 완결)이 아니면 뒤따르는 물리 줄 중 새 레코드가 아닌 줄(_TS 로 시작하지 않는 줄 --
+# _TS 로 시작하면 진짜든 이름에 심은 것이든 새 레코드다)을 차례로 붙여 보고 처음 완결되는 것을 쓴다. 상한: 이어 붙일 줄 JOIN_MAX_LINES,
+# 이은 글 JOIN_MAX_CHARS 자(레코드 줄 포함 -- 넘으면 그 앞에서 멈춘다, 레코드 줄 자체가 넘으면 잇지 않는다). 아무것도 완결되지 않으면
+# 단독 결과 그대로(예전과 같다). 이은 글에서 줄바꿈 하나는 두 글자 「\」「n」(JOIN_SEP)이라 한 줄 정규식이 그대로 맞고 화면 경로에도
+# "\n" 으로 보인다 -- 이름의 \r·\r\n 은 디코드 뒤라 \n 과 구별되지 않고(\r\n 은 「\n」 하나), 이름에 원래 든 「\」「n」 두 글자와도 구별되지
+# 않는다(표시용이다).
+# 이 잇기는 **표본(failure_samples)만** 바꾼다: 줄 카운터(tool_errors·copy_failed·create_failed·metadata_errors·write_back_* -- LINE_COUNTERS)·_remove_errnos·
+# 미리보기 링크 근거(_source_links_gone)·속성만 등식(runner._attributes_only)은 지금처럼 물리 줄의 레코드 머리만 센다. 위조: 이은 줄은
+# _TS 로 시작하지 않는 줄뿐이라 이름이 이 잇기로 만들 수 있는 표본(앞 조각에서 멈추는 가짜 꼬리 포함)은 같은 이름에 「\n[ts] [r] [f:l]
+# ERROR: … (errno=N …)」 줄을 통째로 심어 이미 만들 수 있었다(예전부터 「가짜는 더할 수만 있다」 -- 모듈 docstring). 다른 점은 카운터를
+# 하나도 움직이지 않는다는 것뿐인데, 카운터를 쓰는 두 등식은 표본을 보지 않거나(_source_links_gone) 표본 errno 외의 조건이 전부 카운터
+# 등식(_attributes_only -- 통째로 심은 속성 줄은 양변을 같이 늘려 이미 통과했다)이라 더 쉽게 속지 않는다. 진짜 줄을 지우는 힘도 없다(카운터는
+# 그대로이고, 쪼개진 진짜 레코드는 예전엔 표본이 아예 없었다).
+JOIN_MAX_LINES = 4
+JOIN_MAX_CHARS = 4096
+JOIN_SEP = "\\n"
+# 위치 매치용(pattern.match(text, pos) 의 「^」는 MULTILINE 이어야 pos -- 개행 바로 뒤 -- 에서 맞는다).
+_TS_AT = re.compile(_TS, re.MULTILINE)
+
+
+def _sample_shape(text: str, pos: int = 0):
+    """pos 에서 맞는 첫 표본 모양 -> (kind, match, 완결인가). 없으면 (None, None, False). 완결 = copy 가 아니거나, copy 면 나머지
+    「src' to `dst'」에 가르는 자리와 끝 「'」가 있다(쪼개진 copy 줄의 첫 조각은 모양은 맞아도 완결이 아니다)."""
+    for kind, rx in enumerate(_SAMPLE_LINES):
+        m = rx.match(text, pos)
+        if m is not None:
+            if kind != _COPY_KIND:
+                return kind, m, True
+            body = m.group(1).rstrip(" \t")
+            return kind, m, "' to `" in body and body.endswith("'")
+    return None, None, False
+
+
+def _share(kind) -> "str | None":
+    return None if kind is None else "errno" if kind in _SAMPLE_ERRNO_KINDS else "plain"
+
+
+def _joined_sample(text: str, pos: int):
+    """pos(레코드 머리 줄의 시작)부터 이어지는 줄을 붙여 본 첫 완결 표본 모양 -> (kind, match) | (None, None). 위 「레코드 잇기」 --
+    한 레코드에 상수 일(줄 ≤ 1+JOIN_MAX_LINES, 글 ≤ JOIN_MAX_CHARS -- 줄 끝 찾기도 그 창 안에서만)이라 전체가 선형이다."""
+    end = text.find("\n", pos, pos + JOIN_MAX_CHARS + 1)
+    if end < 0:
+        return None, None                 # 레코드 줄이 상한보다 길거나 텍스트 끝 -- 이을 줄이 없다
+    lines = [text[pos:end]]
+    size = end - pos
+    for _ in range(JOIN_MAX_LINES):
+        at = end + 1
+        if at >= len(text) or _TS_AT.match(text, at) is not None:
+            break
+        room = JOIN_MAX_CHARS - size - len(JOIN_SEP)
+        if room < 0:
+            break
+        end = text.find("\n", at, at + room + 1)
+        if end < 0:
+            if len(text) - at > room:
+                break                     # 이을 줄이 상한을 넘는다
+            end = len(text)
+        size += len(JOIN_SEP) + end - at
+        lines.append(text[at:end])
+        kind, m, done = _sample_shape(JOIN_SEP.join(lines))
+        if done:
+            return kind, m
+    return None, None
+
+
+def sample_record(line: str):
+    """넘친 구간 줄 하나 -> (표본 몫 "errno"|"plain"|None -- sample_line_kind 와 같다, 이어 붙일 열린 레코드인가). 열린 레코드 = ERROR
+    레코드 머리인데 단독으로 완결 모양이 아니고 상한 안이다(stream.LineFeed 가 이어지는 줄을 기다린다 -- 위 「레코드 잇기」)."""
+    kind, _, done = _sample_shape(line)
+    return _share(kind), (not done and len(line) <= JOIN_MAX_CHARS and _ERR_LINE.match(line) is not None)
+
+
+def record_continues(line: str) -> bool:
+    """이 줄이 앞 레코드에 이어질 수 있는가(새 레코드가 아니다 -- _TS 로 시작하지 않는다)."""
+    return _TS_LINE.match(line) is None
+
+
+def joined_kind(lines) -> "str | None":
+    """[레코드 머리, 이어진 줄 …] 을 JOIN_SEP 로 이은 글이 완결 표본 모양이면 그 몫, 아니면 None."""
+    kind, _, done = _sample_shape(JOIN_SEP.join(lines))
+    return _share(kind) if done else None
+
+
+def open_record_tail(head: str):
+    """넘침 전환 때 머리 끝의 **열린** 레코드 -- 전체 텍스트였다면 넘친 구간의 줄과 이어 붙였을 레코드(_joined_sample 과 같은 규칙):
+    머리의 마지막 _TS 줄이 ERROR 레코드 머리이고, 그 뒤 이어진 줄이 JOIN_MAX_LINES 개보다 적고, 이은 글이 상한 안이며, 단독·이은 어느
+    것도 완결 모양이 아니다. -> (그 레코드 줄의 머리 안 시작 위치, [레코드 줄, 이어진 줄 …], 이은 길이, 단독 몫). 아니면 None.
+    머리의 끝 줄 몇 개만 본다(줄마다 JOIN_MAX_CHARS 창 -- 머리 크기와 무관한 상수 일)."""
+    if not head.endswith("\n"):
+        return None
+    lines = []
+    end = len(head) - 1
+    size = -len(JOIN_SEP)
+    while True:
+        if len(lines) >= JOIN_MAX_LINES:
+            return None                   # 이어진 줄이 이미 상한만큼 -- 머리 안에서 다 붙여 봤다
+        lo = max(0, end - JOIN_MAX_CHARS - 1)
+        start = head.rfind("\n", lo, end) + 1
+        if start == 0 and lo > 0:
+            return None                   # 상한보다 긴 줄 -- 그 레코드는 이을 수 없다(닫혔다)
+        line = head[start:end]
+        size += len(JOIN_SEP) + len(line)
+        if size > JOIN_MAX_CHARS:
+            return None
+        lines.append(line)
+        if _TS_LINE.match(line) is not None:
+            break
+        if start == 0:
+            return None                   # 머리 첫 줄까지 레코드 머리가 없다
+        end = start - 1
+    lines.reverse()
+    if _ERR_LINE.match(lines[0]) is None:
+        return None
+    kind, _, done = _sample_shape(lines[0])
+    if done or any(_sample_shape(JOIN_SEP.join(lines[:n]))[2] for n in range(2, len(lines) + 1)):
+        return None
+    return start, lines, size, _share(kind)
 
 
 # ---- 넘침 모드 줄 단위 헬퍼(모듈 docstring 「넘침 모드」 -- stream.LineFeed 가 넘친 구간의 줄마다 부른다) ----
 # 줄 단위 카운터: 이름 → 줄 머리 정규식. 모두 한 줄 안에서 끝나는 머리 고정 패턴이라 줄마다 .match 한 합 == 전체 텍스트
 # MULTILINE findall 의 수다(줄 경계는 "\n" 하나 -- 텍스트 모드라 "\r" 은 남지 않는다).
-LINE_COUNTERS = (("tool_errors", _ERR_LINE), ("copy_failed", _DSYNC_COPY_FAILED), ("create_failed", _DSYNC_CREATE_FAILED))
+LINE_COUNTERS = (("tool_errors", _ERR_LINE), ("copy_failed", _DSYNC_COPY_FAILED), ("create_failed", _DSYNC_CREATE_FAILED),
+                 ("metadata_errors", _DSYNC_META_ERROR), ("write_back_failed", _DSYNC_WRITE_BACK_FAILED),
+                 ("write_back_truncated", _DSYNC_WRITE_BACK_TRUNCATED))
+# dsync 실행 상세에 그대로 싣는 줄 카운터(넘침 모드에서 runner._overflow_detail 이 정확한 수로 덮는다 -- tool_errors 는 모든 도구 공통).
+DSYNC_RUN_COUNTERS = ("copy_failed", "create_failed", "metadata_errors", "write_back_failed", "write_back_truncated")
 # 넘친 구간에서도 남기는 요약형 오류 줄(항목당 한 줄이 아니라 실행당 몇 줄 -- 개수·사유 규칙이 쓴다).
 _KEEP_ERROR_LINES = (_RM_FAILED, _NSYNC_FAILED_ITEMS, _NSYNC_STOPPED_EARLY_RC, _NSYNC_SCAN_ERRORS, _NSYNC_META_FAILED,
                      _DSYNC_TYPE_REFUSED, _DSYNC_WALK_ERRORS)
@@ -234,9 +442,14 @@ def count_lines(text: str) -> dict:
     return {name: sum(1 for _ in rx.finditer(text or "")) for name, rx in LINE_COUNTERS}
 
 
-def errno_line(line: str) -> bool:
-    """dsync·drm 항목 실패 줄(errno 꼬리)인가 -- 넘친 구간의 실패 표본 후보(_mfu_failures 와 같은 정규식)."""
-    return _MFU_ERRNO_LINE.match(line) is not None
+def sample_line_kind(line: str) -> "str | None":
+    """넘친 구간 줄 하나가 실패 표본 후보인가 -- "errno"(errno 꼬리 줄·백틱 없는 truncate: 사유 규칙의 창), "plain"(short-read·대체
+    표본 「Failed to copy」: 표시만), 아니면 None. stream.LineFeed 가 두 몫을 따로 센다(SampleWindow 와 같은 우선순위 -- 2026-12-09
+    리뷰: 한 몫이면 「Failed to copy」 줄이 칸을 차지해 넘친 구간의 ENOSPC 줄을 놓쳤다)."""
+    for kind, rx in enumerate(_SAMPLE_LINES):
+        if rx.match(line) is not None:
+            return "errno" if kind in _SAMPLE_ERRNO_KINDS else "plain"
+    return None
 
 
 def abort_line(line: str) -> bool:
@@ -244,10 +457,14 @@ def abort_line(line: str) -> bool:
     return _ABORT_STDERR.search(line) is not None
 
 
-def failure_samples(text: str) -> list:
-    """dsync·drm 실패 표본(출력 순서 앞 10개 -- _mfu_failures 의 표본 몫)."""
+def failure_samples(*texts) -> list:
+    """dsync·drm 실패 표본(SampleWindow -- 출력 순서, ≤10). 텍스트 여럿이면 이어진 출력 조각으로 본다(runner._overflow_detail 의
+    머리 + 넘친 구간 표본 줄 -- 한 창이라 대체 표본 copy 의 중복 제거가 조각을 건넌다)."""
     try:
-        return _mfu_failures(text or "")[0]
+        window = SampleWindow()
+        for part, text in enumerate(texts):
+            window.feed(text or "", part)
+        return window.samples()
     except Exception:  # noqa: BLE001 -- 계약상 예외 금지
         return []
 
@@ -495,6 +712,61 @@ def parse_aborted(stderr: str) -> bool:
     return _ABORT_STDERR.search(stderr if isinstance(stderr, str) else "") is not None
 
 
+def parse_dsync_abort(stderr) -> "tuple[dict | None, str | None]":
+    """mfu 도구(dsync·drm)의 MPI 중단 레코드 -> (상세 | None, 원인 "full" | "read_only" | None). 중단이 아니면 (None, None).
+
+    상세(summary 의 abort 키 -- 경로 없음, 짧은 ASCII): op = stderr 에 「Failed to write file 」만 있으면 write, 「Failed to read file 」만
+    있으면 read, 둘 다·둘 다 없음은 other / errnos = 모든 「errno=N (설명)」의 정렬 목록(≤8, 0 < N < 4096) / site = 마지막
+    「 @ 파일:줄」 꼬리의 파일 이름(basename)과 줄(이상한 모양이면 null).
+    원인(dsync 실행 사유 규칙 1 -- runner._derive_reason): full = errno 가 하나 이상이고 전부 {28 ENOSPC, 122 EDQUOT}, 꼬리가 하나
+    이상이고 전부 mfu_io.c, op 가 write. read_only = 같은 조건에 errno 가 전부 30(EROFS). 그 밖(읽기 EIO mfu_io.c:1013, O_DIRECT
+    조합 mfu_flist_copy.c, 메모리 부족, 배너만, 원인이 섞임)은 None -- tool_aborted 그대로다. 표본 errno 로 대신 판정하지 않는다:
+    중단 레코드가 다른 원인을 말하면 앞 단계의 unlink ENOSPC 표본은 원인이 아니다.
+    위조: dsync 는 경로를 날것으로 찍어 이름이 레코드 안에 글을 **더할** 수 있지만, 진짜 레코드의 「errno=REAL (strerror)」는 지울 수
+    없다(glibc strerror 문구에 괄호·개행이 없어 앞 매치가 그 「(」를 넘지 못하고, 줄 구조를 보지 않으니 줄을 쪼개도 남는다). 그래서
+    가짜 errno 는 집합을 어긋나게(None) 할 뿐이고, 가짜 꼬리·「Failed to read file 」도 판정을 None 쪽으로만 민다. 경로를 찍는 진짜
+    레코드는 errno·꼬리를 함께 찍는 mfu_io 레코드뿐이라 「원인 없는 중단」을 full 로 바꾸는 통로도 없다. stderr 파서 머리가 잘렸으면
+    (8 MiB 넘침) 러너가 원인을 버린다(runner._build_summary -- 잘린 뒤의 레코드를 못 봤다)."""
+    text = stderr if isinstance(stderr, str) else ""
+    if not parse_aborted(text):
+        return None, None
+    errnos = set()
+    for m in _ABORT_ERRNO.finditer(text):
+        n = _to_int(m.group(1))
+        errnos.add(n if n is not None and 0 < n < 4096 else -1)
+    tails = [(m.group(1).rsplit("/", 1)[-1], m.group(2)) for m in _ABORT_TAIL.finditer(text)]
+    writes, reads = text.count(_ABORT_WRITE), text.count(_ABORT_READ)
+    op = "write" if writes and not reads else "read" if reads and not writes else "other"
+    site = None
+    if tails:
+        name, line = tails[-1]
+        if _ABORT_SITE_FILE.fullmatch(name) and len(line) <= 6:
+            site = f"{name}:{int(line)}"
+    detail = {"op": op, "errnos": sorted(n for n in errnos if n > 0)[:_ABORT_ERRNOS_MAX], "site": site}
+    cause = None
+    if errnos and tails and op == "write" and all(f == _ABORT_IO_SITE for f, _ in tails):
+        if errnos <= _ERRNO_FULL:
+            cause = "full"
+        elif errnos == {_ERRNO_READ_ONLY}:
+            cause = "read_only"
+    return detail, cause
+
+
+def abort_detail(tool, stderr) -> dict:
+    """중단 흔적의 상세 키 -- {"aborted": True} + mfu 도구면 abort(상세)·_abort_class(원인, 내부 키). 중단이 아니면 {}.
+    parse_tool_detail 과 quiet 실행(러너 -- -q 는 stdout 을 지우지만 stderr 의 중단 레코드는 남긴다)이 같이 쓴다."""
+    if not parse_aborted(stderr):
+        return {}
+    out = {"aborted": True}
+    if tool in ("dsync", "drm"):
+        abort, cause = parse_dsync_abort(stderr)
+        if abort is not None:
+            out["abort"] = abort
+        if cause is not None:
+            out["_abort_class"] = cause
+    return out
+
+
 def parse_tool_detail(tool, stdout, stderr="", dryrun=False) -> "dict | None":
     """도구 출력 -> summary v2 상세 키(d192 spec §1). 찾은 키만 싣는다(없음 = 모름 또는 해당 없음, 0 으로 뭉개지 않는다).
 
@@ -514,7 +786,7 @@ def parse_tool_detail(tool, stdout, stderr="", dryrun=False) -> "dict | None":
         elif tool == "drm":
             _drm_detail(out, bool(dryrun), detail)
         if aborted:
-            detail["aborted"] = True
+            detail.update(abort_detail(tool, stderr))
         return detail
     except Exception:  # noqa: BLE001 -- fail-soft 가 계약이다(설계 §4)
         return None
@@ -661,24 +933,92 @@ def _mfu_op(head: str, mid: str) -> str:
 def _mfu_failures(out: str):
     """dsync·drm 항목 실패 줄 -> (샘플 ≤10 -- 출력 순서, 제거 단계 errno 정렬 목록 -- 샘플 상한 밖까지 전부, 모르는 errno 는 0).
 
+    샘플 고르기는 SampleWindow(넘침 모드와 공용 -- 사유 몫·표시 몫을 따로 센다).
+
     제거 단계 errno 는 dsync 타입 교체 사유(runner._derive_reason 규칙 5)의 근거다: 가짜 줄은 errno 39 를 **더할** 수만 있고
     진짜 errno 1·13 줄을 지우지 못하므로 「전부 39·17」은 위조로 만들어지지 않는다(이름의 줄바꿈이 제 줄을 쪼개는 경우는
     _type_change_dir_refused 의 \\ 검사가 막는다 -- _dsync_detail)."""
-    samples = []
     remove_errnos = set()
     for m in _MFU_ERRNO_LINE.finditer(out):
-        head, path, mid = m.group(1), m.group(2), m.group(3)
-        op = _mfu_op(head, mid)
-        if op in _REMOVE_OPS:
+        if _mfu_op(m.group(1), m.group(3)) in _REMOVE_OPS:
             n = _to_int(m.group(4))
             remove_errnos.add(n if n is not None else 0)
-        if len(samples) >= _FAILURE_SAMPLES_MAX:
-            continue
-        if head.endswith("copying from "):
-            # 「from `소스' to `목적지'」 -- 항목을 가리키는 소스 경로만(탐욕 매치가 두 경로를 한 덩어리로 잡는다).
-            path = path.rsplit("' to `", 1)[0]
-        samples.append(_sample(op, path, m.group(4)))
-    return samples, sorted(remove_errnos)
+    window = SampleWindow()
+    window.feed(out)
+    return window.samples(), sorted(remove_errnos)
+
+
+class SampleWindow:
+    """dsync·drm 실패 표본 고르기(2026-12-09 F5 + 리뷰) -- 전체 텍스트(_mfu_failures)와 넘침 모드(runner._overflow_detail 이 머리 +
+    stream.LineFeed 의 표본 줄로)가 같은 규칙을 쓴다.
+
+    표본이 되는 줄(_SAMPLE_LINES): errno 꼬리 줄(_MFU_ERRNO_LINE), short-read(errno null), 백틱 없는 truncate, 원인 줄을 못 잡은
+    「Failed to copy」의 대체 표본(op copy, errno null). 같은 줄이 두 모양에 걸리면 앞 모양 하나만 쓴다(오류 줄을 한 번 훑고 줄마다
+    모양을 차례로 대본다 -- 모든 모양이 줄 머리 _ERR 에 고정돼 있어 전체 finditer 들의 합과 같다). 이름의 줄바꿈으로 쪼개진 레코드는
+    이어 붙인 글로 대본다(모듈 「레코드 잇기」 -- 경로에 "\\n" 두 글자로 보인다).
+
+    **두 몫**: errno 를 가진 모양(errno 꼬리 줄·truncate)은 출력 순서 앞 _FAILURE_SAMPLES_MAX 개가 사유 규칙(runner._derive_reason
+    2·3 -- errno 28·122·30)의 창이다(F5 이전 창 + truncate). errno null 모양은 따로 앞 _FAILURE_SAMPLES_MAX 개를 모으고 errno 표본이
+    남긴 칸만 쓴다 -- 앞에 몇 개가 와도 errno 표본을 밀어내지 못하므로 사유를 바꾸지 않는다(리뷰 재현: short-read·copy 10쌍 뒤의
+    mknod ENOSPC 가 창 밖으로 밀려 destination_full 이 sync_items_failed 로 떨어졌다). 대체 copy 는 같은 소스·목적지 경로의 표본이
+    이미 있으면 건너뛴다(seen -- 표본 경로뿐이라 ≤ 2×상한). 표본 목록은 두 몫을 합쳐 출력 순서로."""
+
+    def __init__(self):
+        self._errno = []
+        self._plain = []
+        self._seen = set()
+
+    def feed(self, text: str, part: int = 0) -> None:
+        """출력 조각 하나 -- part 는 조각 순서(정렬 키 (part, 위치)). 레코드 머리가 단독으로 완결 모양이 아니면 이어지는 줄을 붙여
+        본다(모듈 「레코드 잇기」 -- 조각을 건너 잇지는 않는다: 넘침 모드의 머리 끝 열린 레코드는 stream.LineFeed 가 넘친 구간 쪽으로
+        넘기고 러너가 머리를 그 앞에서 자른다, runner._overflow_detail)."""
+        for head in _ERR_LINE.finditer(text):
+            if len(self._errno) >= _FAILURE_SAMPLES_MAX:
+                return
+            pos = head.start()
+            kind, m, done = _sample_shape(text, pos)
+            if not done:
+                try:
+                    jkind, jm = _joined_sample(text, pos)
+                except Exception:  # noqa: BLE001 -- 잇기는 덤이다: 실패하면 단독 결과(예전과 같다)
+                    jkind = jm = None
+                if jkind is not None:
+                    kind, m = jkind, jm
+            if kind is not None:
+                self._take(kind, m, (part, pos))
+
+    def _take(self, kind, m, order) -> None:
+        if kind == 0:
+            head, path, mid = m.group(1), m.group(2), m.group(3)
+            if head.endswith("copying from "):
+                # 「from `소스' to `목적지'」 -- 항목을 가리키는 소스 경로만(탐욕 매치가 두 경로를 한 덩어리로 잡는다).
+                path = path.rsplit("' to `", 1)[0]
+            self._errno.append((order, _sample(_mfu_op(head, mid), path, m.group(4))))
+            self._seen.add(path)
+            return
+        if kind == 2:
+            self._errno.append((order, _sample("truncate", m.group(1), m.group(2))))
+            self._seen.add(m.group(1))
+            return
+        if len(self._plain) >= _FAILURE_SAMPLES_MAX:
+            return
+        if kind == 1:
+            self._plain.append((order, {"op": "short-read", "path": m.group(1)[:_FAILURE_PATH_MAX], "errno": None}))
+            self._seen.add(m.group(1))
+            return
+        src, sep, dst = m.group(1).partition("' to `")
+        if not sep:
+            return
+        dst = dst[:-1] if dst.endswith("'") else dst
+        if src in self._seen or dst in self._seen:
+            return
+        self._plain.append((order, {"op": "copy", "path": src[:_FAILURE_PATH_MAX], "errno": None}))
+        self._seen.add(src)
+
+    def samples(self) -> list:
+        chosen = self._errno + self._plain[:_FAILURE_SAMPLES_MAX - len(self._errno)]
+        chosen.sort(key=lambda e: e[0])
+        return [sample for _, sample in chosen]
 
 
 def _dsync_detail(out: str, dryrun: bool, d: dict, aborted: bool = False) -> None:
@@ -696,6 +1036,9 @@ def _dsync_detail(out: str, dryrun: bool, d: dict, aborted: bool = False) -> Non
         if removed is not None:
             _set_int(d, "removed", _to_int(removed.group(1)))
             _set_int(d, "remove_failed", _remove_failed_after(out, removed))
+        d["metadata_errors"] = len(_DSYNC_META_ERROR.findall(out))
+        d["write_back_failed"] = len(_DSYNC_WRITE_BACK_FAILED.findall(out))
+        d["write_back_truncated"] = len(_DSYNC_WRITE_BACK_TRUNCATED.findall(out))
         refused = _last_int(_DSYNC_TYPE_REFUSED, out)
         _set_int(d, "type_change_refused", refused)
         if refused is not None:
@@ -716,6 +1059,29 @@ def _dsync_detail(out: str, dryrun: bool, d: dict, aborted: bool = False) -> Non
     if not dryrun and "_type_change_dir_refused" in d:
         d["_remove_errnos"] = remove_errnos
     d["tool_errors"] = len(_ERR_LINE.findall(out))
+    if dryrun:
+        d["_source_links_gone"] = _source_links_gone(out, d["tool_errors"])
+
+
+def _source_links_gone(out: str, tool_errors: int) -> bool:
+    """미리보기 실패가 「목록을 만든 뒤 소스 링크를 읽을 수 없었다」뿐인가(내부 근거 -- runner._derive_reason 미리보기 규칙, 2026-12-09
+    F4). 모두 참일 때만: 소스 링크 줄 S 가 하나 이상이고 errno 가 전부 사라짐·바뀜(_LINK_GONE_ERRNOS), 목적지 링크 줄 0, 짝 줄 수 ==
+    S, readlink 꼬리 부분 문자열 수 == S(자기 줄 쪼개기 막기 -- _READLINK_TAIL), ERROR 줄 전부 == S + 짝 + walk ENOENT, 「' (errno=」
+    부분 문자열 수 == walk ENOENT 줄 수(walk 정규식은 마지막 꼬리에 고정되지 않아 이름 속 「' (errno=2 」로 EACCES walk 줄을 ENOENT
+    로 셀 수 있다 -- 2026-12-09 리뷰. 허용된 다른 줄에는 이 부분 문자열이 없다). 노드마다
+    소스 시야가 다른 경우(한 노드만 못 읽음)도 같은 모양이라 문구는 「사라졌거나 바뀌었을 수 있다」로 단정하지 않는다."""
+    links = _DSYNC_SRC_LINK.findall(out)
+    if not links or any(_to_int(n) not in _LINK_GONE_ERRNOS for _, n in links):
+        return False
+    if _DSYNC_DST_LINK.search(out) is not None:
+        return False
+    pairs = len(_DSYNC_LINK_PAIR.findall(out))
+    if pairs != len(links) or out.count(_READLINK_TAIL) != len(links):
+        return False
+    walk = len(_DSYNC_WALK_ENOENT.findall(out))
+    if out.count("' (errno=") != walk:
+        return False
+    return tool_errors == len(links) + pairs + walk
 
 
 def _drm_detail(out: str, dryrun: bool, d: dict) -> None:
