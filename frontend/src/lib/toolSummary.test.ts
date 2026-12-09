@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import reasonCodes from "./reasonCodes.json";
 import {
-  ACTION_LABELS, PRE_TOOL_REASONS, errnoText, failureCounts, hasFailureItems, isPreToolReason, kindsCountParts, kindsText,
+  ACTION_LABELS, PRE_TOOL_REASONS, errnoName, errnoText, failureCounts, hasFailureItems, isPreToolReason, kindsCountParts, kindsText,
   opLabel, previewWarnings, readSummary, sumKinds, summaryTool,
 } from "./toolSummary";
 
@@ -132,6 +132,16 @@ describe("합·문구 헬퍼", () => {
       "허용되지 않음(소유자만 가능한 변경)"]);
     expect(errnoText(999)).toBe("오류 999");
     expect(errnoText(null)).toBe("이유 모름");
+  });
+
+  test("errnoName: errnoText 와 같은 번호만 기호 이름(ENOSPC 등), 모르면 null(지어내지 않는다)", () => {
+    expect([28, 5, 13, 122].map(errnoName)).toEqual(["ENOSPC", "EIO", "EACCES", "EDQUOT"]);
+    expect(errnoName(999)).toBeNull();
+    // 기호를 아는 번호는 이유 문구도 안다(두 표가 어긋나지 않게)
+    for (const n of [1, 2, 5, 13, 17, 20, 21, 28, 30, 36, 39, 40, 95, 122]) {
+      expect(errnoName(n)).not.toBeNull();
+      expect(errnoText(n)).not.toBe(`오류 ${n}`);
+    }
   });
 
   test("isPreToolReason: 도구 시작 전 사유·제출 실패 접두만 참, 도구 실패 사유·일반 실패는 거짓", () => {

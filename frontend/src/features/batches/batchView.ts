@@ -42,7 +42,8 @@ export interface BatchSummary extends Batch {
 // 받은 거르기의 메아리(dms-k8s) -- 옛 파드의 전체 응답과 가르는 표지다.
 export interface BatchItemsPage {
   total: number; offset: number; limit: number; items: BatchItem[];
-  filters?: { q: string | null; status: string | null };
+  // reason(2026-12-09): 사유 거르기를 아는 파드만 싣는다 -- pageOf 가 「거르지 않은 쪽」을 거른 쪽으로 보이지 않게 이 키를 본다.
+  filters?: { q: string | null; status: string | null; reason?: string | null };
 }
 // 가벼운 전 항목(?view=payloads) -- 현재 항목 CSV·rm 겹침 즉답용. 조인 필드는 없다.
 export interface BatchPayloadItem { seq: number; payload: Record<string, unknown>; status: string }
@@ -144,13 +145,24 @@ export function headerOf(r: BatchSummary): BatchHeader {
 }
 
 // 쪽 조회 조건. status = 항목 status 정확 일치(null = 전체), q = 검색어(빈 글자 = 거르지 않음 -- 서버가 토큰으로 나눈다).
-export interface BatchItemsParams { page: number; q: string; status: string | null }
+// reason(2026-12-09 사유 요약의 막대 클릭) = 항목 reason_code 정확 일치, REASON_NONE 은 사유 기록 없음, null·생략 = 전체.
+export interface BatchItemsParams { page: number; q: string; status: string | null; reason?: string | null }
+
+// 「사유 기록 없음(reason_code null)」 거르기의 표지 -- 서버 batch_reasons.REASON_NONE 의 거울(사유 코드는 식별자라 「-」와 겹치지 않는다).
+export const REASON_NONE = "-";
+// 서버 view=items 의 reason 길이 상한(Query max_length 512) -- 넘는 값을 그대로 보내면 422 로 목록이 굳는다(?page= 상한과 같은 이유).
+const REASON_PARAM_MAX = 512;
+// 주소의 reason 값 → 거르기 값. 비었거나 너무 길면 null(= 전체 -- 주소는 사용자가 고칠 수 있다).
+export const parseReason = (raw: string | null): string | null =>
+  (raw === null || raw === "" || raw.length > REASON_PARAM_MAX ? null : raw);
 
 // 서버 view=items 의 거르기를 흉내 내는 옛 파드 물러서기 전용 판정: q 는 토큰(searchTokens -- 서버 search_tokens 의 거울)마다
 // target·source·destination 중 하나에 대소문자 무시 부분 일치, 토큰 사이 AND. PV 이름은 화면이 모른다(서버만 판정한다) -- 롤링
-// 배포의 짧은 창이라 경로만 본다. status 는 정확 일치. 문자열이 아닌 경로는 맞지 않는다(지어내지 않는다).
-export function itemMatches(it: BatchItem, q: string, status: string | null): boolean {
+// 배포의 짧은 창이라 경로만 본다. status 는 정확 일치. 문자열이 아닌 경로는 맞지 않는다(지어내지 않는다). reason 은 서버
+// batch_reasons.reason_matches 와 같다(REASON_NONE = null, 그 밖 정확 일치).
+export function itemMatches(it: BatchItem, q: string, status: string | null, reason: string | null = null): boolean {
   if (status !== null && it.status !== status) return false;
+  if (reason !== null && (reason === REASON_NONE ? it.reason_code != null : it.reason_code !== reason)) return false;
   const tokens = searchTokens(q);
   if (tokens.length === 0) return true;
   const hay = ["target", "source", "destination"].flatMap((k) => {
@@ -162,13 +174,24 @@ export function itemMatches(it: BatchItem, q: string, status: string | null): bo
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 
+// 사유 거르기를 모르는 파드(2026-12-09 이전 -- 롤링 배포의 짧은 창)가 reason 을 무시하고 준 쪽. 그 쪽은 사유로 거르지 않은 수·행이라
+// 「사유: …」 칩 밑에 그대로 보이면 거짓이다 -- 쪽 하나만으로는 화면이 다시 거를 수도 없다(total 이 틀린다). 오류로 말하고 다음
+// 폴링(새 파드)이 맞춘다.
+export const REASON_FILTER_UNSUPPORTED = "이 서버는 아직 사유 거르기를 모릅니다 — 잠시 뒤 다시 보거나 사유 거르기를 지우세요";
+
 export function pageOf(r: unknown, params: BatchItemsParams): BatchItemsPage {
   const o = isObj(r) ? r : {};
-  // 새 파드: 봉투(total·items) + 거르기 메아리(filters). 메아리가 없는 봉투도 쪽으로 읽는다(dms-ssc 파드 -- 같은 봉투).
-  if (isCount(o.total) && Array.isArray(o.items) && !("batch_id" in o)) return o as unknown as BatchItemsPage;
+  const reason = params.reason ?? null;
+  // 새 파드: 봉투(total·items) + 거르기 메아리(filters). 메아리가 없는 봉투도 쪽으로 읽는다(dms-ssc 파드 -- 같은 봉투). 단 사유로
+  // 거른 조회는 메아리에 reason 키가 있어야 믿는다(위 문구).
+  if (isCount(o.total) && Array.isArray(o.items) && !("batch_id" in o)) {
+    const echo = isObj(o.filters) ? o.filters : {};
+    if (reason !== null && !("reason" in echo)) throw new Error(REASON_FILTER_UNSUPPORTED);
+    return o as unknown as BatchItemsPage;
+  }
   // 옛 파드는 view 를 무시하고 전체 배치를 준다 -- 같은 규칙으로 거르고 자른다.
   if (!Array.isArray(o.items)) throw new Error("항목 목록을 읽지 못했습니다");
-  const hits = (o.items as BatchItem[]).filter((it) => itemMatches(it, params.q, params.status));
+  const hits = (o.items as BatchItem[]).filter((it) => itemMatches(it, params.q, params.status, reason));
   const offset = (params.page - 1) * BATCH_ITEMS_PAGE_SIZE;
   return { total: hits.length, offset, limit: BATCH_ITEMS_PAGE_SIZE,
            items: hits.slice(offset, offset + BATCH_ITEMS_PAGE_SIZE) };
@@ -185,3 +208,60 @@ export function payloadsOf(r: unknown): BatchPayloadItem[] {
 // 쪽 수(1 이상). total 을 모르면 null -- 「1쪽」으로 지어내지 않는다(Pager 는 그리지 않는다).
 export const itemPageCount = (total: number | undefined): number | null =>
   (total === undefined ? null : Math.max(1, Math.ceil(total / BATCH_ITEMS_PAGE_SIZE)));
+
+// --- 사유 요약(?view=reasons, 2026-12-09 -- 서버 batch_reasons · BatchesRepository.reason_overview) ---
+// 실패·거부·취소 항목의 reason_code 를 상태별로 센 그룹 + 실패 항목의 자식 최신 잡 summary(v2)에서 본 근거. 경로는 싣지 않는다.
+export interface BatchReasonGroup { status: string; reason_code: string | null; count: number; seqs: number[] }
+export interface BatchFailedDetail {
+  // jobs_total = 자식 잡이 있는 Failed 항목 수, jobs_scanned = 실제로 살핀 수(상한 cap), jobs_read = 그중 summary v2 를 읽은 수.
+  // errnos·ops 의 비율 분모는 jobs_read 다(읽지 못한 잡의 근거는 모름 -- 0 이 아니다).
+  jobs_total: number; jobs_scanned: number; jobs_read: number; aborted: number;
+  abort_ops: Record<string, number>; errnos: Record<string, number>; ops: Record<string, number>;
+  tools: Record<string, number>; capped: boolean; cap: number;
+}
+export interface BatchReasons {
+  item_total: number;
+  status_counts: Record<string, number>;
+  groups: BatchReasonGroup[];
+  // 상태당 그룹 상한(group_cap)을 넘어 싣지 않은 그룹의 수·항목 수 -- 지우지 않고 말한다.
+  groups_omitted: Record<string, { groups: number; count: number }>;
+  group_cap: number;
+  failed_detail: BatchFailedDetail | null;
+}
+
+const isInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v);
+// {키: 0 이상 정수} 만 남긴다(서버 값 불신 -- 이상한 칸은 빼고 지어내지 않는다).
+const countMap = (v: unknown): Record<string, number> => {
+  if (!isObj(v)) return {};
+  return Object.fromEntries(Object.entries(v).filter((e): e is [string, number] => isCount(e[1]) && Number.isInteger(e[1])));
+};
+const groupOf = (v: unknown): BatchReasonGroup[] => {
+  if (!isObj(v) || typeof v.status !== "string" || !isCount(v.count)) return [];
+  const code = v.reason_code;
+  if (code !== null && typeof code !== "string") return [];
+  return [{ status: v.status, reason_code: code, count: v.count,
+            seqs: Array.isArray(v.seqs) ? v.seqs.filter(isInt) : [] }];
+};
+const detailOf = (v: unknown): BatchFailedDetail | null => {
+  if (!isObj(v)) return null;
+  const { jobs_total: total, jobs_scanned: scanned, jobs_read: read, aborted, cap } = v;
+  if (!isCount(total) || !isCount(scanned) || !isCount(read) || !isCount(aborted) || !isCount(cap)) return null;
+  return { jobs_total: total, jobs_scanned: scanned, jobs_read: read, aborted, cap, capped: v.capped === true,
+           abort_ops: countMap(v.abort_ops), errnos: countMap(v.errnos), ops: countMap(v.ops), tools: countMap(v.tools) };
+};
+
+// ?view=reasons 응답 → 화면 모양. 사유 요약 모양이 아니면 null: 2026-11-16 이전 파드는 view 를 무시하고 전체 배치 응답을 주고, 직전
+// 파드는 422(view 패턴 밖)를 준다 -- 둘 다 롤링 배포의 짧은 창이라 카드를 그리지 않는다(항목 표의 상태 칩·사유 칸이 그대로 말한다).
+export function reasonsOf(r: unknown): BatchReasons | null {
+  if (!isObj(r) || !isCount(r.item_total) || !Array.isArray(r.groups) || "batch_id" in r) return null;
+  const omitted: Record<string, { groups: number; count: number }> = {};
+  if (isObj(r.groups_omitted)) {
+    for (const [k, v] of Object.entries(r.groups_omitted)) {
+      if (isObj(v) && isCount(v.groups) && isCount(v.count)) omitted[k] = { groups: v.groups, count: v.count };
+    }
+  }
+  return {
+    item_total: r.item_total, status_counts: countMap(r.status_counts), groups: r.groups.flatMap(groupOf),
+    groups_omitted: omitted, group_cap: isCount(r.group_cap) ? r.group_cap : 0, failed_detail: detailOf(r.failed_detail),
+  };
+}

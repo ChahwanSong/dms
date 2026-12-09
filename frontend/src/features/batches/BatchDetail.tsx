@@ -1,15 +1,16 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { Search } from "lucide-react";
+import { Search, X } from "lucide-react";
 import { useBatch, useBatchAll, useBatchItems, useBatchPayloads, useConfirmBatch, useRerunFailed, useRequestScanStats,
          useCancelBatch, useRescanBatch, useUpdateBatch, useDeleteBatch,
          useUpdateBatchItem, useDeleteBatchItem, useDeleteBatchItems,
          useAddBatchItem, useReplaceBatchItems, useRerunBatchItems,
          useDisableAutoConfirm, useDisableSkipPreview, needsBatchConfirm, autoConfirmable, isSkipPreview, useParseBatchCsv,
          skipHoldHoldsAutoConfirm, batchGone } from "./useBatches";
-import { ITEM_NOT_RUN, ITEM_SEARCH_LABEL, ITEM_SEARCH_RULE, ITEM_STATUS_CHIPS, chipStatus,
-         directToolsOf, itemPageCount, parseItemsPage, type BatchDirectTools, type BatchHeader,
+import { ITEM_NOT_RUN, ITEM_SEARCH_LABEL, ITEM_SEARCH_RULE, ITEM_STATUS_CHIPS, REASON_NONE, chipStatus,
+         directToolsOf, itemPageCount, parseItemsPage, parseReason, type BatchDirectTools, type BatchHeader,
          type BatchPayloadItem } from "./batchView";
+import { BatchReasonSummary, shortReason } from "./BatchReasonSummary";
 import { batchItemsCsvUrl, csvErrorLines, serializeItemsCsv,
          type CsvParseResult, type ItemsCsvOp } from "../../lib/csv";
 import { Card } from "../../components/ui/Card";
@@ -75,6 +76,8 @@ const PANEL_DL = "grid grid-cols-[9rem_1fr] gap-y-1 text-sm";
 // 선택 불가 체크박스에 다는 사유(목록 화면 ACTIVE_HINT 관례 — disabled 로 끝내지
 // 않고 이유와 동선을 남긴다). 표시 게이트일 뿐이고 진짜 차단은 서버 409 다.
 const ITEM_LOCK_HINT = "진행 중인 배치에선 대기(Queued) 항목만 삭제할 수 있습니다";
+// 항목 카드의 id -- 사유 요약의 막대를 누르면 거른 목록으로 스크롤하는 닻(2026-12-09). 상세는 한 화면에 하나다.
+const ITEMS_CARD_ID = "batch-items";
 // 재실행 가능 항목 = 서버 routes_batches._TERMINAL_ITEM 의 거울(표시 게이트일
 // 뿐이고 진짜 판정은 서버의 SQL 원자 가드다 — 화면은 폴링 스냅샷을 본다).
 const RERUNNABLE_ITEM = new Set(["Succeeded", "Failed", "Rejected", "Cancelled"]);
@@ -1643,6 +1646,9 @@ export function BatchDetail() {
   const urlQ = params.get("q") ?? "";
   const pathQ = urlQ.trim();
   const statusFilter = chipStatus(params.get("status"));
+  // 사유 거르기(2026-12-09 -- 사유 요약의 막대를 누르면 ?status=&reason= 이 함께 걸린다). 값은 항목 reason_code 정확 일치, 「-」
+  // (REASON_NONE)는 사유 기록 없음. 비었거나 너무 길면 거르지 않는다(parseReason).
+  const reasonFilter = parseReason(params.get("reason"));
   const page = parseItemsPage(params.get("page"));
   const search = useSearchField(urlQ);
   const typedQ = search.applied;
@@ -1651,9 +1657,31 @@ export function BatchDetail() {
     if (p <= 1) next.delete("page"); else next.set("page", String(p));
     return next;
   }, { replace: true }), [setParams]);
+  // 상태 칩은 상태 단위의 새 거르기다 -- 걸려 있던 사유 거르기는 지운다(다른 상태의 사유가 남아 0건을 만들지 않게).
   const pickStatus = (st: string | null) => setParams((cur) => {
     const next = new URLSearchParams(cur);
     if (st === null) next.delete("status"); else next.set("status", st);
+    next.delete("reason");
+    next.delete("page");
+    return next;
+  }, { replace: true });
+  // 사유 요약의 막대(2026-12-09): 상태 + 사유를 주소 쓰기 한 번에(나눠 쓰면 같은 틱의 두 호출이 서로를 지운다 -- 아래 「검색 지우기」
+  // 주석) 걸고 항목 목록으로 스크롤한다(요약 카드가 목록 위에 있어 결과가 화면 밖에서 바뀐다). 움직임 줄이기면 바로 옮긴다.
+  const pickReason = (st: string, code: string | null) => {
+    setParams((cur) => {
+      const next = new URLSearchParams(cur);
+      next.set("status", st);
+      next.set("reason", code ?? REASON_NONE);
+      next.delete("page");
+      return next;
+    }, { replace: true });
+    const reduced = typeof window !== "undefined"
+      && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+    document.getElementById(ITEMS_CARD_ID)?.scrollIntoView?.({ block: "start", behavior: reduced ? "auto" : "smooth" });
+  };
+  const clearReason = () => setParams((cur) => {
+    const next = new URLSearchParams(cur);
+    next.delete("reason");
     next.delete("page");
     return next;
   }, { replace: true });
@@ -1662,7 +1690,7 @@ export function BatchDetail() {
     search.set("");
     setParams((cur) => {
       const next = new URLSearchParams(cur);
-      for (const k of ["q", "status", "page"]) next.delete(k);
+      for (const k of ["q", "status", "reason", "page"]) next.delete(k);
       return next;
     }, { replace: true });
   };
@@ -1678,12 +1706,13 @@ export function BatchDetail() {
   }, [typedQ]);  // eslint-disable-line react-hooks/exhaustive-deps
   // 주소 → 칸(뒤로 가기·「검색 지우기」처럼 밖에서 주소가 바뀌면 칸도 따라간다 -- 주소와 화면이 어긋나지 않게).
   useEffect(() => { if (pathQ !== typedQ) search.set(urlQ); }, [urlQ]);  // eslint-disable-line react-hooks/exhaustive-deps
-  const itemParams = useMemo(() => ({ page, q: pathQ, status: statusFilter }), [page, pathQ, statusFilter]);
+  const itemParams = useMemo(() => ({ page, q: pathQ, status: statusFilter, reason: reasonFilter }),
+                             [page, pathQ, statusFilter, reasonFilter]);
   const itemsQ = useBatchItems(batchId, itemParams, b?.status);
   // 강조 토큰(서버 search_tokens 의 거울 -- Highlight). 쿼리와 같은 적용값으로 만든다(보이는 칸 값이 아니다).
   const tokens = useMemo(() => searchTokens(pathQ), [pathQ]);
   const pageItems = itemsQ.data?.items;
-  const filtered = pathQ !== "" || statusFilter !== null;
+  const filtered = pathQ !== "" || statusFilter !== null || reasonFilter !== null;
   const total = itemsQ.data?.total;
   const pageCount = itemPageCount(total);
   // 목록이 줄어(삭제·교체·다른 세션·상태 칩의 항목이 넘어감) 지금 쪽이 범위 밖이 되면 마지막 쪽으로 -- 빈 쪽에 「검색 결과가
@@ -1709,7 +1738,7 @@ export function BatchDetail() {
   useEffect(() => {
     setSelected((prev) => (prev.size === 0 ? prev : new Set()));
     setBulkArmed(null);
-  }, [page, pathQ, statusFilter]);
+  }, [page, pathQ, statusFilter, reasonFilter]);
   // pageItems 를 그대로 dep 에 쓴다(`?? []` 를 dep 으로 쓰면 매 렌더 새 배열이라
   // 아래 정리 effect 가 무한 루프가 된다). react-query 의 구조적 공유 덕에 내용이
   // 같은 리페치는 같은 참조를 돌려준다.
@@ -2072,11 +2101,15 @@ export function BatchDetail() {
           </div>
         )}
       </Card>
+      {/* 실패·거부·취소 사유 요약(2026-12-09 -- BatchReasonSummary). 항목 목록 바로 위: 막대를 누르면 아래 목록이 그 상태 + 사유로
+          걸린다(주소 ?status=&reason=). 실패·거부·취소가 없으면 카드 자체가 없다. */}
+      {b && <BatchReasonSummary batchId={batchId} batchStatus={b.status} activeStatus={statusFilter}
+                                activeReason={reasonFilter} onPick={pickReason} />}
       {/* 항목: 표 대신 리스트 + 행 펼침. 표(td) 안에 버튼·flex 를 넣으면 e2e L2
           (display=table-cell 불변식)가 무는 함정이라, 펼침 UI 는 표 밖 리스트가
           구조적으로 안전하다. 기본 행은 컴팩트(순번·대상 요약·상태), 상세(사유·
-          결과 수·완료 시각·payload·요청 링크)는 펼친 행에만. */}
-      <Card>
+          결과 수·완료 시각·payload·요청 링크)는 펼친 행에만. scroll-mt: 막대 클릭 스크롤이 카드 머리를 화면 끝에 붙이지 않게. */}
+      <Card id={ITEMS_CARD_ID} className="scroll-mt-4">
         {/* 카드 헤더 = 전체 선택 + 제목 + 도구 버튼 3종. 도구가 헤더에 모여 있어야
             항목 목록이 카드의 본문 전체를 쓴다(인라인 시절엔 목록 아래 세 영역이
             자리를 먹었다). */}
@@ -2155,6 +2188,20 @@ export function BatchDetail() {
                 );
               })}
             </div>
+            {/* 사유 거르기 칩(2026-12-09): 사유 요약에서 건 거르기를 보이고 지운다 -- 상태 칩만 보이면 왜 수가 칩과 다른지 말할 길이
+                없다. 글자는 짧은 사유(요약 막대와 같은 말), 원문 코드는 title 이 아니라 접근 이름에 싣는다. */}
+            {reasonFilter !== null && (
+              <span className="inline-flex max-w-full items-center gap-1 rounded-full border border-accent bg-accent/10 py-0.5 pl-2.5 pr-1
+                               text-xs text-accent">
+                <span className="min-w-0 truncate">{`사유: ${shortReason(reasonFilter === REASON_NONE ? null : reasonFilter)}`}</span>
+                <button type="button" onClick={clearReason}
+                        aria-label={`사유 거르기 지우기(${reasonFilter === REASON_NONE ? "사유 기록 없음" : reasonFilter})`}
+                        className="shrink-0 rounded-full p-0.5 hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2
+                                   focus-visible:ring-accent">
+                  <X aria-hidden className="h-3 w-3" />
+                </button>
+              </span>
+            )}
             {/* 거르는 중에만 건수(거르지 않으면 머리의 「전체 N」이 이미 말한다). 쪽·검색을 바꾸는 동안(앞 쪽이 자리표시)은
                 옛 건수라 말하지 않고, 아직 데이터가 없을 때도 수를 쓰지 않는다(모름 ≠ 0). */}
             {itemsQ.isPlaceholderData

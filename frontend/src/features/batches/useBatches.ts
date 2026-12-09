@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient,
 import { ApiError, apiGet, apiSend } from "../../lib/api";
 import type { Batch, BatchDetail, RequestScanStats } from "../../lib/types";
 import type { CsvParseResult } from "../../lib/csv";
-import { BATCH_ITEMS_PAGE_SIZE, headerOf, pageOf, payloadsOf, type BatchHeader, type BatchItemsParams,
+import { BATCH_ITEMS_PAGE_SIZE, headerOf, pageOf, payloadsOf, reasonsOf, type BatchHeader, type BatchItemsParams,
          type BatchSummary } from "./batchView";
 
 // 서버 routes_batches._TERMINAL_BATCH 의 거울. 상세 폴링 중지와 목록의 "삭제 가능"
@@ -104,10 +104,33 @@ export const useBatchItems = (id: string, params: BatchItemsParams, batchStatus:
                                       limit: String(BATCH_ITEMS_PAGE_SIZE) });
       if (params.q !== "") p.set("q", params.q);
       if (params.status !== null) p.set("status", params.status);
+      if (params.reason != null) p.set("reason", params.reason);
       return pageOf(await apiGet<unknown>(`/api/admin/batches/${id}?${p}`), params);
     },
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === id ? prev : undefined),
     refetchInterval: (q) => (batchGone(q.state.error) || BATCH_TERMINAL.has(batchStatus ?? "") ? false : 2500),
+    refetchOnWindowFocus: (q) => !batchGone(q.state.error) });
+};
+// 사유 요약(?view=reasons, 2026-12-09 -- BatchReasonSummary). 키는 ["batch", id, "reasons"] -- 접두 ["batch", id] 유지(위 useBatch
+// 주석: 항목 변이·재실행·삭제의 무효화가 이 키도 함께 건다). 머리(2.5초)보다 느린 10초: 서버가 상태·사유 GROUP BY 에 더해 실패 항목
+// 최대 5000개의 잡 summary 를 읽는다 -- 사유 분포는 초 단위로 볼 것이 아니다. 종단이면 멈추고, 404(기록 삭제)면 멈춘다(머리와 같은
+// 이유). 머리가 종단으로 넘어가는 순간 한 번 더 받는다(useBatchItems 와 같은 이유 -- 마지막 항목들의 끝 사유를 놓치지 않게). 사유
+// 요약 모양이 아닌 응답(옛 파드)은 null 이다(reasonsOf).
+export const BATCH_REASONS_POLL_MS = 10_000;
+export const useBatchReasons = (id: string, batchStatus: string | undefined) => {
+  const qc = useQueryClient();
+  const seen = useRef(batchStatus);
+  useEffect(() => {
+    const was = seen.current;
+    seen.current = batchStatus;
+    if (was !== undefined && was !== batchStatus && BATCH_TERMINAL.has(batchStatus ?? "")) {
+      void qc.invalidateQueries({ queryKey: ["batch", id, "reasons"] });
+    }
+  }, [qc, id, batchStatus]);
+  return useQuery({ queryKey: ["batch", id, "reasons"],
+    queryFn: async () => reasonsOf(await apiGet<unknown>(`/api/admin/batches/${id}?view=reasons`)),
+    refetchInterval: (q) => (batchGone(q.state.error) || BATCH_TERMINAL.has(batchStatus ?? "")
+      ? false : BATCH_REASONS_POLL_MS),
     refetchOnWindowFocus: (q) => !batchGone(q.state.error) });
 };
 // 가벼운 전 항목(?view=payloads -- seq·payload·status): 현재 항목 CSV·rm 항목 추가의 겹침 즉답이 **창을 열었을 때만** 한 번

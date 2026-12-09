@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
-import { BATCH_ITEMS_PAGE_MAX, BATCH_ITEMS_PAGE_SIZE, batchStorageText, chipStatus, directToolsOf, headerOf, itemMatches,
-         itemPageCount, pageOf, parseItemsPage, payloadsOf } from "./batchView";
+import { BATCH_ITEMS_PAGE_MAX, BATCH_ITEMS_PAGE_SIZE, REASON_FILTER_UNSUPPORTED, REASON_NONE, batchStorageText, chipStatus,
+         directToolsOf, headerOf, itemMatches, itemPageCount, pageOf, parseItemsPage, parseReason,
+         payloadsOf } from "./batchView";
 import type { BatchItem } from "../../lib/types";
 
 const it_ = (seq: number, over: Partial<BatchItem> = {}): BatchItem => ({
@@ -61,6 +62,37 @@ describe("pageOf -- 새 봉투는 그대로, 옛 전체 응답은 같은 규칙�
   });
   test("목록이 아닌 응답은 오류(빈 쪽을 지어내지 않는다)", () => {
     expect(() => pageOf({ total: "x" }, { page: 1, q: "", status: null })).toThrow();
+  });
+});
+
+describe("사유 거르기(2026-12-09 -- 사유 요약의 막대 클릭)", () => {
+  test("parseReason: 빈 값·너무 긴 값(서버 512 상한)은 거르지 않음(null), 그 밖은 그대로", () => {
+    expect(parseReason(null)).toBeNull();
+    expect(parseReason("")).toBeNull();
+    expect(parseReason("x".repeat(513))).toBeNull();
+    expect(parseReason("destination_full")).toBe("destination_full");
+    expect(parseReason(REASON_NONE)).toBe("-");
+  });
+  test("itemMatches: reason 은 정확 일치(접두 아님), REASON_NONE 은 사유 기록 없음", () => {
+    expect(itemMatches(it_(0, { reason_code: "destination_full" }), "", null, "destination_full")).toBe(true);
+    expect(itemMatches(it_(0, { reason_code: "destination_full:x" }), "", null, "destination_full")).toBe(false);
+    expect(itemMatches(it_(0, { reason_code: null }), "", null, REASON_NONE)).toBe(true);
+    expect(itemMatches(it_(0, { reason_code: "x" }), "", null, REASON_NONE)).toBe(false);
+    expect(itemMatches(it_(0, { reason_code: "x", status: "Failed" }), "", "Rejected", "x")).toBe(false);   // 상태와 AND
+  });
+  test("pageOf: 사유로 거른 조회는 메아리에 reason 이 있어야 믿는다(모르는 파드의 거르지 않은 쪽을 거른 쪽으로 보이지 않는다)", () => {
+    const env = { total: 1, offset: 0, limit: 100, items: [it_(1)], filters: { q: null, status: "Failed", reason: "x" } };
+    expect(pageOf(env, { page: 1, q: "", status: "Failed", reason: "x" })).toBe(env);
+    const before = { ...env, filters: { q: null, status: "Failed" } };
+    expect(() => pageOf(before, { page: 1, q: "", status: "Failed", reason: "x" })).toThrow(REASON_FILTER_UNSUPPORTED);
+    expect(() => pageOf({ total: 1, offset: 0, limit: 100, items: [] }, { page: 1, q: "", status: null, reason: "x" }))
+      .toThrow(REASON_FILTER_UNSUPPORTED);
+    expect(pageOf(before, { page: 1, q: "", status: "Failed" })).toBe(before);   // 사유로 거르지 않으면 지금 그대로
+  });
+  test("pageOf: 옛 전체 응답은 사유도 같은 규칙으로 거른다", () => {
+    const all = { ...row, items: [it_(0, { reason_code: "a" }), it_(1, { reason_code: null }), it_(2, { reason_code: "a" })] };
+    expect(pageOf(all, { page: 1, q: "", status: null, reason: "a" }).items.map((x) => x.seq)).toEqual([0, 2]);
+    expect(pageOf(all, { page: 1, q: "", status: null, reason: REASON_NONE }).items.map((x) => x.seq)).toEqual([1]);
   });
 });
 
