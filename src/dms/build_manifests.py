@@ -146,7 +146,7 @@ BUILD_DISK_MARGIN_GIB = 2
 # exit 1, 성공 = DMS_PREFLIGHT_OK) -- 워처가 같은 파서 계열로 읽는다. 대상
 # 호스트·수치는 전부 env 로 나른다(빌드 스크립트와 같은 인젝션 회피 원칙: 값이
 # 본문에 박히면 repo_url 이 코드가 된다). 이미지는 job_image(python:3.11-slim
-# 기반 -- Dockerfile.mpifileutils:81 -- 이라 python3 보장, 워커 캐시 존재, pull 도
+# 기반 -- Dockerfile.mpifileutils 의 마지막 FROM -- 이라 python3 보장, 워커 캐시 존재, pull 도
 # pkg-01 만 필요) -- 프로브 기동 자체가 인터넷과 무관해야 "인터넷만 없는 노드"를
 # 정확히 판별한다.
 _PROBE_SCRIPT = r"""
@@ -293,8 +293,8 @@ print("DMS_PREFLIGHT_OK")
 
 # 고정 egress 대상(§2.5-①): quay.io 는 빌더 이미지(kubelet 이 pull), docker.io
 # 베이스 이미지(node:20-bookworm-slim -- Dockerfile.dms:13, python:3.11-slim-bookworm
-# -- Dockerfile.dms:24 / Dockerfile.mpifileutils:81, debian:bookworm --
-# Dockerfile.mpifileutils:17)는 registry-1.docker.io 에서 온다. 소스가 로컬이 된
+# -- Dockerfile.dms / Dockerfile.mpifileutils 의 마지막 FROM, debian:bookworm --
+# Dockerfile.mpifileutils 의 build 단계)는 registry-1.docker.io 에서 온다. 소스가 로컬이 된
 # 뒤에도 이 둘은 남는다 -- 베이스 이미지·npm/pip 다운로드는 여전히 인터넷이다.
 _PROBE_STATIC_HOSTS = ("quay.io", "registry-1.docker.io")
 

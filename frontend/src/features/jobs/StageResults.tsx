@@ -237,8 +237,9 @@ export function resultNotes(s: ReadSummary, tool: string | null, quiet: boolean,
   }
   // dsync 속성 적용 실패(2026-12-09) -- 줄 수다(한 항목이 소유자·권한·시각 줄을 따로 낸다). 다시 복사 여부는 단정하지 않는다
   // (갱신 단계 실패는 다시 복사하지 않고, 새로 복사한 파일의 시각 실패는 다음 비교에서 다시 맞춘다 -- 2026-12-09 반박 실험 X1·X2).
-  // 사용자 결정: 속성 실패는 경고만이다(실패로 올리지 않는다). 끝 문장은 dms-ssc 고유다: 비 root(LDAP) 잡은 --chown uid:gid 라 chown
-  // EPERM 은 피하지만, 갱신 단계에서 실행 계정이 소유하지 않은 기존 목적지 항목의 utime·chmod 가 EPERM 으로 실패할 수 있다 -- 같은
+  // 사용자 결정: 속성 실패는 경고만이다(실패로 올리지 않는다). 끝 문장은 dms-ssc 고유다: 비 root(LDAP) 잡의 lchown EPERM 은 포크가
+  // 오류 줄 없이 넘긴다(이 줄 수에 들지 않는다 -- 「--chown 이라 피한다」가 아니다, 2026-12-09 포크 대조), 그리고 갱신 단계에서 실행
+  // 계정이 소유하지 않은 기존 목적지 항목의 utime·chmod 가 EPERM 으로 실패할 수 있다(이것은 줄로 남는다) -- 같은
   // 계정으로 다시 실행해도 풀리지 않으므로, dms-k8s(모든 잡 root)의 「원인(공간·권한 등)을 해결한 뒤 다시 실행하면 다시 맞춥니다」는
   // 쓰지 않고 공간 쪽 약속만 조건으로 남긴다.
   if (tool === "dsync" && s.metadataErrors !== null && s.metadataErrors > 0) {

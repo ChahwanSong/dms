@@ -504,6 +504,57 @@ CHANGELOG 「배치 미리보기 생략 — …」. 지금 동작은 `skip_previ
 - 📝 **포탈 단계 그림의 비 root LDAP 이벤트 표시** — 생략 자식은 preview 단계 이벤트가 없다(D2 보류 표시 자리 둘은 `confirmT ?? grantT` 로
   옮겼다 — `stageModel.ts`). 작업 상세 활동 목록이 어색하지 않은지 라이브 실증 L7 에서 보고 다듬는다.
 
+### 배치 사유 분석·실패 사유 요약 후속 — 2026-12-09 (dms-k8s 7434e1c5 일부·6149d550~794cce70 이식)
+
+CHANGELOG 「배치 사유 분석·실패 사유 요약 — …」. 원래 사고는 dms-ssc 프로덕션 배치 「gpu1 전체 sync」(1316 항목, Failed 237)다. 지금 동작은
+`parsers.parse_dsync_abort`·`parsers` 「레코드 잇기」·`runner._derive_reason` docstring·`execution_manifests.summary_failure_reason`·
+`stepper._run_failure_reason`·`execution_volcano.VolcanoExecutionAdapter._task_pod_deadline_exceeded`·`batch_reasons` 모듈 docstring·
+`BatchesRepository.reason_overview`·`frontend/src/lib/toolSummary.writeBackState`.
+
+- 📝 **포크가 아직 못 잡는 지연 쓰기 오류**(c9fa2d9 — 포크 `dsync.md` §6·§13): 작은 파일마다 fsync 하지 않으므로 close 에서 오류를 알리지 않는
+  파일시스템(로컬 디스크·CephFS 커널 클라이언트)의 64 MiB 미만 run 은 rank 의 마지막 파일이 아니면 못 잡는다. NFSv4 쓰기 위임의 space limit
+  이 0 이 아닌 서버(close 가 flush 를 건너뜀 — Linux knfsd 는 0)도 같다. 업스트림·nsync 도 같은 한계다. 문턱은 포크 상수 `MFU_COPY_SYNC_RUN_BYTES`.
+- 🔧 **`dsync --contents` 의 비교·덮어쓰기 경로는 지연 쓰기 오류를 아직 버린다**(포크) — `mfu_compare_contents`(overwrite=1)가 다른 바이트 구간을
+  자기 fd 로 쓰고 fsync 없이 검사 없는 close 를 한다. DMS 가 싣는 옵션이다(`execution_manifests._SYNC_BOOL_FLAGS` 「contents」). 처방: 그 close 를
+  검사해 compare_rc 로(포크 작업 — 두 라인 공용).
+- 📝 **메타데이터 단계의 chmod 는 symlink 를 따라간다**(업스트림 성질 — `mfu_copy_permissions`): 복사 뒤 목적지 이름을 링크로 바꾸면 그 대상의
+  모드가 소스 모드로 바뀔 수 있다(소유자는 lchown, 시각은 AT_SYMLINK_NOFOLLOW 라 괜찮다). 포크의 0 바이트 자르기는 링크를 따라가지 않는다
+  (lstat + O_NOFOLLOW + fstat 대조). §1 「경로 심링크(포크 보고 ④) — 포크 쪽 루트 고정(B)」·§4 「rm 대상 봉쇄의 남은 TOCTOU 창」과 같은 묶음.
+- 📝 **지연 쓰기 「비웠다」 문구의 보수성**(두 라인 공용 후속): 포탈은 러너 줄 카운터가 확인할 때만 「0 바이트로 비웠다」고 말한다
+  (`toolSummary.writeBackAllEmptied`). 실패 줄이 표본 상한(10)을 넘고 여러 rank 가 한 파일로 실패 줄을 여럿 내면 실제로 비웠어도 단정하지 않는
+  문구다(정확히 하려면 러너가 실패 파일 수를 세야 한다). 더 둘(2026-12-09 ssc 리뷰): (a) 다른 rank 의 마지막 청크 크기 맞춤 ftruncate 실패 줄이
+  지연 쓰기 실패 줄보다 늦게 찍히면(rank 사이 출력 순서 미정) 실제로 비운 파일도 「비우기도 실패」로 보인다(안전한 쪽 — 러너가 두 truncate 를
+  가르면 풀린다), (b) 배리어 전 MPI 중단이면 「Truncated」·비우기 실패 줄이 stdout.log 에 없어 unknown 문구의 「stdout.log 에 있습니다」가 맞지
+  않는다(중단 안내가 함께 뜬다 — 문구는 dms-k8s 와 같게 두었다). 이름에 심은 「Truncated」 줄은 그 이름을 지은 사람 자신의 잡 안내 문구만 바꾼다.
+- 🧹 **dsync 결과 타일 「복사한 크기」는 실패 파일도 든다**(기존 성질): 값은 최종 블록 Data(목록 합계)라 데이터 복사에 실패한 파일·지연 쓰기로
+  비운 파일도 들어 있다(「복사한 항목」은 「Failed to copy」 줄을 뺀다). copy_failed > 0 이면 라벨을 「대상 크기」로 바꾸거나 단서를 붙이는 것을 검토.
+- 💡 **「실패분 재실행」 버튼 이름** — Failed + Rejected 를 다시 돌리지만 이름은 「실패분」이다(이번 「실패·거부」 이름 바꾸기 범위 밖 — 상세 머리·
+  스케줄 회차 기록만 바꿨다). 바꾸려면 배치 상세·확인 창·e2e 문자열을 같이.
+- 📝 **근거 컬럼을 옛 이미지로 되돌렸을 때**(d209 이하): 옛 이미지는 `batch_items.failure_evidence` 를 모르므로(SELECT 하지 않고 쓰지도 않는다)
+  그동안 재실행돼 다시 Failed 가 된 항목은 이전 실패의 근거를 들고 있을 수 있다 — 새 이미지로 돌아오면 다음 종단(또는 Queued 되돌림)에서 고쳐진다.
+  사유 요약은 Failed 항목의 근거만 읽으니 성공·취소로 끝난 항목의 옛 근거는 보이지 않는다. 컬럼 자체는 무해하다(채워 넣기 없음).
+- 📝 **비 root(LDAP) 잡의 속성 EPERM**(2026-12-09 결정 — 지금 동작 유지): 실행 계정이 소유하지 않은 기존 목적지 항목의 utime·chmod 가 EPERM 으로만
+  실패하면 사유 없음 → `execution_failed`(rc 1 — 도구 실패), 결과 카드 경고 줄이 「실행 계정이 소유하지 않은 기존 항목의 권한 문제라면 같은 계정으로
+  다시 실행해도 맞춰지지 않습니다」라고 말한다(dms-k8s 의 「원인을 해결한 뒤 다시 실행하면 다시 맞춥니다」는 ssc 에서 거짓이라 쓰지 않는다). EPERM 과
+  EDQUOT 이 섞이면 k8s 규칙대로 `destination_full_attributes`. lchown EPERM 은 포크가 오류 줄 없이 넘긴다(이식 프롬프트의 「--chown 이라 chown EPERM 은
+  피한다」는 틀렸다 — 피하는 것이 아니라 보고하지 않는다). 전용 사유(예: 「목적지 기존 항목 권한」)가 필요하면 러너 TOOL_FAILURE_REASONS·제어면·포탈을
+  같은 커밋으로.
+- 🔒 **러너가 summary.json 을 O_NOFOLLOW 없이 root 로 쓴다**(기존 성질 — 2026-12-09 리뷰에서 봄): `runner._write_text` 가 실행 신원에 chown 된 phase
+  디렉터리에 평범한 `open()` 으로 쓴다 — 그 신원이 미리 `summary.json` 을 심링크로 심어 두면 root 쓰기가 링크를 따라간다. 지금은 artifact base 가 root
+  770 이라 비 root 신원이 phase 디렉터리 밖으로 나가는 경로가 막혀 있다(완화). 처방: `O_NOFOLLOW|O_CREAT|O_TRUNC` 로 열고 fstat 대조(두 라인 공용 —
+  dms-k8s 는 모든 잡이 root 라 덜 급하다).
+- 💡 **사유 요약 ④ legacy 분모의 비용**(2026-12-09 ssc PG16 EXPLAIN): 근거 없는 옛 항목 45000·잡 31만에서 EXISTS 가 Merge Semi Join 으로
+  `idx_data_jobs_request` 를 일부 훑는다(Index Only, 52 ms) — 인덱스 크기에 비례한다(⑤ 는 조인을 없애 상한 × 탐침 셋으로 묶었다 — d5d316c3). 옛
+  항목은 재실행·스케줄 회차마다 줄고 종단 배치는 한 번만 읽으니(폴링 멈춤) 지금은 그대로 둔다. 커지면 SELECT 목록의 상관 EXISTS 합(항목당 탐침)으로.
+- 💡 **7434e1c5 의 나머지 결함 넷은 이식하지 않았다**(사용자 결정 대기): #1 `/api` 404, #2 RequireRole 5xx, #3 390px nowrap, #5 점검 파드 고정 시한.
+- 🔧 **e2e 03-layout 이 배치 상세(`/admin/batches/<id>`)를 보지 않는다**(2026-12-09 ssc 리뷰): 새 사유 카드·상태 타일·긴 코드 행·사유 칩의 390px
+  배치는 vitest(구조)와 라이브 스크린샷으로만 확인했다. 실패 항목이 있는 배치를 하네스에 만들어 L2(table-cell)·가로 넘침 검사를 더한다.
+- 🧹 **벽시계 시험 흔들림**: `test_request_purger::test_waiting_backoff_is_capped`(299 vs 300)·`test_terminating_pods_block_files_and_surface_after_ten_
+  minutes`(1초 경계)가 호스트 부하에서 흔들린다(Clock = 벽시계 + 오프셋). 파일 재실행은 통과. 처방: 고정 시계.
+- 📝 **SQLite(개발·e2e 하네스 전용)의 Failed CAS 읽기 먼저**: `finish_item_if_materialized(Failed)` 가 지연 트랜잭션 안에서 request_id·근거를 읽은 뒤
+  쓴다 — 다른 프로세스가 RESERVED 를 쥐고 있으면 busy 대기 없이 곧바로 「database is locked」다(교착 회피). 운영 PostgreSQL 은 무관. 하네스가 흔들리면
+  SQLite 연결만 `BEGIN IMMEDIATE` 를 검토(dms-k8s BACKLOG 「e2e 하네스(SQLite) 흔들림」과 같은 뿌리).
+
 ## 2. 의도적 보류 (결정 — "미구현"이 아님)
 
 - ⏸ **회원가입 메일 인증** — 더미(email 기록만, 검증 없음, `routes_auth.py::signup`).
