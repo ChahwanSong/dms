@@ -295,9 +295,8 @@ const WRITE_BACK_OPS: ReadonlySet<string> = new Set(["fsync", "close"]);
 /** 지연 쓰기 실패 표본 하나의 비우기 상태 -- emptied(비웠다) · truncate_failed(비우기 실패가 보인다) · unknown(단정하지 않는다).
  *  2026-12-09 리뷰: 예전엔 같은 경로의 truncate 표본이 **안 보이면** 비웠다고 말했다 -- 표본은 앞 10개뿐이고 비우기 실패 줄은 실패 줄보다
  *  늦게(포크의 배리어 뒤) 와 창 밖으로 밀리기 쉬워, 다 쓰이지 않은 채 원래 크기로 남은 파일을 「비웠다·다시 복사한다」로 보였다. 그래서
- *  비웠다는 말은 러너의 줄 카운터로만 한다: 비운 줄 수(write_back_truncated) ≥ 실패 줄 수(write_back_failed)면 실패 줄마다 그 파일을
- *  비웠다(포크는 파일당 한 번 비운다 -- 여러 rank 가 한 파일로 실패 줄을 여럿 내거나 중단으로 비우기 전에 끝나면 수가 모자라 unknown,
- *  안전한 쪽). 이 표본 **뒤**에 같은 경로의 truncate 표본이 보이면 비우기 실패다(포크는 비우기를 실패 줄 뒤에 한다 -- 앞의 같은 모양은
+ *  비웠다는 말은 러너의 줄 카운터로만 한다(writeBackAllEmptied -- 비운 줄 수 ≥ 실패 줄 수, 또는 표본이 실패 줄을 전부 담았으면
+ *  서로 다른 실패 파일 수 ≤ 비운 줄 수; 중단으로 비우기 전에 끝나는 등 수가 모자라면 unknown, 안전한 쪽). 이 표본 **뒤**에 같은 경로의 truncate 표본이 보이면 비우기 실패다(포크는 비우기를 실패 줄 뒤에 한다 -- 앞의 같은 모양은
  *  마지막 청크의 크기 맞춤 ftruncate 실패라 비우기와 무관하다). 카운터 위조(이름에 심은 WARN 줄)는 그 이름을 지은 사람 자신의 잡 안내
  *  문구만 바꾼다(러너 parsers._DSYNC_WRITE_BACK_FAILED 주석). */
 export type WriteBackState = "emptied" | "truncate_failed" | "unknown";
@@ -307,9 +306,26 @@ export function writeBackState(
   const x = s.failureSamples[index];
   if (x === undefined || !WRITE_BACK_OPS.has(x.op)) return "unknown";
   if (s.failureSamples.slice(index + 1).some((t) => t.op === "truncate" && t.path === x.path)) return "truncate_failed";
+  return writeBackAllEmptied(s) ? "emptied" : "unknown";
+}
+
+/** 러너 표본 경로 상한(parsers._FAILURE_PATH_MAX) -- 이 길이의 경로는 잘렸을 수 있어 서로 다른 파일이 같은 글자로 보일 수 있다. */
+const SAMPLE_PATH_MAX = 256;
+
+/** 지연 쓰기 실패가 난 파일을 **모두** 비웠다고 말할 수 있는가(실패 줄이 없거나 모르면 거짓). 포크는 파일당 한 번 비우고(소유 rank)
+ *  실패 줄은 그 파일 청크를 쓴 rank 마다 낸다 -- 큰 파일 하나가 rank 둘에 걸치면 실패 줄 2·비운 줄 1 이다(d58 실증). 그래서 둘 중
+ *  하나면 참이다: ① 비운 줄 ≥ 실패 줄(파일당 실패 줄 하나), ② 표본이 실패 줄을 **전부** 담고(지연 쓰기 표본 수 == write_back_failed)
+ *  그 서로 다른 경로 수 ≤ 비운 줄(잘렸을 수 있는 256자 경로가 있으면 ② 를 쓰지 않는다). 수가 모자라면 거짓(안전한 쪽). */
+export function writeBackAllEmptied(
+  s: Pick<ReadSummary, "failureSamples" | "writeBackFailed" | "writeBackTruncated">,
+): boolean {
   const failed = s.writeBackFailed;
   const truncated = s.writeBackTruncated;
-  return failed !== null && truncated !== null && failed > 0 && truncated >= failed ? "emptied" : "unknown";
+  if (failed === null || truncated === null || failed <= 0 || truncated < 0) return false;
+  if (truncated >= failed) return true;
+  const wb = s.failureSamples.filter((t) => WRITE_BACK_OPS.has(t.op));
+  if (wb.length !== failed || wb.some((t) => t.path.length >= SAMPLE_PATH_MAX)) return false;
+  return truncated >= new Set(wb.map((t) => t.path)).size;
 }
 
 /** 실패 예시 한 줄의 이유 -- errno 가 있으면 errnoText, 없으면 연산이 말하는 이유(2026-12-09: short-read·대체 표본 copy 는 errno 를

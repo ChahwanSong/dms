@@ -146,10 +146,22 @@ describe("지연 쓰기 실패(fsync·close) 표본", () => {
     expect(state(one, { failed: 1, truncated: 0 })).toBe("unknown");          // 비우기 실패·중단
     expect(state(one, { failed: 1, truncated: -1 })).toBe("unknown");         // 이상한 값은 모름
     expect(state(one, { failed: 0, truncated: 1 })).toBe("unknown");          // 실패 줄 0 인데 표본 -- 모순은 단정하지 않는다
-    // 여러 rank 가 한 파일로 실패 줄을 여럿 냈다(포크는 파일당 한 번 비운다) -- 수가 모자라 둘 다 단정하지 않는다(안전한 쪽).
+    // 여러 rank 가 한 파일로 실패 줄을 여럿 냈다(포크는 파일당 한 번 비운다 -- d58 실증: 큰 파일 하나에 실패 줄 2·비운 줄 1). 표본이
+    // 실패 줄을 전부 담으면 서로 다른 파일 수(1)로 비교한다 -- 비웠다.
     const twice: Sample[] = [{ op: "fsync", path: "/t/d/big", errno: 5 }, { op: "fsync", path: "/t/d/big", errno: 5 }];
     expect([state(twice, { failed: 2, truncated: 1 }, 0), state(twice, { failed: 2, truncated: 1 }, 1)])
-      .toEqual(["unknown", "unknown"]);
+      .toEqual(["emptied", "emptied"]);
+    // 표본이 실패 줄을 다 담지 못했으면(실패 줄 3 > 표본 2) 파일 수를 모른다 -- 단정하지 않는다.
+    expect(state(twice, { failed: 3, truncated: 1 })).toBe("unknown");
+    // 서로 다른 파일 둘인데 비운 줄 1 -- 어느 쪽인지 모른다.
+    const two: Sample[] = [{ op: "fsync", path: "/t/d/a", errno: 28 }, { op: "close", path: "/t/d/b", errno: 28 }];
+    expect(state(two, { failed: 2, truncated: 1 })).toBe("unknown");
+    expect(state(two, { failed: 2, truncated: 2 })).toBe("emptied");
+    // 256자(러너 상한)에 닿은 경로는 잘렸을 수 있어 같은 글자라도 같은 파일로 세지 않는다.
+    const long = `/t/${"x".repeat(253)}`;
+    expect(long.length).toBe(256);
+    const longTwice: Sample[] = [{ op: "fsync", path: long, errno: 28 }, { op: "fsync", path: long, errno: 28 }];
+    expect(state(longTwice, { failed: 2, truncated: 1 })).toBe("unknown");
     // 이 표본 뒤의 같은 경로 truncate = 비우기 실패(수가 맞아도 -- 이름에 심은 WARN 줄로 늘린 수보다 보이는 실패를 믿는다).
     expect(state([...one, { op: "truncate", path: "/t/d/f1", errno: 5 }], { failed: 1, truncated: 1 })).toBe("truncate_failed");
     // 앞의 같은 경로 truncate 는 마지막 청크의 크기 맞춤 실패(비우기보다 먼저 찍힌다) -- 비우기 판정과 무관하다.
@@ -201,6 +213,11 @@ describe("지연 쓰기 실패(fsync·close) 표본", () => {
     expect(writeBackUnsettled(rs({}))).toBe(false);                            // 옛 summary(카운터 없음) -- 실패 줄을 모른다
     expect(writeBackUnsettled(rs({ failed: 1, truncated: 0 }))).toBe(true);    // 비우기 실패·비우기 전 중단
     expect(writeBackUnsettled(rs({ failed: 1 }))).toBe(true);                  // 비운 줄 모름
+    // d58 실증 모양: 큰 파일 하나를 rank 둘이 써 fsync 실패 줄 2·비운 줄 1 -- 표본이 둘 다 담아 파일 1개를 비웠다(단서 없음).
+    const d58 = readSummary(writeBack([{ op: "fsync", path: "/k/dst/big.bin", errno: 28 },
+      { op: "fsync", path: "/k/dst/big.bin", errno: 28 }], 1, { failed: 2, truncated: 1 }));
+    expect(writeBackUnsettled(d58)).toBe(false);
+    expect(writeBackState(d58, 0)).toBe("emptied");
     const CAVEAT = "쓰기 마무리(fsync·닫기)에 실패한 파일을 0 바이트로 비우지 못했으면";
     const { unmount } = render(<ExecutionResult summary={writeBack([{ op: "close", path: "/t/d/f1", errno: 28 }], 1,
       { failed: 1, truncated: 0 })} job={SYNC} />);

@@ -3,7 +3,7 @@ import type { DataJob } from "../../lib/types";
 import { reasonText } from "../../lib/api";
 import {
   ACTION_LABELS, abortedForSpace, errnoText, failureCounts, sampleReasonText, hasFailureItems, kindsText, opLabel, previewWarnings, readSummary, scanSubject,
-  sumKinds, summaryTool, withObj, writeBackState, type ActionKind, type ReadSummary,
+  sumKinds, summaryTool, withObj, writeBackAllEmptied, writeBackState, type ActionKind, type ReadSummary,
 } from "../../lib/toolSummary";
 import { bytesText, countText, humanBytes, isPlainObject } from "./format";
 import { SMALL_BTN } from "./ui";
@@ -165,13 +165,14 @@ const ABORTED_NOTE = "도구가 비정상 종료했습니다(MPI 중단) — 끝
 const ABORTED_SPACE_NOTE = "목적지 공간 또는 쿼터가 가득 차 파일을 쓰는 도중 도구가 멈췄습니다(MPI 중단) — 쓰던 파일은 덜 쓰인 채 "
   + "남았을 수 있고, 무엇이 반영됐는지 도구가 보고하지 않았습니다. 공간을 확보한 뒤 다시 실행하면 크기가 다른 파일을 다시 복사합니다";
 
-/** 지연 쓰기 실패 줄(write_back_failed)이 있는데 비운 줄(write_back_truncated)이 그만큼 확인되지 않는다 -- 그 파일들은 원래 크기로 남아
+/** 지연 쓰기 실패 줄(write_back_failed)이 있는데 모든 실패 파일을 비웠다고 확인되지 않는다(writeBackAllEmptied) -- 그 파일들은 원래 크기로 남아
  *  다음 sync 가 같은 파일로 볼 수 있다(복사 실패 일반 문구의 「크기가 달라 다시 복사」를 장담하지 않는다). 실패 줄이 없거나 모르면 거짓. */
-export function writeBackUnsettled(s: Pick<ReadSummary, "writeBackFailed" | "writeBackTruncated">): boolean {
+export function writeBackUnsettled(
+  s: Pick<ReadSummary, "failureSamples" | "writeBackFailed" | "writeBackTruncated">,
+): boolean {
   const failed = s.writeBackFailed;
   if (failed === null || failed <= 0) return false;
-  const truncated = s.writeBackTruncated;
-  return truncated === null || truncated < failed;
+  return !writeBackAllEmptied(s);
 }
 
 /** 중단 안내 한 줄 -- 원인 레코드가 공간 부족 쓰기면 그 사실을, 아니면 일반 문장 + (있으면) 레코드가 말한 연산·이유·자리. */
