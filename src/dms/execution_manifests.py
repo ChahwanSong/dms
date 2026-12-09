@@ -862,14 +862,22 @@ PREFLIGHT_REASONS = frozenset({
 # (contain.REASON_BY_SIDE)와 계약 테스트가 잇는다.
 # 2026-10-27 d192 도구 결과 사유(dms-k8s 이식 2026-10-28): 도구가 0 이 아닌 코드로 끝나면 **러너**가 도구 출력(summary v2 --
 # parsers.parse_tool_detail)에서 사유를 정해 launcher 로그에 찍는다(runner.TOOL_FAILURE_REASONS 와 같은 집합 -- 계약 테스트가
-# 잇는다). 미리보기·실행 실패 모두 _run_failure_reason 이 이 마커를 승격한다 -- 마커가 없으면 예전대로 execution_failed /
-# preview_failed. 미리보기(dry-run) 실패는 tool_aborted, 아니면 preview_scan_incomplete(nsync 스캔 오류만 -- dsync 는 walk
-# 오류가 종료 코드를 바꾸지 않는다)뿐이다: 나머지는 「반영·삭제했다」는 실행 문구라 아무것도 바뀌지 않은 미리보기엔 거짓이다.
+# 잇는다). 미리보기·실행 실패 모두 _run_failure_reason 이 이 마커를 승격한다 -- 마커가 없으면 summary.json 의 reason
+# (summary_failure_reason -- 2026-12-09 F2), 그것도 없으면 execution_failed / preview_failed. 미리보기(dry-run) 실패는
+# tool_aborted 또는 PREVIEW_ONLY_TOOL_REASONS(nsync 스캔 오류 preview_scan_incomplete -- dsync 는 walk 오류가 종료 코드를 바꾸지
+# 않는다 · dsync 소스 링크 preview_source_link_unreadable)뿐이다: 나머지는 「반영·삭제했다」는 실행 문구라 아무것도 바뀌지 않은
+# 미리보기엔 거짓이다.
 # 규칙의 순서·조건은 runner._derive_reason 이 정의한다(docs/ARCHITECTURE.md 「도구 결과」 불릿). 봉쇄 마커(6c·6d·7b)는 도구를
 # 띄우기 전이라 이 사유와 한 잡에 같이 나오지 않는다 -- 러너가 봉쇄로 끝내면 도구 꼬리도 찍지 않는다.
+# 2026-12-09 배치 사유 분석: destination_full_attributes(dsync 실행 -- 공간 부족으로 속성만 못 맞춤)·preview_source_link_unreadable
+# (dsync 미리보기 -- 목록을 만든 뒤 소스 링크를 읽지 못함)을 더했다. 제어면이 잡 이미지보다 먼저 알아야 한다(모르는 마커는 승격하지
+# 못하고 execution_failed 로 접힌다) -- 같은 릴리스의 S11 이 둘을 함께 바꾼다.
 TOOL_FAILURE_REASONS = frozenset({"tool_aborted", "destination_full", "destination_read_only", "sync_stopped_max_errors",
                                   "sync_type_change_refused", "source_scan_incomplete", "sync_items_failed",
-                                  "rm_items_failed", "preview_scan_incomplete"})
+                                  "rm_items_failed", "preview_scan_incomplete", "destination_full_attributes",
+                                  "preview_source_link_unreadable"})
+# 미리보기에서만 정해지는 도구 사유(runner._derive_reason 의 dryrun 분기) -- 미리보기 실패가 받는 것은 tool_aborted + 이 둘뿐이다.
+PREVIEW_ONLY_TOOL_REASONS = frozenset({"preview_scan_incomplete", "preview_source_link_unreadable"})
 EXECUTION_REASON_MARKER = "DMS_EXEC_REASON="
 EXECUTION_REASONS = frozenset({"workers_unreachable", "target_path_redirected",
                                "source_path_redirected", "destination_path_redirected"}) | TOOL_FAILURE_REASONS
@@ -892,6 +900,41 @@ def _parse_marker(entries, marker, allowed):
             if value in allowed:
                 return value
     return None
+
+
+# 도구(dsync·drm·nsync·dscan 포크 7a3189c)가 스스로 끝낼 때의 비0 종료 코드(summary_failure_reason -- main 의 rc = 1, MFU_ABORT(1)·
+# MPI_Abort(MPI_COMM_WORLD, 1) → 1, MFU_ABORT(-1) → 255).
+TOOL_EXIT_CODES = frozenset({1, 255})
+
+
+def summary_failure_reason(summary, *, phase):
+    """summary.json 의 도구 사유(러너가 마커와 **같은 값**으로 쓴다 -- runner._build_summary 의 reason) -> 코드 | None. 마커가 없을
+    때만 쓰는 폴백이다(stepper._run_failure_reason -- 2026-12-09 배치 사유 분석 F2: 실 배치 Failed 6건이 summary 에 도구 사유가 있는데도
+    execution_failed 였다. launcher 로그는 파드와 함께 사라질 수 있지만(PodGC·노드 문제·읽기 예외) summary.json 은 공유 스토리지에
+    남는다 -- 내구성이 다르다).
+
+    모두 참일 때만 코드: summary 가 dict 이고 detail_version == 2, returncode 가 도구 스스로 끝낸 코드(TOOL_EXIT_CODES -- 1 = dsync·
+    drm·nsync 의 오류 종료·MFU_ABORT(1)·MPI_Abort(…, 1), 255 = MFU_ABORT(-1); mpirun 205(orted 연락 끊김 -- 인프라 중단, 2026-12-09
+    반박 실험)·음수(신호)는 부분 출력에서 정한 사유라 믿지 않는다 -- 리뷰), reason 이 TOOL_FAILURE_REASONS,
+    단계가 맞다(preview = dryrun is True 이고 tool_aborted 또는 미리보기 전용 사유 / execution = dryrun is False 이고 미리보기 전용
+    사유가 아님). 봉쇄·워커 준비 사유(EXECUTION_REASONS 의 나머지)는 받지 않는다 -- 도구 전 거부라 summary 에 reason 이 없고 마커로만
+    온다. 신뢰: summary 는 launcher(root)가 root 전용 artifact base 에 도구 종료 **뒤** 덮어쓰고, 미리보기 지문·컨펌 게이트가 이미 이
+    파일을 믿는다 -- 화이트리스트 폴백이 여는 새 공격면은 없다(최악이 화이트리스트 안의 사유 문구)."""
+    if not isinstance(summary, dict) or summary.get("detail_version") != 2:
+        return None
+    rc = summary.get("returncode")
+    if isinstance(rc, bool) or rc not in TOOL_EXIT_CODES:
+        return None
+    reason = summary.get("reason")
+    if not isinstance(reason, str) or reason not in TOOL_FAILURE_REASONS:
+        return None
+    if phase == "preview":
+        ok = summary.get("dryrun") is True and (reason == "tool_aborted" or reason in PREVIEW_ONLY_TOOL_REASONS)
+    elif phase == "execution":
+        ok = summary.get("dryrun") is False and reason not in PREVIEW_ONLY_TOOL_REASONS
+    else:
+        ok = False
+    return reason if ok else None
 
 
 def parse_execution_reason(entries, *, operation=None):

@@ -234,7 +234,9 @@ def test_parse_execution_reason_whitelist_and_shape():
     assert TOOL_FAILURE_REASONS == frozenset({
         "tool_aborted", "destination_full", "destination_read_only", "sync_stopped_max_errors",
         "sync_type_change_refused", "source_scan_incomplete", "sync_items_failed", "rm_items_failed",
-        "preview_scan_incomplete"})
+        "preview_scan_incomplete",
+        # 2026-12-09 배치 사유 분석: dsync 속성만 공간 부족(실행)·미리보기 소스 링크 못 읽음.
+        "destination_full_attributes", "preview_source_link_unreadable"})
     assert EXECUTION_REASONS == frozenset({"workers_unreachable", "target_path_redirected",
                                            "source_path_redirected", "destination_path_redirected"}) | TOOL_FAILURE_REASONS
     assert parse_execution_reason([("w", "DMS_EXEC_REASON=identity_groups_not_applied", None)]) is None   # 은퇴(2026-10-26)

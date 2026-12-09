@@ -193,7 +193,7 @@ class LineFeed:
 
     def __init__(self, *, head_max, keep_half=PARSE_KEEP_HALF, line_max=PARSE_LINE_MAX, keep_line_max=KEEP_LINE_MAX,
                  echo_lines=ECHO_LINES, echo_src_max=ECHO_SRC_MAX, keep=None, counters=(), errno_samples=0,
-                 abort=False):
+                 plain_samples=0, abort=False):
         self._head_max = head_max
         self._keep_half = keep_half
         self._line_max = line_max
@@ -202,6 +202,9 @@ class LineFeed:
         self._keep = keep
         self._counter_rx = tuple(counters)
         self._errno_max = errno_samples
+        self._plain_max = plain_samples
+        self._errno_n = 0
+        self._plain_n = 0
         self._abort = abort
         self._blocks = []
         self._widths = []
@@ -288,9 +291,16 @@ class LineFeed:
         for name, rx in self._counter_rx:
             if rx.match(line) is not None:
                 self.counters[name] += 1
-        if (self._errno_max and not cut and len(self.errno_lines) < self._errno_max
-                and parsers.errno_line(line)):
-            self.errno_lines.append(line)
+        if (self._errno_max or self._plain_max) and not cut:
+            # 실패 표본 후보 -- errno 를 가진 줄(사유 규칙의 창)과 errno 없는 줄(표시만)을 따로 센다(parsers.SampleWindow 와 같은 몫,
+            # 2026-12-09 리뷰: 한 몫이면 「Failed to copy」 줄이 칸을 차지해 넘친 구간의 ENOSPC 줄을 놓쳤다). 줄은 출력 순서 그대로 한 목록.
+            kind = parsers.sample_line_kind(line)
+            if kind == "errno" and self._errno_n < self._errno_max:
+                self._errno_n += 1
+                self.errno_lines.append(line)
+            elif kind == "plain" and self._plain_n < self._plain_max:
+                self._plain_n += 1
+                self.errno_lines.append(line)
         if self._abort and not self.aborted_seen and parsers.abort_line(line):
             self.aborted_seen = True
         self._echo.append(line[:ECHO_LINE_MAX])
@@ -349,7 +359,7 @@ class LineFeed:
 def stdout_feed(**limits):
     """stdout 파서 입력(카운터·실패 표본·keep)."""
     return LineFeed(head_max=limits.pop("head_max", PARSE_HEAD_MAX), keep=parsers.keep_line,
-                    counters=parsers.LINE_COUNTERS, errno_samples=10, **limits)
+                    counters=parsers.LINE_COUNTERS, errno_samples=10, plain_samples=30, **limits)
 
 
 def stderr_feed(**limits):
@@ -957,13 +967,17 @@ def _capture(returncode, out, err):
     stdout, stdout_echo = safe(out, "text"), safe(out, "echo_text")
     stderr, stderr_echo = safe(err, "text"), safe(err, "echo_text")
     out_cut = out.feed_ok and out.feed.truncated
-    err_abort = err.feed_ok and err.feed.truncated and err.feed.aborted_seen
+    err_cut = err.feed_ok and err.feed.truncated
+    err_abort = err_cut and err.feed.aborted_seen
     overflow = None
-    if not out.feed_ok or out_cut or err_abort:
+    if not out.feed_ok or out_cut or err_cut:
+        # stderr_truncated(2026-12-09): stderr 파서 머리(ERR_PARSE_HEAD_MAX)가 잘렸다 -- 러너가 중단 원인(stderr 의 mfu_abort 레코드
+        # 전체로 판정한다)을 버린다(runner._build_summary). stdout 이 상한 안이면 truncated 는 거짓이라 나머지 넘침 규칙은 그대로다.
         overflow = {"truncated": bool(out_cut), "keep_gap": out.feed.keep_gap if out_cut else 0,
                     "parse_lost": not out.feed_ok, "head_text": out.feed.head_text() if out_cut else None,
                     "counters": dict(out.feed.counters) if out_cut else {},
-                    "errno_lines": list(out.feed.errno_lines) if out_cut else [], "aborted_seen": bool(err_abort)}
+                    "errno_lines": list(out.feed.errno_lines) if out_cut else [], "aborted_seen": bool(err_abort),
+                    "stderr_truncated": bool(err_cut)}
     return ToolCapture(returncode, stdout, stderr, stdout_echo, stderr_echo, overflow)
 
 

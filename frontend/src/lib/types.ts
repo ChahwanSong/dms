@@ -189,6 +189,10 @@ export interface ToolSummary {
   scan_errors?: number; source_scan_errors?: number; scan_incomplete?: boolean; delete_disabled?: boolean;
   metadata_ignored?: number; metadata_failed?: number; noatime_fallbacks?: number;
   tool_errors?: number; aborted?: boolean; reason?: string;
+  // 2026-12-09: abort = mfu 도구(dsync·drm) 중단 레코드의 원인(stderr -- 경로 없음: op write|read|other, errno 목록, 꼬리 파일:줄),
+  // metadata_errors = dsync 실행의 속성(소유자·권한·시각) 적용 실패 **줄** 수(항목 수가 아니다 -- 한 항목이 여러 줄을 낸다).
+  abort?: { op?: string; errnos?: number[]; site?: string | null };
+  metadata_errors?: number;
   // 실행 성공인데 summary.json 을 못 읽었을 때 stepper 가 대신 싣는 표식(개수 모름).
   summary_unavailable?: boolean;
   // 도구 출력이 러너의 파서 상한(넘침 모드, 2026-11-26)을 넘었다 -- 위치·개수 규칙에 기대는 값(반영 항목 수 등)은 빠지고 정확히

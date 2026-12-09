@@ -7,7 +7,7 @@ import { REQUEST_TERMINAL_STATES, isTerminal } from "../../lib/jobState";
 import { kstStamp } from "../../lib/datetime";
 import type { DataJob, RequestDetail } from "../../lib/types";
 import {
-  hasFailureItems, isPreToolReason, kindsCountParts, kindsText, previewWarnings, readSummary, summaryTool, type ReadSummary,
+  abortedForSpace, hasFailureItems, isPreToolReason, kindsCountParts, kindsText, previewWarnings, readSummary, summaryTool, type ReadSummary,
 } from "../../lib/toolSummary";
 import { countText, humanBytes, isPlainObject, msText, spanText } from "./format";
 import { exactBytes } from "../../lib/scanCounters";
@@ -153,7 +153,11 @@ function execFailureText(job: DataJob, m: JobStagesModel, op: string): string {
   // 결과 수치(summary)·「실패 항목」 예시·실행 로그(파드 로그·보관된 진단)는 그대로라 그쪽만 가리킨다.
   const gone = artifactsExpired(job);
   // 「실패 항목」은 결과 화면에 그 구획이 실제로 있을 때만 가리킨다(같은 hasFailureItems -- 없는 구획을 가리키지 않는다).
-  const where = isAborted(job, s)
+  // 공간·쿼터 부족 쓰기로 멈춘 중단(2026-12-09)은 원인을 이미 안다 -- 결과 카드의 abortedNote 와 같은 판정(abortedForSpace)으로
+  // 같은 이야기를 한다(파일을 가리키지 않아 만료와 무관).
+  const where = abortedForSpace(s)
+    ? "목적지 공간 또는 쿼터가 가득 차 파일을 쓰는 도중 도구가 멈췄습니다 — 쓰던 파일은 덜 쓰인 채 남았을 수 있습니다. 공간을 확보한 뒤 다시 실행하세요(크기가 다른 파일은 다시 복사됩니다)."
+    : isAborted(job, s)
     ? (gone ? "도구가 비정상 종료했습니다 — 원인은 실행 로그의 stderr 발췌에 있습니다(stderr.log 는 보존 기간이 지나 만료됐습니다)."
       : "도구가 비정상 종료했습니다 — 원인은 실행 로그의 stderr 발췌나 stderr.log 의 ABORT 줄에 있습니다.")
     : quiet ? "quiet 로 실행돼 도구가 오류·실패 항목을 남기지 않았습니다 — 원인을 보려면 quiet 를 끄고 다시 실행하세요."

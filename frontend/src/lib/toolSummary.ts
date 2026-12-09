@@ -80,8 +80,12 @@ export interface ReadSummary {
   deleteDisabled: boolean;
   metadataFailed: number | null;
   metadataIgnored: number | null;
+  /** dsync 실행의 속성 적용 실패 줄 수(metadata_errors -- 항목 수가 아니다). nsync 의 metadataFailed(항목 수)와 따로 둔다. */
+  metadataErrors: number | null;
   toolErrors: number | null;
   aborted: boolean;
+  /** 중단 레코드의 원인(abort -- 러너 parse_dsync_abort). 중단이 아니거나 옛 잡이면 null. */
+  abort: AbortCause | null;
   reason: string | null;
   summaryUnavailable: boolean;
   /** v2 상세가 계산된 summary 인가(detail_version >= 2). 옛 잡·조기 종료 경로는 false. */
@@ -96,9 +100,35 @@ const EMPTY: ReadSummary = {
   typeChangeNeedsDelete: false, typeChangeRefused: null, skippedSpecial: null, failuresTotal: null,
   failuresByOp: null, failureSamples: [], notAttempted: null, stoppedEarly: false, stopCause: null,
   scanErrors: null, sourceScanErrors: null, scanIncomplete: false, deleteDisabled: false,
-  metadataFailed: null, metadataIgnored: null, toolErrors: null,
-  aborted: false, reason: null, summaryUnavailable: false, detailed: false,
+  metadataFailed: null, metadataIgnored: null, metadataErrors: null, toolErrors: null,
+  aborted: false, abort: null, reason: null, summaryUnavailable: false, detailed: false,
 };
+
+export interface AbortCause {
+  op: "write" | "read" | "other";
+  errnos: number[];
+  site: string | null;
+}
+
+/** summary.abort(신뢰 경계 밖) → 좁힌 값. 모양이 틀리면 null(지어내지 않는다). */
+function readAbort(raw: unknown): AbortCause | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const a = raw as Record<string, unknown>;
+  const op = a.op === "write" || a.op === "read" ? a.op : "other";
+  const errnos = Array.isArray(a.errnos)
+    ? a.errnos.filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n > 0).slice(0, 8)
+    : [];
+  const site = typeof a.site === "string" && /^[A-Za-z0-9_.-]{1,64}:\d{1,6}$/.test(a.site) ? a.site : null;
+  return { op, errnos, site };
+}
+
+/** 공간·쿼터 부족 쓰기로 멈춘 중단인가 -- 러너의 판정(summary.reason)을 그대로 따른다. 중단 summary 의 reason 은 러너 규칙 1 에서
+ *  바로 정해지므로 aborted + destination_full 이면 dsync 실행이고 레코드 원인이 full 이다(stderr 가 잘렸으면 러너가 tool_aborted 로
+ *  둔다). abort 상세(errnos·마지막 site)로 다시 판정하지 않는다 -- 꼬리 파일·이상한 errno 조건을 프런트가 볼 수 없어 사유와 안내가
+ *  어긋났다(2026-12-09 리뷰). 결과 카드(abortedNote)와 요청 결과 배너(requestOutcome)가 같이 쓴다. */
+export function abortedForSpace(s: Pick<ReadSummary, "aborted" | "reason">): boolean {
+  return s.aborted && s.reason === "destination_full";
+}
 
 /** result_summary·preview_summary(unknown) → 좁힌 읽기. 객체가 아니면 EMPTY(전부 모름). */
 export function readSummary(raw: unknown): ReadSummary {
@@ -162,8 +192,10 @@ export function readSummary(raw: unknown): ReadSummary {
     deleteDisabled: s.delete_disabled === true,
     metadataFailed: count(s.metadata_failed),
     metadataIgnored: count(s.metadata_ignored),
+    metadataErrors: count(s.metadata_errors),
     toolErrors: count(s.tool_errors),
     aborted: s.aborted === true,
+    abort: s.aborted === true ? readAbort(s.abort) : null,
     reason: typeof s.reason === "string" && s.reason !== "" ? s.reason : null,
     summaryUnavailable: s.summary_unavailable === true,
     detailed: typeof s.detail_version === "number" && s.detail_version >= 2,
@@ -213,6 +245,9 @@ const OP_LABELS: Record<string, string> = {
   chmod: "권한 변경",
   utime: "시각 변경",
   readlink: "링크 읽기",
+  // 2026-12-09: 「Source file … shorter than expected」(1791 -- 읽기가 목록의 크기보다 일찍 끝남)·「… exceeded short read limit, maybe
+  // shorter …」(1774, --direct) -- errno 없음. 도구도 「maybe」라 하고 속성 캐시(오래된 NFS 크기)로도 나므로 단정하지 않는다.
+  "short-read": "소스 읽기가 예상보다 짧음",
   xattr: "확장 속성",
   truncate: "크기 맞춤",
   mknod: "파일 생성",
@@ -241,6 +276,15 @@ const ERRNO_TEXT: Record<number, string> = {
   95: "지원하지 않는 종류",
   122: "쿼터 초과",
 };
+/** 실패 예시 한 줄의 이유 -- errno 가 있으면 errnoText, 없으면 연산이 말하는 이유(2026-12-09: short-read·대체 표본 copy 는 errno 를
+ *  찍지 않는 줄이라 「이유 모름」이 거짓에 가깝다). outputExpired 면 지워진 stdout.log 를 가리키지 않는다. */
+export function sampleReasonText(op: string, errno: number | null, outputExpired = false): string {
+  if (errno !== null) return errnoText(errno);
+  if (op === "short-read") return "읽은 크기가 목록의 크기보다 짧았습니다(복사 중 소스가 바뀌었을 수 있습니다)";
+  if (op === "copy") return outputExpired ? "원인 줄을 예시로 잡지 못했습니다" : "원인 줄은 stdout.log 에 있습니다";
+  return errnoText(null);
+}
+
 export function errnoText(errno: number | null): string {
   if (errno === null) return "이유 모름";
   return ERRNO_TEXT[errno] ?? `오류 ${errno}`;
@@ -313,7 +357,7 @@ export function summaryTool(s: ReadSummary, jobTool: unknown): string | null {
 // dsync·drm 실패 예시(오류 줄의 동사 -- 러너 parsers._mfu_op)를 덮는 수. 복사 실패 한 건은 원인 줄(열기·읽기·쓰기 …)을
 // 예시로 남기고 「Failed to copy」(errno 없음)로 셈에 든다. 여기 없는 연산(속성 chmod·chown·utime·xattr, walk 의 opendir,
 // 모르는 줄 other 등)은 어느 수에도 들지 않는다.
-const COPY_SAMPLE_OPS: ReadonlySet<string> = new Set(["copy", "open", "read", "write", "seek", "truncate", "stat"]);
+const COPY_SAMPLE_OPS: ReadonlySet<string> = new Set(["copy", "open", "read", "write", "seek", "truncate", "stat", "short-read"]);
 const CREATE_SAMPLE_OPS: ReadonlySet<string> = new Set(["mkdir", "symlink", "mknod"]);
 const REMOVE_SAMPLE_OPS: ReadonlySet<string> = new Set(["unlink", "rmdir", "remove"]);
 

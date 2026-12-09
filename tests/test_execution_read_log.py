@@ -190,6 +190,7 @@ def test_vcjob_list_failure_raises_poll_failed_instead_of_empty():
 
 def test_stub_adapter_read_log_is_three_tuple():
     a = StubExecutionAdapter()
-    assert a.read_log("pod/p1") == [("pod/p1", "", None)]
+    # 기본 항목 이름은 vcjob launcher 를 흉내 낸다(stepper._run_failure_reason 의 '-launcher-' 판정과 짝 -- 2026-12-09).
+    assert a.read_log("pod/p1") == [("pod/p1-launcher-0", "", None)]
     a.set_log("pod/p1", [("p1", "custom log", None)])
     assert a.read_log("pod/p1") == [("p1", "custom log", None)]

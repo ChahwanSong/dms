@@ -679,6 +679,28 @@ CHANGELOG 「배치 미리보기 생략 — …」. 지금 동작은 `skip_previ
   그대로다. 감사 조회에서 같은 토큰 호출이 두 모양으로 보인다 — 맞추려면 `:auto-confirm-off` 쪽을 `audit_actor` 로(감사 골든 시험 갱신).
 - 💡 **dms-ssc 이식** — 요청이 오면. ssc 는 신원 모드가 달라(LDAP·비 root 낮추기) 생략 승인 SQL·자격 술어의 「배치 자식 = 특권」 전제를 다시 봐야 한다.
 
+### 배치 사유 분석·실패 사유 요약 후속 — 2026-12-09
+
+CHANGELOG 「배치 사유 분석 — …」. 실 배치(dms-ssc, gpu1 전체 sync — 1316 항목 중 Failed 237)의 사유·로그 짝 분석을 원자료로 다시 보고 실험
+(포크 7a3189c dsync, DMS 실행 모양)으로 확인했다. 지금 동작은 `parsers.parse_dsync_abort`·`parsers._source_links_gone`·`runner._derive_reason`
+docstring·`execution_manifests.summary_failure_reason`·`stepper._run_failure_reason`.
+
+- ⚠️ **dsync 지연 쓰기 오류가 버려진다(데이터 무결성 — 포크 변경)** — 포크 7a3189c 의 `mfu_copy_close_file`(mfu_flist_copy.c 252-273)은 fsync rc 를
+  close rc 로 덮고 호출처(2226-2227)가 반환값을 버린다. 캐시를 바꿀 때의 close(173)는 검사도 없다. 청크마다 하던 fsync 는 `#if 0`(1862-1867)이다. 실험
+  (목적지 fd 의 fsync·close 가 ENOSPC 를 돌려주게 한 shim): rc 0, ERROR 0줄, 「Completed sync」. ENOSPC·EDQUOT 를 close·fsync 로 미루는 파일시스템
+  (NFS 계열 — 등록 백엔드에 NFS·NetApp·OneFS 가 있다, 실제로 그런지는 추정)에서는 잡이 **Succeeded 인데 데이터가 덜 쓰였을** 수 있다. 처방: 포크에서
+  fsync·close 실패를 그 파일의 복사 실패로 세기(「Failed to copy」 + rc 1) — mpifileutils 포크 작업.
+- 📝 **새로 복사한 항목의 속성 실패는 rc 를 바꾸지 않는다**(포크 성질 — mfu_flist_copy.c 2610·2697 이 `mfu_copy_set_metadata` 반환값을 버린다). 그래서
+  성공 잡에도 속성 적용 실패가 숨어 있을 수 있다 — 이번에 `metadata_errors`(줄 수)를 싣고 결과 카드가 줄 수를 말하게 했다. 포크에서 세게 할지는 별도 결정.
+- 📝 **이름에 \r·\n 이 든 경로의 원인 줄**은 텍스트 모드 디코드가 줄을 쪼개 여전히 표본이 안 될 수 있다(반박 실험 R1-cr·R2-lf — 실 배치 seq 49·623 이
+  이것인지 「복사 중 소스가 줄어듦」인지는 stdout.log 로만 가린다). 대체 표본 copy 도 그 줄이 쪼개지면 서지 않는다.
+- 📝 **노드마다 소스 시야가 다른 경우**(한 노드만 링크를 못 읽음 — 반박 실험 R3)는 `preview_source_link_unreadable` 과 출력이 같다 — 문구가 「사라졌거나
+  바뀌었을 수 있다」로 단정하지 않고 반복되면 마운트를 보라고 한다.
+- 💡 **F2 원인 확정** — 마커 누락 6건이 파드 GC·노드 문제·읽기 예외 중 무엇이었는지는 원자료로 못 가른다. 이제 `exec_reason_from_summary` 이벤트의
+  `log_state`(read_failed·no_launcher·launcher_log_missing·no_marker)가 다음에 가른다.
+- 💡 **dms-ssc 이식** — 배치가 돈 쪽은 dms-ssc 다. 프롬프트는 이 작업의 산출물(사용자 세션이 이식). ssc 는 summary 폴백 전에 dms-k8s 의 task 파드 시한
+  판정(`_task_pod_deadline_exceeded`)부터 이식해야 시한 초과 잡이 도구 사유로 보이지 않는다.
+
 ### ③ 공용 디렉터리(SHARED_DIR) 후속 — 2026-11-03
 
 CHANGELOG 「③ 공용 디렉터리」, 설계 v6(`docs/history/specs/2026-11-03-dms-k8s-prod-design.md`) 9절 「③ 공유 FS 세부」·10절 T3,

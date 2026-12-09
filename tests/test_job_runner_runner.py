@@ -178,7 +178,8 @@ def test_run_job_dsync_summary_parses_final_items_and_bytes():
     # 실 캡처에는 중간·최종 요약이 공존한다 -- 최종 블록의 10/50이 잡혀야 한다
     # (순서 규칙 자체는 파서 단위 테스트가 값을 달리해 고정한다). 복사 실패 줄이 없으니 만든 항목 = Items.
     assert _summary(rec) == {"returncode": 0, "files": 10, "bytes": 50,
-                             **_v2("dsync", copy_failed=0, create_failed=0, copied_items=10, copied_bytes=50,
+                             **_v2("dsync", copy_failed=0, create_failed=0, metadata_errors=0,
+                                   copied_items=10, copied_bytes=50,
                                    tool_errors=0)}
 
 
@@ -227,7 +228,8 @@ def test_run_job_preview_phase_uses_same_summary_contract():
     rc = _run(rec, _env(DMS_JR_TOOL="dsync", DMS_JR_PHASE="preview"))
     assert rc == 0
     assert _summary(rec) == {"returncode": 0, "files": 10, "bytes": 50,
-                             **_v2("dsync", copy_failed=0, create_failed=0, copied_items=10, copied_bytes=50,
+                             **_v2("dsync", copy_failed=0, create_failed=0, metadata_errors=0,
+                                   copied_items=10, copied_bytes=50,
                                    tool_errors=0)}
 
 
@@ -619,7 +621,8 @@ def test_build_summary_dsync_dryrun_uses_source_walk_items():
         "returncode": 0, "files": 2, "bytes": None, **_v2("dsync", True, source_items=2, tool_errors=0)}
     # dryrun 이 아니면(실행) 같은 출력은 여전히 모름 -- 복사 요약이 없으니 지어내지 않는다
     assert _build_summary("dsync", DSYNC_DRYRUN_STDOUT, 0, "/tmp/x") == {
-        "returncode": 0, "files": None, "bytes": None, **_v2("dsync", copy_failed=0, create_failed=0, tool_errors=0)}
+        "returncode": 0, "files": None, "bytes": None,
+        **_v2("dsync", copy_failed=0, create_failed=0, metadata_errors=0, tool_errors=0)}
 
 
 DRM_DRYRUN_STDOUT = """\

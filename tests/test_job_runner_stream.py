@@ -460,6 +460,45 @@ def test_overflow_head_full_of_item_warnings_still_reports_destination_full():
     assert cap.overflow["truncated"] and "skip the creation" not in cap.stdout[len(cap.overflow["head_text"]):]
 
 
+def _cause_copy(i, errno=13):
+    return (f"{ERR}Failed to open input file `/s/ea{i}' (errno={errno} Permission denied)\n"
+            f"{ERR}Failed to copy `/s/ea{i}' to `/d/ea{i}'\n")
+
+
+_MKNOD_ENOSPC = f"{ERR}File `/d/fifo0' mknod() failed (errno=28 No space left on device)\n"
+_CHOWN_EDQUOT = "".join(f"{ERR}Failed to change ownership on `/d/old{i}' lchown() (errno=122 Disk quota exceeded)\n"
+                        for i in range(6))
+
+
+@pytest.mark.parametrize("pairs", [5, 9])
+def test_overflow_region_sample_lines_match_the_full_text(pairs):
+    # 2026-12-09 리뷰 재현: 넘친 구간의 표본 줄 몫(10)을 「Failed to copy」 줄이 같이 쓰면 원인 5쌍 뒤 ENOSPC 줄을 놓쳐 넘침 모드만
+    # sync_items_failed 였다. errno 줄·errno 없는 줄을 따로 센다 -- 사유·표본이 전체 텍스트와 같다.
+    warns = "".join(f"{TS}Original file exists, skip the creation: `/d/w{i}'\n" for i in range(400))
+    out = _WALKS + warns + "".join(_cause_copy(i) for i in range(pairs)) + _MKNOD_ENOSPC + _FINAL
+    _, s, _ = _run_overflow("dsync", out, rc=1)
+    full = _full("dsync", out, 1)
+    assert s["output_truncated"] is True
+    assert s["reason"] == full["reason"] == "destination_full"
+    assert s["failure_samples"] == full["failure_samples"]
+
+
+def test_overflow_split_between_cause_lines_and_copy_block_matches_the_full_text():
+    # 머리에 원인 9줄, 넘친 구간에 그 copy 9줄 + 속성 EDQUOT -- 머리 표본이 넘친 구간의 같은 경로 copy 줄을 막아야 한다(한 창).
+    causes = "".join(f"{ERR}Failed to open input file `/s/ea{i}' (errno=13 Permission denied)\n" for i in range(9))
+    head = _WALKS + causes
+    rest = ("".join(f"{TS}Original file exists, skip the creation: `/d/w{i}'\n" for i in range(400))
+            + "".join(f"{ERR}Failed to copy `/s/ea{i}' to `/d/ea{i}'\n" for i in range(9)) + _CHOWN_EDQUOT + _FINAL)
+    out = head + rest
+    feeds = _small_feeds(head=len(head) + 8)
+    _, s, _ = _run_overflow("dsync", out, rc=1, feeds=feeds)
+    full = _full("dsync", out, 1)
+    assert s["output_truncated"] is True
+    assert s["reason"] == full["reason"] == "destination_full"
+    assert s["failure_samples"] == full["failure_samples"]
+    assert [x["op"] for x in s["failure_samples"]] == ["open"] * 9 + ["chown"]
+
+
 def test_overflow_dsync_preview_keeps_the_fingerprint_counts_exact():
     walk_errs = "".join(f"{TS}[0] [mfu_flist_walk.c:1] ERROR: Failed to stat: '/s/p{i}' (errno=13 x)\n" for i in range(800))
     out = (f"{TS}Walking source path\n{TS}Walked 9000 items in 0.1 seconds (1.0 items/sec)\n" + walk_errs
@@ -492,7 +531,7 @@ def test_overflow2_ring_drops_lines_and_only_robust_values_remain():
     full = _full("dsync", out, 1)
     assert (s["files"], s["bytes"]) == (None, None)
     assert set(s) == {"returncode", "files", "bytes", "detail_version", "tool", "dryrun", "copy_failed",
-                      "create_failed", "tool_errors", "failure_samples", "output_truncated", "reason"}
+                      "create_failed", "metadata_errors", "tool_errors", "failure_samples", "output_truncated", "reason"}
     assert s["copy_failed"] == full["copy_failed"] == 20 and s["reason"] == "destination_full"
 
 
@@ -520,7 +559,8 @@ def test_overflow_one_huge_line_without_newline_stays_bounded():
     finally:
         tracemalloc.stop()
     assert peak < 2 * 1024 * 1024
-    assert feed.truncated and feed.counters == {"tool_errors": 1, "copy_failed": 1, "create_failed": 0}
+    assert feed.truncated and feed.counters == {"tool_errors": 1, "copy_failed": 1, "create_failed": 0,
+                                                "metadata_errors": 0}
     assert feed.text() == "" and feed.keep_gap == 0 and feed.errno_lines == []
 
 
@@ -948,7 +988,7 @@ def test_stderr_overflow_still_sees_an_abort_past_the_head():
     feeds = (stream.stdout_feed(), stream.stderr_feed(head_max=512))
     cap = _compat(DSYNC_OK, err, 1, feeds=feeds)
     assert cap.overflow == {"truncated": False, "keep_gap": 0, "parse_lost": False, "head_text": None,
-                            "counters": {}, "errno_lines": [], "aborted_seen": True}
+                            "counters": {}, "errno_lines": [], "aborted_seen": True, "stderr_truncated": True}
     s = _build_summary("dsync", cap.stdout, 1, "/x", stderr=cap.stderr, overflow=cap.overflow)
     assert s["aborted"] is True and s["reason"] == "tool_aborted" and s["files"] is None
     assert "output_truncated" not in s

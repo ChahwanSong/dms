@@ -54,6 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
+| 12-09 | — | 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 |
 | 12-09 | d56 | 요청 상세 컨펌 버튼 하나 — 배너 「컨펌하기」가 컨펌 창을 바로 연다(「컨펌하러 가기」 → 관문 줄 「작업 컨펌」 두 단계 제거)·창은 버튼과 떨어진 한 자리 — 실증 |
 | 12-08 | d54 | 배치 미리보기 생략 — 「미리보기 후 자동 실행」 아래 「미리보기도 건너뛰기」·sync·rm 자식은 사전 점검 뒤 바로 실행·stepper 원자 승인 |
 | 12-07 | d53 | stepper claim 기아(선두 차단) 수정 — 포화 틱 순환·동률 키 job_id·claim 수화 격리(dms-ssc 운영 사고 이식) |
@@ -117,6 +118,52 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 ---
 
 ## 상세 기록 (최신순)
+
+### 🔧 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 — **완료**(2026-12-09, 배포 d57 대기)
+
+사용자(2026-12-09): 「아래는 DMS를 실제 배치에서 돌렸는데, 사유 코드와 로그를 pairing 한 분석이야. 분석이 틀렸을 수 있으니 아래 표에 있는 raw
+data를 보고 다시 분석하고 DMS 코드 개선해봐.」 — dms-ssc 프로덕션 배치 「gpu1 전체 sync」(1316 항목, Failed 237: destination_full 163·tool_aborted 61·
+sync_items_failed 6·execution_failed 6·preview_failed 1)의 보고서와 원자료 237행.
+
+- **재분석 방법**: 원자료를 다시 셌고(사유별 수 일치, rc 255 ⇔ aborted 예외 없음, tool_aborted 61 = 표본에 ENOSPC 37 + 표본·오류 0 인 24,
+  destination_full 163 중 145 는 ENOSPC 가 utime 표본에만 있고 copy_failed = create_failed = 0, execution_failed 6 = rc 255·aborted 3 + rc 1 3),
+  보고서 주장 F1~F6 을 포크 7a3189c dsync 를 DMS 실행 모양(`--batch-files 1000000 --bufsize 4194304 --chown 0:0`)으로 돌린 실험(작은 tmpfs·쿼터·
+  링크 경합·shim)과 포크 소스로 하나씩 확인하고 반박 실험을 따로 돌렸다. 수치는 맞았지만 해석 몇 개가 틀렸다.
+- **F1·F3 중단 원인(보고서 처방을 바꿨다)**: dsync 의 데이터 쓰기 ENOSPC 는 stdout 에 오류 줄을 내지 않는다 — `mfu_pwrite` 가 5번 재시도한 뒤
+  `MFU_ABORT(-1)`(rc 255)이고 원인은 stderr 의 mfu_abort 레코드 하나(`ABORT: … Failed to write file <경로> errno=28 (No space left on device) @ …/mfu_io.c:1055`)
+  에만 있다(표본·오류 0 인 24건이 이 모양). 보고서의 「aborted 라도 표본 errno 가 28 이면 destination_full」은 받지 않았다 — 표본은 앞 단계(제거 단계
+  unlink 등)의 것이라 중단 원인과 다를 수 있다(실험: 앞 단계 ENOSPC 표본 + EIO 중단). 대신 `parsers.parse_dsync_abort` 가 stderr 레코드 **전체**로
+  가른다: errno 집합이 비어 있지 않고 전부 {28, 122} 이며 꼬리가 전부 mfu_io.c 이고 쓰기 → `destination_full`, 전부 {30} → `destination_read_only`, 그 밖
+  `tool_aborted`(섞인 errno·읽기·배너만·위조된 이름 — 레코드가 원시 경로를 담아 이름으로 줄을 더할 수 있다). stderr 파서 머리가 잘리면 원인을 버린다
+  (`stream._capture` 의 `stderr_truncated`). summary 에 `abort: {op, errnos, site}`(경로 없음)를 싣고 결과 카드·요청 배너가 「쓰던 파일은 덜 쓰인 채
+  남았을 수 있다」를 말한다.
+- **F2 마커 누락(보고서의 「출력 넘침 때문」은 틀렸다)**: 마커는 mpirun 뒤 가장 먼저 찍혀 넘침과 무관하다. launcher 로그를 못 읽으면(파드 GC·노드
+  문제·읽기 실패) 마커가 없다 — summary.json 은 공유 스토리지에 남으므로 `execution_manifests.summary_failure_reason` 으로 물러난다(detail_version 2·
+  rc ∈ {1, 255}·화이트리스트·단계 대조). 마커가 늘 이기고(어긋나면 `exec_reason_mismatch`), 실패한 워커 파드가 보이면 쓰지 않으며, 시간초과·취소가
+  닿은 배치 자식은 보지 않는다. `exec_reason_from_summary` 이벤트의 `log_state` 가 다음 사고에서 원인을 가른다.
+- **F4 미리보기 실패 1건**: 소스 읽기 실패가 아니라 dry-run 의 링크 비교 readlink(mfu_util.c 1028)였다 — 목록을 만든 뒤 소스 링크가 사라졌다.
+  표본 연산을 `read` → `readlink` 로 고치고, 소스 링크 줄 전부가 ENOENT·ENOTDIR·EINVAL 이고 짝 줄·꼬리 수·ERROR 줄 등식이 맞을 때만 새 사유
+  `preview_source_link_unreadable`(미리보기 전용)을 붙인다. 노드마다 시야가 다른 경우와 출력이 같아 문구는 단정하지 않는다.
+- **F5 표본 없는 실패 2건**: 원인 줄이 errno 꼬리 정규식 밖이었다(short-read 1791·1774, 백틱 없는 truncate) — 표본 모양을 넓히고 원인 줄을 못 잡은
+  「Failed to copy」는 대체 표본(op copy)으로. 표본은 사유 몫(errno 줄 앞 10)과 표시 몫을 따로 센다(`parsers.SampleWindow` — 넘침 모드 `stream.LineFeed`
+  도 같은 두 몫). 이름에 \r·\n 이 든 경로는 여전히 표본이 비울 수 있다(BACKLOG).
+- **F6 속성만 실패 145건**: 실행 rc 1 은 갱신 단계(dsync.c 2386-2401 — 이미 있는 항목의 소유자·권한·시각)에서만 나온다(복사 단계의 속성 실패는
+  반환값을 버린다). destination_full 문구의 「이미 반영된 항목은 다시 복사하지 않습니다」는 그 경우 거짓이라 고쳤고, ERROR 줄 전부가 속성 적용
+  실패 줄이고 복사·생성·제거·타입 교체 실패가 없으면 새 사유 `destination_full_attributes`. 줄 카운터 `metadata_errors`(항목 수가 아니라 줄 수)를 싣고
+  결과 카드가 줄 수로 말한다.
+- **남은 위험(BACKLOG)**: 포크의 지연 쓰기 오류(fsync·close 의 ENOSPC)는 버려진다 — shim 실험에서 rc 0·「Completed sync」. 파일시스템이 공간 오류를
+  close 로 미루면 Succeeded 인데 데이터가 덜 쓰였을 수 있다(포크 수정 몫).
+- **계약**: 새 사유 둘은 러너·제어면 `TOOL_FAILURE_REASONS`·`reasonCodes.json`·`REASON_MESSAGES` 에 같이 등록했다. 제어면이 잡 이미지보다 먼저
+  알아야 한다(모르는 마커는 execution_failed 로 접힌다) — 같은 S11 릴리스(agent → api → controller → job-image).
+- **리뷰**: 네 관점(러너 판정·위조 / stepper 폴백 / 넘침·계약 / 포탈·문서) + 지적마다 반박 검증 — 후보 21, 확정 20(중요 2, 사소 18)을 모두
+  고쳤다. 중요 둘은 F5 확장의 부작용이었다: errno 없는 표본이 사유 창 10칸을 차지해 뒤의 ENOSPC·EROFS 를 밀어냈고(전체 텍스트), 넘친 구간 표본 줄
+  몫을 「Failed to copy」 줄이 같이 써서 넘침 모드만 사유가 달랐다 → 두 몫 분리 + 머리·넘친 구간을 한 창으로(넘침 == 전체 시험). 그 밖: walk 줄
+  이름이 ENOENT 꼬리를 흉내 내 링크 사유를 만들던 것(「' (errno=」 수 대조), 폴백의 read_log 실패를 실패 워커 0 으로 적던 것(null), 배치 취소
+  잡음, rc 205(orted 끊김) 폴백, 스텁 기본 로그 이름, 공간 중단 판정을 러너 사유로(배너도 같은 문장), short-read 문구 단정, 만료된 stdout.log 를
+  가리키던 표본 이유, 속성 줄 「다시 실행하면 다시 맞춥니다」 단정, 문서 드리프트.
+- **시험**: 새 `tests/test_job_runner_reason_1209.py`·`tests/test_stepper_summary_reason_1209.py`·`frontend/src/features/jobs/reasonNotes1209.test.tsx` +
+  넘침 == 전체 시험(`test_job_runner_stream.py`). 실측 출력 재분류(E1·E2·gc·frag → destination_full, fa·fb·fc → tool_aborted, C1·C2·C4·C5·C7·R3 →
+  preview_source_link_unreadable, C3·C6·R1·R2·R4 → 사유 없음, X2·R4-recopy → destination_full_attributes, x6 → short-read 표본).
 
 ### ✨ 요청 상세 컨펌 버튼 하나 — 배너 「컨펌하기」가 컨펌 창을 바로 연다(「컨펌하러 가기」 → 관문 줄 「작업 컨펌」 두 단계 제거)·창은 버튼과 떨어진 한 자리 — **완료·실증**(2026-12-09, d56)
 
