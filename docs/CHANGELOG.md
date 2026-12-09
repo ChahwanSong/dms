@@ -54,7 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
-| 12-09 | d58 | dsync 지연 쓰기 오류(fsync·close) — 실패로 세고 그 파일을 0 바이트로(포크 c9fa2d9)·이름이 쪼갠 오류 레코드를 표본에서 다시 잇기·배치 사유 요약 실패 근거 상한 없이(항목 종단 때 한 번)·「실패·거부」 이름 |
+| 12-09 | d58 → d59 | dsync 지연 쓰기 오류(fsync·close) — 실패로 세고 그 파일을 0 바이트로(포크 c9fa2d9)·이름이 쪼갠 오류 레코드를 표본에서 다시 잇기·배치 사유 요약 실패 근거 상한 없이(항목 종단 때 한 번)·「실패·거부」 이름 |
 | 12-09 | d57 | 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 |
 | 12-09 | d57 | 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 |
 | 12-09 | d56 | 요청 상세 컨펌 버튼 하나 — 배너 「컨펌하기」가 컨펌 창을 바로 연다(「컨펌하러 가기」 → 관문 줄 「작업 컨펌」 두 단계 제거)·창은 버튼과 떨어진 한 자리 — 실증 |
@@ -121,7 +121,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 ## 상세 기록 (최신순)
 
-### 🔧 dsync 지연 쓰기 오류(fsync·close) — 실패로 세고 그 파일을 0 바이트로(포크 c9fa2d9)·이름이 쪼갠 오류 레코드를 표본에서 다시 잇기·배치 사유 요약 실패 근거 상한 없이(항목 종단 때 한 번)·「실패·거부」 이름 — **완료·실증**(2026-12-09, d58)
+### 🔧 dsync 지연 쓰기 오류(fsync·close) — 실패로 세고 그 파일을 0 바이트로(포크 c9fa2d9)·이름이 쪼갠 오류 레코드를 표본에서 다시 잇기·배치 사유 요약 실패 근거 상한 없이(항목 종단 때 한 번)·「실패·거부」 이름 — **완료·실증**(2026-12-09, d58 → d59)
 
 사용자(2026-12-09): 「백로그에 남겨진것들 해결해줘.」 — 범위는 BACKLOG 「배치 사유 분석·실패 사유 요약 후속 — 2026-12-09」 절(사용자 선택 「12-09
 절만」). 새 복사본의 속성 실패는 사용자 결정 「지금처럼 경고만」(포크에서 실패로 세지 않음), 포크는 「브랜치 + main ff」(새 브랜치를 push 해 고정값으로
@@ -159,7 +159,9 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 - **포탈**: 연산 라벨 「쓰기 마무리(fsync)」·「파일 닫기」, 표본 이유는 「데이터가 스토리지에 다 쓰이지 않았습니다 — …」 + errno 이유. 「0 바이트로
   비웠으니 다시 실행하면 다시 복사합니다」는 줄 카운터가 확인할 때만(`toolSummary.writeBackState` — 비운 줄 ≥ 실패 줄; 이 표본 **뒤**의 같은 경로 truncate
   표본이면 「비우기도 실패」, 그 밖은 stdout.log 를 가리키는 단정 없는 문구). 리뷰(nit): 처음 구현은 같은 경로 truncate 표본이 **안 보이면** 비웠다고
-  했다 — 표본은 앞 10개뿐이고 비우기 실패 줄은 배리어 뒤에 와 창 밖으로 밀린다(재현: open 실패 9 + fsync). 복사 실패 일반 문구(「크기가 달라 다시
+  했다 — 표본은 앞 10개뿐이고 비우기 실패 줄은 배리어 뒤에 와 창 밖으로 밀린다(재현: open 실패 9 + fsync). d58 실증 후속(d59): 큰 파일 하나를 rank
+  둘이 쓰면 실패 줄 2·비운 줄 1 이라 줄 수 비교만으로는 늘 단정 없는 문구였다 — 표본이 실패 줄을 전부 담으면 서로 다른 실패 파일 수와 비교한다
+  (`toolSummary.writeBackAllEmptied`, 256자 경로는 제외). 복사 실패 일반 문구(「크기가 달라 다시
   복사」)도 비우기가 확인되지 않은 지연 쓰기 실패가 있으면 「다시 복사하지 않을 수 있다」를 덧붙인다(`StageResults.writeBackUnsettled`).
 - **배치 사유 요약 근거 상한 없이**: 새 열 `batch_items.failure_evidence`(TEXT, CREATE TABLE·`_ensure_columns` 둘 다 — 짝 59 → 60, 새 테이블 없음)에
   항목이 Failed 로 끝날 때 **같은 CAS UPDATE** 로 근거를 한 번 얼린다(`batch_reasons.failure_evidence` — 읽음·도구·중단·중단 연산·errno·연산, 목록 32 개
@@ -177,7 +179,29 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 - **배포·실증 전 재현(d57 — 포크 7a3189c)**: 호스트 NFS 서버 아래 16 MiB 루프 ext4(-m 0)를 `k8s-pv-gpfs` 의 `proof-wb-1209` 로 붙이고(서브 export, 워커
   두 대에서 NFSv4.2 로 보임 — 남은 공간 11 MiB) CephFS 의 24 MiB 파일 + 작은 파일을 단건 sync(직접 경로, root) → 미리보기 → 컨펌 → **Succeeded**, summary
   {returncode 0, tool_errors 0, copy_failed 0}. 목적지 big.bin 은 크기 24117248(소스 25165824)·1 MiB 블록 23개 중 13개가 전부 0·sha256 불일치, small.txt 는
-  같음 — 잡은 성공인데 데이터가 덜 쓰였다(BACKLOG ⚠️ 의 실 환경 확인). 같은 재료로 d58 을 실증한다(아래).
+  같음 — 잡은 성공인데 데이터가 덜 쓰였다(BACKLOG ⚠️ 의 실 환경 확인).
+- **배포**(2026-12-09): 포크 브랜치 `dsync-deferred-errors-d58`(c9fa2d9) push → 고정값·러너·배치·포탈 push(d61469c6) → 포탈 빌드 d58(3종, 첫 시도는
+  `build_node_disk_low` — 빌드 노드 k8s-w1 여유 18.67 GB < 필요 19.14 GB, 노드 캐시의 옛 dN(d19~d49, 레지스트리에는 남음) 이미지를 지워 18G → 29G 뒤
+  재시도 210초) → 릴리스 agent → api → controller → job-image 모두 Applied(에이전트 이미지의 libmfu.so 에 새 문구 확인) → 오버레이 b19234d5(guard 0) →
+  S11 PASS(migrate — `failure_evidence` 열). 실증 후속(아래 「비웠다」 판정) 4874f230 → d59(195초) → 릴리스 → 오버레이 e1fdc112 → S11 PASS. 실증 뒤 포크 main
+  을 c9fa2d9 로 fast-forward(사용자 결정).
+- **실증 d58**: 같은 재료(빈 16 MiB 목적지)로 단건 sync → **Failed `destination_full`**, summary {returncode 1, copy_failed 1, tool_errors 3,
+  write_back_failed 2, write_back_truncated 1, 표본 fsync errno 28 × 2 — 24 MiB 파일 하나를 rank 둘이 나눠 써 둘 다 fsync ENOSPC}. 목적지 big.bin
+  **0 바이트**, small.txt 는 같음. 목적지를 64 MiB 로 키우고(온라인 resize) 같은 sync 재실행 → Succeeded, big.bin sha256 = 소스(다시 복사됨), 카운터 0·0.
+  배치 실증(sync 4항목, 동시 1, 목적지 모두 `k8s-pv-gpfs` — 스토리지 쌍이 섞이면 422 `batch_storage_mixed`): 0 작은 파일 Succeeded, 1 24 MiB Failed
+  destination_full, 2 없는 소스 Rejected source_not_readable, 3 이름에 줄바꿈이 든 24 MiB 파일(`nl⏎name.bin`) Failed destination_full. `?view=reasons`
+  failed_detail = {jobs_read 2, errnos 28:2, ops fsync:2, tools dsync:2, legacy_total 0, capped false} — 근거는 저장 열에서만(DB: Failed 두 행에
+  `{"abort_op":null,"aborted":false,"errnos":[28],"ops":["fsync"],"read":true,"tool":"dsync","v":1}`, 나머지 NULL; 항목·상세 API 에 열 원문 없음). 항목 3
+  표본 경로는 `…/dstnl/nl\nname.bin`(쪼개진 레코드를 이었다 — 예전 러너면 표본이 비었다).
+- **실증 후속(d59)**: d58 의 단건 결과 화면은 실패 줄 2·비운 줄 1 이라 「비웠는지는 stdout.log 에」 + 일반 문구 단서였다(실제로는 비웠다) → 표본이 실패
+  줄을 전부 담으면 서로 다른 파일 수로 비교(`toolSummary.writeBackAllEmptied`, 4874f230 — 변이로 시험 확인, e2e 전수 46 통과 첫 시도). d59 실 브라우저
+  (1440·390): 단건 요청 「실패 항목」 두 줄 「쓰기 마무리(fsync) · 데이터가 스토리지에 다 쓰이지 않았습니다 — 이 파일을 0 바이트로 비웠으니 다시 실행하면
+  다시 복사합니다 · 공간 부족 (errno 28)」, 복사 실패 일반 문구에 단서 없음; 배치 항목 3 요청은 경로 `…/dstnl/nl\nname.bin`; 배치 상세 머리 「sync · 성공 1/
+  실패·거부 3/전체 4」(카드 실패 2·거부 1 과 맞다), 목록 열 머리 「성공/실패·거부/전체」, 사유 카드 실패 근거 「공간 부족 ENOSPC · errno 28 · 잡 2 100%」·
+  「실패한 연산 쓰기 마무리(fsync) 2」·「도구 dsync 2」(legacy 각주 없음). 가로 넘침 0, 콘솔 오류 0. 결과 타일 「복사한 크기 24.0 MiB」는 최종 블록 Data
+  (목록 합계)라 실패 파일도 든다 — 기존 성질(BACKLOG). CPU 확보로 실증 동안만 ingress-nginx 0, 끝나면 2.
+- **정리**: 실증 요청 3건·배치(자식 4) 요청 삭제 API, 목적지 루프 FS·서브 export 해제(`wb.sh down`), CephFS 소스 디렉터리 삭제, 워크플로 워크트리·브랜치·
+  포크 비교 사본·컨테이너 제거.
 
 ### ✨ 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 — **완료·실증**(2026-12-09, d57)
 
