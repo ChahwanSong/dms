@@ -6,8 +6,10 @@ import { beforeAll, afterAll, afterEach, test, expect, vi } from "vitest";
 import { useBatches, useUpdateBatch, useUpdateBatchItem, useDeleteBatch, useDeleteBatches,
          useReplaceBatchItems, useRerunBatchItems, needsBatchConfirm, headerPollInterval, useBatch,
          useBatchPayloads, SCHEDULED_IDLE_POLL_MS, isSkipPreview, skipPreviewable, skipPreviewLive,
-         skipHoldHoldsAutoConfirm, useDisableSkipPreview } from "./useBatches";
+         skipHoldHoldsAutoConfirm, useDisableSkipPreview, useBatchItems, useBatchReasons,
+         BATCH_REASONS_POLL_MS } from "./useBatches";
 import type { BatchHeader } from "./batchView";
+import type { Query } from "@tanstack/react-query";
 const server = setupServer();
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
 test("useUpdateBatch PATCHes and invalidates batch queries", async () => {
@@ -219,6 +221,86 @@ test("useBatchPayloads: 전역 staleTime(5초) 안에 다시 열어도 다시 �
   rerender({ on: false });
   rerender({ on: true });
   await waitFor(() => expect(n).toBe(2));
+});
+
+// --- 사유 거르기·사유 요약(2026-12-09 dms-k8s 이식) ---
+const wrap = (qc: QueryClient) => ({ wrapper: ({ children }: { children: React.ReactNode }) =>
+  <QueryClientProvider client={qc}>{children}</QueryClientProvider> });
+
+test("useBatchItems: 사유 거르기는 reason 으로 싣고, 메아리에 reason 이 없는 쪽(사유 거르기를 모르는 파드)은 거른 쪽으로 믿지 않는다",
+     async () => {
+  const seen: URLSearchParams[] = [];
+  let echo: Record<string, unknown> | undefined = { q: null, status: "Failed", reason: "-" };
+  const one = { seq: 1, payload: { target: "a" }, status: "Failed", request_id: "r1", reason_code: null };
+  server.use(http.get("/api/admin/batches/b1", ({ request }) => {
+    seen.push(new URL(request.url).searchParams);
+    return HttpResponse.json({ total: 1, offset: 0, limit: 100, items: [one], ...(echo ? { filters: echo } : {}) }); }));
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const { result } = renderHook(() => useBatchItems("b1", { page: 1, q: "", status: "Failed", reason: "-" }, "Running"),
+                                wrap(qc));
+  await waitFor(() => expect(result.current.data?.total).toBe(1));
+  expect(seen[0].get("view")).toBe("items");
+  expect(seen[0].get("status")).toBe("Failed");
+  expect(seen[0].get("reason")).toBe("-");
+  // 사유로 거르지 않으면 reason 을 싣지 않는다
+  const qc0 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const r0 = renderHook(() => useBatchItems("b1", { page: 1, q: "", status: null }, "Running"), wrap(qc0));
+  await waitFor(() => expect(r0.result.current.isSuccess).toBe(true));
+  expect(seen[seen.length - 1].has("reason")).toBe(false);
+  // 사유 거르기 이전 파드: reason 을 무시하고 거르지 않은 쪽(메아리에 reason 이 없다 · 메아리 자체가 없다)
+  for (const old of [{ q: null, status: "Failed" }, undefined]) {
+    echo = old;
+    const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const r2 = renderHook(() => useBatchItems("b1", { page: 1, q: "", status: "Failed", reason: "x" }, "Running"), wrap(qc2));
+    await waitFor(() => expect(r2.result.current.isError).toBe(true));
+    expect((r2.result.current.error as Error).message).toContain("사유 거르기");
+  }
+});
+
+const reasonsBody = { item_total: 3, status_counts: { Queued: 1, Materialized: 0, Succeeded: 0, Failed: 2, Rejected: 0,
+  Cancelled: 0 }, groups: [{ status: "Failed", reason_code: "x", count: 2, seqs: [1, 2] }], groups_omitted: {},
+  group_cap: 50, failed_detail: { jobs_total: 0, jobs_scanned: 0, jobs_read: 0, aborted: 0, abort_ops: {}, errnos: {},
+  ops: {}, tools: {}, capped: false, cap: 5000, legacy_total: 0, legacy_scanned: 0 } };
+// 캐시의 Query.options 타입(QueryOptions)엔 observer 옵션이 없다 -- 훅이 넘긴 값(함수 또는 수)을 그대로 꺼내 지금 상태로 읽는다.
+const reasonsInterval = (qc: QueryClient) => {
+  const query = qc.getQueryCache().find({ queryKey: ["batch", "b1", "reasons"] }) as Query;
+  const v = (query.options as unknown as { refetchInterval: number | false | ((q: Query) => number | false) }).refetchInterval;
+  return typeof v === "function" ? v(query) : v;
+};
+
+test("useBatchReasons: 키 [batch, id, reasons](무효화 접두 유지)·?view=reasons, 진행 중엔 10초 폴링, 종단이면 한 번 더 받고 멈춘다",
+     async () => {
+  const seen: string[] = [];
+  server.use(http.get("/api/admin/batches/b1", ({ request }) => {
+    seen.push(new URL(request.url).search); return HttpResponse.json(reasonsBody); }));
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const { result, rerender } = renderHook(({ st }: { st: string }) => useBatchReasons("b1", st),
+                                          { ...wrap(qc), initialProps: { st: "Running" } });
+  await waitFor(() => expect(result.current.data?.item_total).toBe(3));
+  expect(seen[0]).toBe("?view=reasons");
+  expect(result.current.data?.groups).toEqual([{ status: "Failed", reason_code: "x", count: 2, seqs: [1, 2] }]);
+  expect(reasonsInterval(qc)).toBe(BATCH_REASONS_POLL_MS);
+  expect(BATCH_REASONS_POLL_MS).toBe(10_000);
+  // 종단으로 넘어가는 순간 한 번 더 받고(마지막 항목들의 끝 사유 -- useBatchItems 와 같은 이유), 그 뒤로는 멈춘다
+  rerender({ st: "Completed" });
+  await waitFor(() => expect(seen.length).toBe(2));
+  expect(reasonsInterval(qc)).toBe(false);
+  // 처음부터 종단인 배치는 한 번만 받는다(앞 상태 모름 -- 두 번 받지 않는다)
+  const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const before = seen.length;
+  const r2 = renderHook(() => useBatchReasons("b1", "Completed"), wrap(qc2));
+  await waitFor(() => expect(r2.result.current.isSuccess).toBe(true));
+  await new Promise((r) => setTimeout(r, 30));
+  expect(seen.length - before).toBe(1);
+});
+
+test("useBatchReasons: 사유 요약 모양이 아닌 응답(view 를 모르는 옛 파드의 전체 배치)은 null -- 카드를 그리지 않는다", async () => {
+  server.use(http.get("/api/admin/batches/b1", () => HttpResponse.json({ batch_id: "b1", operation: "scan",
+    status: "Running", item_count: 1, items: [{ seq: 0, payload: {}, status: "Failed", request_id: null, reason_code: "x" }] })));
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const { result } = renderHook(() => useBatchReasons("b1", "Running"), wrap(qc));
+  await waitFor(() => expect(result.current.isSuccess).toBe(true));
+  expect(result.current.data).toBeNull();
 });
 
 test("skipPreviewable·isSkipPreview: 미리보기 생략은 sync·rm 명시 집합, 배치는 skip_preview === true 일 때만 -- scan·모르는 연산·부재는 아니다", () => {

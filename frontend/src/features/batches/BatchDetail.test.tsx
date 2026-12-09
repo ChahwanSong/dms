@@ -29,6 +29,7 @@ const batch = (over: any = {}) => ({ batch_id:"b1", operation:"sync", status:"Pr
 // 전체(all)를 따로 받는다. msw 는 쿼리스트링을 무시하므로 handler 안에서 view 로 갈라, **하나의 fixture**(옛 전체 응답 모양)로
 // 새 서버의 응답들을 만든다 -- 서버 routes_batches.get_batch 의 거울(집계 규칙도 서버와 같다: executing_count 는 sync·rm 의
 // 확인 단계에서만, direct_tools 는 options.direct === true 일 때만). view 없음·all 은 fixture 그대로(옛 전체 응답과 같은 모양).
+// 2026-12-09(dms-k8s 이식): 사유 요약(reasons)과 items 의 reason 거르기·filters 메아리도 같은 fixture 에서 만든다.
 // fixture 자리에 함수를 주면 요청마다 부른다(상태 있는 핸들러) -- 인자는 그 요청의 view. views 를 주면 받은 view 를 적는다.
 // 옛 파드(view 를 모름) 물러서기 테스트만 이 도우미를 쓰지 않고 view 와 무관하게 전체 응답을 주는 핸들러를 직접 심는다.
 type Fixture = Record<string, any>;
@@ -61,11 +62,37 @@ function viewResponse(fx: Fixture, url: URL) {
   if (view === "items") {
     const q = url.searchParams.get("q") ?? "";
     const status = url.searchParams.get("status");
+    // 사유 거르기(2026-12-09 dms-k8s 이식): 정확 일치, 「-」 = 사유 기록 없음(서버 batch_reasons.reason_matches 의 거울)
+    const reason = url.searchParams.get("reason");
     const offset = Number(url.searchParams.get("offset") ?? 0);
     const limit = Number(url.searchParams.get("limit") ?? 100);
-    const hits = items.filter((it) => (status === null || it.status === status) && (q === ""
+    const hits = items.filter((it) => (status === null || it.status === status)
+      && (reason === null || (reason === "-" ? it.reason_code == null : it.reason_code === reason)) && (q === ""
       || ["target", "source", "destination"].some((k) => typeof it.payload?.[k] === "string" && it.payload[k].includes(q))));
-    return { total: hits.length, offset, limit, items: hits.slice(offset, offset + limit) };
+    // 받은 거르기의 메아리(서버 get_batch 의 filters) -- 화면은 사유로 거른 조회를 이 메아리의 reason 키로만 믿는다(pageOf)
+    return { total: hits.length, offset, limit, items: hits.slice(offset, offset + limit),
+             filters: { q: q === "" ? null : q, status, reason } };
+  }
+  if (view === "reasons") {
+    // 사유 요약(서버 BatchesRepository.reason_overview 의 거울 -- 실패·거부·취소의 reason_code 를 상태별로 센다). 실패 근거는
+    // 잡 없음으로 둔다(이 파일은 상세 화면 연결을 본다 -- 근거 모양은 BatchReasonSummary.test 가 고정한다). 서버처럼 Failed 가 0 이어도
+    // failed_detail 을 늘 싣는다(reason_overview 는 근거 행이 없으면 jobs_total 0 인 근거를 준다 -- null 로 두면 그 모양을 가린다).
+    const counts: Record<string, number> = Object.fromEntries(
+      ["Queued", "Materialized", "Succeeded", "Failed", "Rejected", "Cancelled"].map((s) => [s, 0]));
+    type Group = { status: string; reason_code: string | null; count: number; seqs: number[] };
+    const groups = new Map<string, Group>();
+    for (const it of items) {
+      counts[it.status] = (counts[it.status] ?? 0) + 1;
+      if (!["Failed", "Rejected", "Cancelled"].includes(it.status)) continue;
+      const code: string | null = it.reason_code ?? null;
+      const k = `${it.status}|${code}`;
+      const g: Group = groups.get(k) ?? { status: it.status, reason_code: code, count: 0, seqs: [] };
+      g.count += 1; if (g.seqs.length < 5) g.seqs.push(it.seq); groups.set(k, g);
+    }
+    return { item_total: items.length, status_counts: counts,
+             groups: [...groups.values()].sort((a, b) => b.count - a.count), groups_omitted: {}, group_cap: 50,
+             failed_detail: { jobs_total: 0, jobs_scanned: 0, jobs_read: 0, aborted: 0, abort_ops: {},
+               errnos: {}, ops: {}, tools: {}, capped: false, cap: 5000, legacy_total: 0, legacy_scanned: 0 } };
   }
   if (view === "payloads") return { items: items.map(({ seq, payload, status }) => ({ seq, payload, status })) };
   return fx;
@@ -533,7 +560,8 @@ test("펼침: aria-expanded 토글 + 상세(사유·파일 수·완료 시각·�
 test("실패 항목 펼침: 사유는 reasonText 한글 문구, 파일 수 null 은 — (null≠0)", async () => {
   renderDetailed();
   await userEvent.click(await screen.findByRole("button", { name: "항목 1 상세" }));
-  expect(screen.getByText("실행에 실패했습니다")).toBeInTheDocument();
+  // 펼친 행 안에서 본다 -- 위 사유 요약 카드(2026-12-09)도 같은 짧은 사유를 막대 글자로 보인다
+  expect(within(document.getElementById("batch-items")!).getByText("실행에 실패했습니다")).toBeInTheDocument();
   expect(screen.getByText("파일 수")).toBeInTheDocument();
   const dd = screen.getByText("파일 수").nextElementSibling as HTMLElement;
   expect(dd.textContent).toBe("—");

@@ -1,5 +1,6 @@
-import { expect, test } from "vitest";
-import { directToolsOf, headerOf, itemMatches, pageOf, payloadsOf } from "./batchView";
+import { describe, expect, test } from "vitest";
+import { REASON_FILTER_UNSUPPORTED, REASON_NONE, directToolsOf, headerOf, itemMatches, pageOf, payloadsOf,
+         reasonPickable, reasonsOf } from "./batchView";
 import type { BatchItem, BatchSummary } from "../../lib/types";
 
 const row = { batch_id: "b1", operation: "sync", status: "PreviewReady", max_concurrency: 2, item_count: 9,
@@ -82,6 +83,91 @@ test("pageOf: 새 서버의 쪽은 그대로, 옛 파드 전체 응답은 같은
   expect(failed.total).toBeGreaterThan(0);
   expect(pageOf(old, { page: 9, q: "", status: null }).items).toEqual([]);   // 범위 밖 쪽 = 빈 쪽(total 은 그대로)
   expect(() => pageOf({ detail: "x" }, { page: 1, q: "", status: null })).toThrow();
+});
+
+describe("사유 거르기(2026-12-09 dms-k8s 이식 -- 사유 요약의 막대 클릭)", () => {
+  test("reasonPickable: 사유 기록 없음(null)과 서버 상한(512자) 안의 코드만 거를 수 있다 -- 빈 코드·너무 긴 코드는 아니다", () => {
+    expect(reasonPickable(null)).toBe(true);
+    expect(reasonPickable("destination_full")).toBe(true);
+    expect(reasonPickable("x".repeat(512))).toBe(true);
+    expect(reasonPickable("x".repeat(513))).toBe(false);          // 서버 Query max_length 512 -- 보내면 422 로 목록이 굳는다
+    expect(reasonPickable("")).toBe(false);
+    // 글자 그대로 「-」인 코드(DB 변조 행)는 서버가 REASON_NONE(사유 기록 없음 = IS NULL)으로 읽는다 -- 보내면 누른 사유가 아니라
+    // 사유 없는 항목이 「사유: 사유 기록 없음」 칩 밑에 걸린다(2026-12-09 리뷰)
+    expect(reasonPickable(REASON_NONE)).toBe(false);
+  });
+  test("itemMatches: reason 은 정확 일치(접두 아님), REASON_NONE 은 사유 기록 없음 -- q 의 ssc 규칙(대소문자 구분)과 AND", () => {
+    expect(itemMatches(item(0, { reason_code: "destination_full" }), "", null, "destination_full")).toBe(true);
+    expect(itemMatches(item(0, { reason_code: "destination_full:x" }), "", null, "destination_full")).toBe(false);
+    expect(itemMatches(item(0, { reason_code: null }), "", null, REASON_NONE)).toBe(true);
+    expect(itemMatches(item(0, { reason_code: "x" }), "", null, REASON_NONE)).toBe(false);
+    // 옛 파드의 항목은 reason_code 키 자체가 없을 수 있다 -- 그것도 사유 기록 없음이다(null 과 같게)
+    const { reason_code: _drop, ...noKey } = item(0);
+    expect(itemMatches(noKey as BatchItem, "", null, REASON_NONE)).toBe(true);
+    expect(itemMatches(noKey as BatchItem, "", null, "x")).toBe(false);
+    expect(itemMatches(item(0, { reason_code: "x", status: "Failed" }), "", "Rejected", "x")).toBe(false);   // 상태와 AND
+    expect(itemMatches(item(0, { reason_code: "x" }), "dst0", null, "x")).toBe(true);
+    expect(itemMatches(item(0, { reason_code: "x" }), "DST0", null, "x")).toBe(false);                        // q 는 ssc 규칙 그대로
+    expect(itemMatches(item(0, { reason_code: "x" }), "", null, null)).toBe(true);                            // 생략 = 전체
+  });
+  test("pageOf: 사유로 거른 조회는 메아리에 reason 이 있어야 믿는다(모르는 파드의 거르지 않은 쪽을 거른 쪽으로 보이지 않는다)", () => {
+    const env = { total: 1, offset: 0, limit: 100, items: [item(1)], filters: { q: null, status: "Failed", reason: "x" } };
+    expect(pageOf(env, { page: 1, q: "", status: "Failed", reason: "x" })).toBe(env);
+    const before = { ...env, filters: { q: null, status: "Failed" } };
+    expect(() => pageOf(before, { page: 1, q: "", status: "Failed", reason: "x" })).toThrow(REASON_FILTER_UNSUPPORTED);
+    // 메아리 자체가 없는 봉투(사유 거르기 이전의 ssc 파드)도 같다
+    expect(() => pageOf({ total: 1, offset: 0, limit: 100, items: [] }, { page: 1, q: "", status: null, reason: "x" }))
+      .toThrow(REASON_FILTER_UNSUPPORTED);
+    expect(pageOf(before, { page: 1, q: "", status: "Failed" })).toBe(before);   // 사유로 거르지 않으면 지금 그대로
+    expect(pageOf(before, { page: 1, q: "", status: "Failed", reason: null })).toBe(before);
+    // 키가 있어도 값이 보낸 사유와 다르면 믿지 않는다 -- 파라미터를 떨군 채 reason:null 을 메아리하는 서버·프록시의 쪽은 거르지
+    // 않은 목록이다(2026-12-09 리뷰)
+    const dropped = { ...env, filters: { q: null, status: "Failed", reason: null } };
+    expect(() => pageOf(dropped, { page: 1, q: "", status: "Failed", reason: "x" })).toThrow(REASON_FILTER_UNSUPPORTED);
+    const other = { ...env, filters: { q: null, status: "Failed", reason: "y" } };
+    expect(() => pageOf(other, { page: 1, q: "", status: "Failed", reason: "x" })).toThrow(REASON_FILTER_UNSUPPORTED);
+    // 사유 기록 없음(REASON_NONE)도 같은 값으로 메아리돼야 믿는다
+    const none = { ...env, filters: { q: null, status: "Failed", reason: REASON_NONE } };
+    expect(pageOf(none, { page: 1, q: "", status: "Failed", reason: REASON_NONE })).toBe(none);
+  });
+  test("reasonsOf: 수 칸은 0 이상 정수만 -- 실패 근거의 수 칸 하나라도 이상하면 근거 전체를 모름(null), 사전은 이상한 칸만 뺀다", () => {
+    const fd = (over: Record<string, unknown> = {}) => ({
+      jobs_total: 3, jobs_scanned: 3, jobs_read: 2, aborted: 1, abort_ops: { write: 1 }, errnos: { 28: 2 }, ops: { write: 2 },
+      tools: { dsync: 3 }, capped: false, cap: 5000, legacy_total: 0, legacy_scanned: 0, ...over });
+    const body = (over: Record<string, unknown> = {}) => ({
+      item_total: 4, status_counts: { Failed: 3, Succeeded: 1 }, groups: [], groups_omitted: {}, group_cap: 50,
+      failed_detail: fd(), ...over });
+    const detail = (over: Record<string, unknown>) => reasonsOf(body({ failed_detail: fd(over) }))!.failed_detail;
+    expect(detail({})).toMatchObject({ jobs_total: 3, jobs_scanned: 3, jobs_read: 2, aborted: 1, cap: 5000, capped: false });
+    // 분모·수 칸(jobs_scanned·jobs_read·aborted·cap)은 jobs_total 과 같은 규칙 -- 하나라도 수가 아니면 근거를 지어내지 않는다
+    for (const bad of [{ jobs_scanned: "3" }, { jobs_read: "x" }, { aborted: null }, { cap: -1 }, { cap: undefined },
+                       { jobs_read: -2 }]) {
+      expect([bad, detail(bad)]).toEqual([bad, null]);
+    }
+    // capped 는 명시 true 만 참(「살피지 못한 옛 항목이 있다」는 지어내지 않는다)
+    expect(detail({ capped: "yes" })!.capped).toBe(false);
+    expect(detail({ capped: 1 })!.capped).toBe(false);
+    expect(detail({ capped: true })!.capped).toBe(true);
+    // 사전(errnos·abort_ops·ops·tools)은 0 이상 정수인 칸만 남긴다 -- 소수·음수·글자는 빼고 나머지는 그대로
+    const d = detail({ errnos: { 28: 2.5, 5: -1, 13: 3 }, abort_ops: { write: 1, read: "2" }, ops: { copy: 0.5, write: 2 },
+                       tools: { dsync: "3", nsync: 1 } })!;
+    expect(d.errnos).toEqual({ 13: 3 });
+    expect(d.abort_ops).toEqual({ write: 1 });
+    expect(d.ops).toEqual({ write: 2 });
+    expect(d.tools).toEqual({ nsync: 1 });
+    // status_counts 의 소수는 수가 아니다
+    expect(reasonsOf(body({ status_counts: { Failed: 1.5, Succeeded: 1 } }))!.status_counts).toEqual({ Succeeded: 1 });
+    // 생략 그룹은 groups·count 둘 다 0 이상 수일 때만 싣고, group_cap 이 수가 아니면 0(글자 「50」을 수로 읽지 않는다)
+    const r = reasonsOf(body({ groups_omitted: { Failed: { groups: "a", count: 1 }, Rejected: { groups: 2, count: -1 },
+                                                 Cancelled: { groups: 2, count: 5 } }, group_cap: "50" }))!;
+    expect(r.groups_omitted).toEqual({ Cancelled: { groups: 2, count: 5 } });
+    expect(r.group_cap).toBe(0);
+  });
+  test("pageOf: 옛 전체 응답은 사유도 같은 규칙으로 거른다", () => {
+    const all = { ...row, items: [item(0, { reason_code: "a" }), item(1, { reason_code: null }), item(2, { reason_code: "a" })] };
+    expect(pageOf(all, { page: 1, q: "", status: null, reason: "a" }).items.map((x) => x.seq)).toEqual([0, 2]);
+    expect(pageOf(all, { page: 1, q: "", status: null, reason: REASON_NONE }).items.map((x) => x.seq)).toEqual([1]);
+  });
 });
 
 test("payloadsOf: items 목록을 읽고, 목록이 아니면 오류 — 빈 목록으로 접어 「항목 없음」을 지어내지 않는다", () => {

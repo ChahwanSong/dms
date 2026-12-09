@@ -1,13 +1,15 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Search } from "lucide-react";
+import { Search, X } from "lucide-react";
 import { useBatch, useBatchAll, useBatchItems, useBatchPayloads, useConfirmBatch, useRerunFailed, useRequestScanStats,
          useCancelBatch, useRescanBatch, useUpdateBatch, useDeleteBatch,
          useUpdateBatchItem, useDeleteBatchItem, useDeleteBatchItems,
          useAddBatchItem, useReplaceBatchItems, useRerunBatchItems,
          useDisableAutoConfirm, useDisableSkipPreview, needsBatchConfirm, autoConfirmable, isSkipPreview,
          skipPreviewLive, skipHoldHoldsAutoConfirm } from "./useBatches";
-import { BATCH_ITEMS_PAGE_SIZE, directToolsOf, ITEM_NOT_RUN, type BatchHeader } from "./batchView";
+import { BATCH_ITEMS_PAGE_SIZE, directToolsOf, ITEM_NOT_RUN, REASON_NONE, reasonPickable,
+         type BatchHeader } from "./batchView";
+import { BatchReasonSummary, shortReason } from "./BatchReasonSummary";
 import { Pager } from "../../components/ui/Pager";
 import { parseItemsCsv, serializeItemsCsv,
          type ItemsCsvOp, type ScanRow, type SyncRow } from "../../lib/csv";
@@ -68,6 +70,8 @@ const REPEAT_CANCEL_NOTE = "이번 회차만 중단합니다 — 다음 예정 �
 // 선택 불가 체크박스에 다는 사유(목록 화면 ACTIVE_HINT 관례 — disabled 로 끝내지
 // 않고 이유와 동선을 남긴다). 표시 게이트일 뿐이고 진짜 차단은 서버 409 다.
 const ITEM_LOCK_HINT = "진행 중인 배치에선 대기(Queued) 항목만 삭제할 수 있습니다";
+// 항목 카드의 id -- 사유 요약의 막대를 누르면 거른 목록으로 스크롤하는 닻(2026-12-09 dms-k8s 이식). 상세는 한 화면에 하나다.
+const ITEMS_CARD_ID = "batch-items";
 // 재실행 가능 항목 = 서버 routes_batches._TERMINAL_ITEM 의 거울(표시 게이트일
 // 뿐이고 진짜 판정은 서버의 SQL 원자 가드다 — 화면은 폴링 스냅샷을 본다).
 const RERUNNABLE_ITEM = new Set(["Succeeded", "Failed", "Rejected", "Cancelled"]);
@@ -1527,11 +1531,14 @@ export function BatchDetail() {
   const firstPayload = b?.first_payload ?? undefined;
   const hasItems = b !== undefined && b.item_total > 0;
   // --- 항목 쪽 조회(2026-11-16): 쪽 크기 100, 경로 검색(300ms 디바운스 -- 사용량 경로 검색과 같은 모양), 상태 칩 ---
-  // 쪽·검색·상태는 화면 상태다(URL 에 넣지 않는다 -- 사용량 검색·정렬 관례). 검색·상태가 바뀌면 1쪽으로.
+  // 쪽·검색·상태·사유는 화면 상태다(URL 에 넣지 않는다 -- 사용량 검색·정렬 관례). 검색·상태·사유가 바뀌면 1쪽으로.
   const [page, setPage] = useState(1);
   const [qInput, setQInput] = useState("");
   const [pathQ, setPathQ] = useState("");
   const [statusFilter, setStatusFilter] = useState<string | null>(null);
+  // 사유 거르기(2026-12-09 dms-k8s 이식 -- 사유 요약의 막대를 누르면 상태와 함께 걸린다). 값은 항목 reason_code 정확 일치, 「-」
+  // (REASON_NONE)는 사유 기록 없음, null = 거르지 않음. 다른 거르기처럼 화면 상태다(URL 에 넣지 않는다).
+  const [reasonFilter, setReasonFilter] = useState<string | null>(null);
   useEffect(() => {
     const t = setTimeout(() => {
       const v = qInput.trim();
@@ -1539,16 +1546,40 @@ export function BatchDetail() {
     }, 300);
     return () => clearTimeout(t);
   }, [qInput, pathQ]);
-  const pickStatus = (st: string | null) => { setStatusFilter(st); setPage(1); };
-  const itemsQ = useBatchItems(batchId, { page, q: pathQ, status: statusFilter }, b?.status);
+  // 상태 칩은 상태 단위의 새 거르기다 -- 걸려 있던 사유 거르기는 지운다(다른 상태의 사유가 남아 0건을 만들지 않게).
+  const pickStatus = (st: string | null) => { setStatusFilter(st); setReasonFilter(null); setPage(1); };
+  // 사유 요약의 막대(2026-12-09): 요약(배치 전체 기준 수)에서 내려가는 **새 거르기**라 걸려 있던 검색어도 지운다 -- 검색을 남기면
+  // 목록이 막대에 적힌 수보다 적게(검색과 AND) 걸려 요약과 목록이 어긋나 보인다. 칸(qInput)과 적용값(pathQ)을 **둘 다** 비운다: 칸만
+  // 남기면 300ms 디바운스(위 effect)가 옛 검색어를 다시 적용해 방금 건 거르기에 AND 로 붙는다. 요약 카드가 목록 위에 있어 결과가
+  // 화면 밖에서 바뀌므로 항목 카드로 스크롤하고(움직임 줄이기면 바로 옮긴다), 포커스를 항목 카드 머리로 옮긴다(스크롤만 하면 포커스가
+  // 화면 밖 요약 버튼에 남아 다음 Tab 이 다시 위로 끌고 간다). 서버가 그 코드 그대로 거를 수 없는 코드(512자 상한 초과·빈 코드·
+  // 글자 그대로 「-」)는 거르지 않는다(batchView.reasonPickable). 첫 줄 가드는 겹 방어다: 요약 카드가 그런 행을 이미 누를 수 없게
+  // 하고(그 거절은 BatchReasonSummary 시험이 고정한다), 이 가드는 다른 호출자가 생겨도 422·엉뚱한 목록을 만들지 않게 남긴다.
+  const itemsHeadRef = useRef<HTMLHeadingElement>(null);
+  const pickReason = (st: string, code: string | null) => {
+    if (!reasonPickable(code)) return;
+    setQInput(""); setPathQ("");
+    setStatusFilter(st); setReasonFilter(code ?? REASON_NONE); setPage(1);
+    const reduced = typeof window !== "undefined"
+      && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+    document.getElementById(ITEMS_CARD_ID)?.scrollIntoView?.({ block: "start", behavior: reduced ? "auto" : "smooth" });
+    itemsHeadRef.current?.focus({ preventScroll: true });
+  };
+  // 사유만 지운다(상태 거르기는 남는다) -- 사유 칩의 ✕ 와 요약의 눌린 막대를 다시 누름이 같은 동작이다.
+  const clearReason = () => { setReasonFilter(null); setPage(1); };
+  // 사유 칩의 ✕ 는 누르는 순간 칩과 함께 사라진다 -- 포커스가 body 로 떨어지면 키보드·스크린 리더 사용자가 자리를 잃으므로 항목 카드
+  // 머리로 옮긴다(pickReason 과 같은 자리, 바로 위라 스크롤은 하지 않는다). 요약의 눌린 막대는 그대로 남는 버튼이라 clearReason 만 쓴다.
+  const clearReasonFromChip = () => { clearReason(); itemsHeadRef.current?.focus({ preventScroll: true }); };
+  const itemsQ = useBatchItems(batchId, { page, q: pathQ, status: statusFilter, reason: reasonFilter }, b?.status);
   const pageItems = itemsQ.data?.items;
-  const filtered = pathQ !== "" || statusFilter !== null;
+  const filtered = pathQ !== "" || statusFilter !== null || reasonFilter !== null;
   const total = itemsQ.data?.total;
   const pageCount = total === undefined ? 0 : Math.max(1, Math.ceil(total / BATCH_ITEMS_PAGE_SIZE));
   // 쪽을 넘기다 그 쪽 조회가 실패하면(일시 5xx·깨진 payload 가 든 쪽의 500 -- retry 없음) 오류 상태에선 자리표시가 없어 total 을
   // 모르고 pageCount 가 0 이 되어 쪽 넘김이 사라졌다 -- 종단 배치는 폴링도 멈춰 그 쪽에 갇혔다(2026-11-16 리뷰). 넘기던 때의 쪽
-  // 수를 기억해(같은 검색·상태일 때만) 쪽 넘김을 남긴다(사용량 StoragePanel 의 pagerCount 와 같은 결).
-  const filterKey = `${pathQ}\u0000${statusFilter ?? ""}`;
+  // 수를 기억해(같은 검색·상태·사유일 때만 -- 다른 사유의 쪽 수를 빌리면 없는 쪽을 보인다) 쪽 넘김을 남긴다(사용량 StoragePanel 의
+  // pagerCount 와 같은 결).
+  const filterKey = `${pathQ}\u0000${statusFilter ?? ""}\u0000${reasonFilter ?? ""}`;
   const [paging, setPaging] = useState<{ key: string; count: number }>({ key: "", count: 0 });
   const pagerCount = pageItems === undefined && itemsQ.isError && paging.key === filterKey
     ? Math.max(paging.count, page) : pageCount;
@@ -1563,7 +1594,7 @@ export function BatchDetail() {
   // 선택 재실행: 같은 선택·같은 액션 바를 쓰는 두 번째 일괄 동작. 삭제와 달리
   // **종단 항목만** 대상이라(서버 부분 성공 모델) 대상이 하나도 없으면 잠근다.
   const bulkRerun = useRerunBatchItems(batchId);
-  // 선택은 Set(행마다 includes 로 찾으면 쪽 크기의 제곱이다) + **쪽 단위**: 전체 선택 = 이 쪽의 선택 가능한 행, 쪽·검색·상태가
+  // 선택은 Set(행마다 includes 로 찾으면 쪽 크기의 제곱이다) + **쪽 단위**: 전체 선택 = 이 쪽의 선택 가능한 행, 쪽·검색·상태·사유가
   // 바뀌면 비운다 -- 보이지 않는 항목이 선택에 남으면 「N개 삭제 확인」이 화면에 없는 것을 지운다(목록 화면 탭 전환과 같은 원칙).
   const [selected, setSelected] = useState<ReadonlySet<number>>(() => new Set());
   // 2단 확인: 1단이 무장하고 2단이 쏜다(행 삭제 armedSeq 와 같은 계약). 일괄
@@ -1575,7 +1606,7 @@ export function BatchDetail() {
   useEffect(() => {
     setSelected((prev) => (prev.size === 0 ? prev : new Set()));
     setBulkArmed(null);
-  }, [page, pathQ, statusFilter]);
+  }, [page, pathQ, statusFilter, reasonFilter]);
   // pageItems 를 그대로 dep 에 쓴다(`?? []` 를 dep 으로 쓰면 매 렌더 새 배열이라
   // 아래 정리 effect 가 무한 루프가 된다). react-query 의 구조적 공유 덕에 내용이
   // 같은 리페치는 같은 참조를 돌려준다.
@@ -1930,11 +1961,17 @@ export function BatchDetail() {
           </div>
         )}
       </Card>
+      {/* 실패·거부·취소 사유 요약(2026-12-09 dms-k8s 이식 -- BatchReasonSummary). 머리 카드(생략 배너·묘비 카드 포함)와 항목 카드
+          사이: 막대를 누르면 아래 목록이 그 상태 + 사유로 걸린다(화면 상태). 실패·거부·취소가 없으면 카드 자체가 없다. 묘비(Deleting)
+          배치도 서버가 그대로 집계한다. */}
+      {b && <BatchReasonSummary batchId={batchId} batchStatus={b.status} activeStatus={statusFilter}
+                                activeReason={reasonFilter} onPick={pickReason} onClear={clearReason} />}
       {/* 항목: 표 대신 리스트 + 행 펼침. 표(td) 안에 버튼·flex 를 넣으면 e2e L2
           (display=table-cell 불변식)가 무는 함정이라, 펼침 UI 는 표 밖 리스트가
           구조적으로 안전하다. 기본 행은 컴팩트(순번·대상 요약·상태), 상세(사유·
-          파일 수·완료 시각·payload·요청 링크)는 펼친 행에만. */}
-      <Card>
+          파일 수·완료 시각·payload·요청 링크)는 펼친 행에만. id·scroll-mt: 사유 막대 클릭의 스크롤 닻(카드 머리를 화면 끝에 붙이지
+          않게). */}
+      <Card id={ITEMS_CARD_ID} className="scroll-mt-4">
         {/* 카드 헤더 = 전체 선택 + 제목 + 도구 버튼 3종. 도구가 헤더에 모여 있어야
             항목 목록이 카드의 본문 전체를 쓴다(인라인 시절엔 목록 아래 세 영역이
             자리를 먹었다). */}
@@ -1950,7 +1987,9 @@ export function BatchDetail() {
                      onChange={() => { disarm();
                                        setSelected(allChecked ? new Set() : new Set(deletableSeqs)); }} />
             )}
-            <h2 className="font-medium">항목</h2>
+            {/* tabIndex -1: 사유 막대를 누르면 포커스가 여기로 온다(pickReason) -- Tab 순서에는 넣지 않는다. */}
+            <h2 ref={itemsHeadRef} tabIndex={-1}
+                className="rounded font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent">항목</h2>
           </div>
           <div className="flex flex-wrap gap-2">
             {/* 노출 조건은 인라인 시절 그대로: CSV 계열·추가는 항목 존재(스토리지
@@ -2001,12 +2040,28 @@ export function BatchDetail() {
                 );
               })}
             </div>
+            {/* 사유 거르기 칩(2026-12-09 dms-k8s 이식): 사유 요약에서 건 거르기를 보이고 지운다 -- 상태 칩만 보이면 왜 수가 칩과
+                다른지 말할 길이 없다. 글자는 짧은 사유(요약 막대와 같은 말), 원문 코드는 title 이 아니라 접근 이름에 싣는다. */}
+            {reasonFilter !== null && (
+              <span className="inline-flex max-w-full items-center gap-1 rounded-full border border-accent bg-accent/10 py-0.5 pl-2.5 pr-1
+                               text-xs text-accent">
+                <span className="min-w-0 truncate">{`사유: ${shortReason(reasonFilter === REASON_NONE ? null : reasonFilter)}`}</span>
+                <button type="button" onClick={clearReasonFromChip}
+                        aria-label={`사유 거르기 지우기(${reasonFilter === REASON_NONE ? "사유 기록 없음" : reasonFilter})`}
+                        className="shrink-0 rounded-full p-0.5 hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2
+                                   focus-visible:ring-accent">
+                  <X aria-hidden className="h-3 w-3" />
+                </button>
+              </span>
+            )}
             {/* 거르는 중에만 건수(거르지 않으면 머리의 「전체 N」이 이미 말한다). 쪽·검색을 바꾸는 동안(앞 쪽이 자리표시)은
-                옛 건수라 말하지 않는다. */}
-            {itemsQ.isPlaceholderData
-              ? <span className="whitespace-nowrap text-sm text-muted">불러오는 중…</span>
-              : filtered && total !== undefined && (
-                <span className="whitespace-nowrap text-sm text-muted">{`검색 결과 ${total.toLocaleString("ko-KR")}개`}</span>)}
+                옛 건수라 말하지 않는다. 감싼 칸은 늘 있는 aria-live 영역이다 -- 사유 막대·상태 칩·검색으로 목록이 바뀐 것을 스크린
+                리더가 듣는다(영역이 바뀔 때 생기면 읽지 않는다, dms-k8s 2026-12-09 리뷰). */}
+            <span aria-live="polite" className="whitespace-nowrap text-sm text-muted">
+              {itemsQ.isPlaceholderData
+                ? "불러오는 중…"
+                : filtered && total !== undefined && `검색 결과 ${total.toLocaleString("ko-KR")}개`}
+            </span>
           </div>
         )}
         {/* 액션 바 자리 예약: 선택 여부와 무관하게 같은 높이의 컨테이너를 늘 그리고

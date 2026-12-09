@@ -33,6 +33,13 @@ export default {
         // 운영자 행동 필요(배치 「확인 대기」) -- 주의색(앰버). accent 계열이면 안 된다: 배지가 버튼·링크 색이면
         // 클릭 가능해 보인다(확정값 ⑤), busy 의 연파랑과도 구별돼야 "이미 도는 중" 으로 읽히지 않는다.
         attn: "#b54708", attnbg: "#fef0c7",
+        // 차트의 「경고」 상태 채움(2026-12-09 배치 사유 요약 -- 항목 「거부」, dms-k8s 이식). attn 은 bad 와 너무 가까워(dataviz 검증기
+        // 실측: 정상 시각 ΔE 6.1·적록 색약 3.9 -- 붙은 막대 조각을 가를 수 없다) 채움으로 쓰지 않는다. 흰 바탕 대비 2.05:1 로 3:1
+        // 아래라 글자로 쓰지 않고, 쓰는 곳은 늘 아이콘 + 라벨 + 표 보기를 함께 둔다(검증기의 relief 규칙).
+        warn: "#f2a600",
+        // warn 의 어두운 단계(흰 바탕 4.77:1 -- 비글자 그래픽 3:1 이상): 「거부」 상태 아이콘. attn 을 다시 쓰지 않는다 -- attn 은 「운영자
+        // 행동 필요」 하나의 색이라 거부 아이콘이 확인 대기 배지와 같은 색이면 행동 필요로 읽힌다. 글자에는 쓰지 않는다(ink·muted).
+        warnink: "#946c00",
         // bg-stage-planning · text-stage-planning-ink … (위 STAGE 주석)
         stage: Object.fromEntries(Object.entries(STAGE).flatMap(([k, v]) => [
           [k, v], [`${k}-ink`, STAGE_INK[k as keyof typeof STAGE_INK]]])),

@@ -444,8 +444,14 @@ export interface BatchSummary extends Batch {
   direct_tools?: BatchDirectTools | null;
   items?: BatchItem[];
 }
-// 항목 한 쪽(?view=items&offset=&limit=&q=&status=): total 은 거른 뒤의 수(쪽 수·「검색 결과 N개」의 재료).
-export interface BatchItemsPage { total: number; offset: number; limit: number; items: BatchItem[] }
+// 항목 한 쪽(?view=items&offset=&limit=&q=&status=&reason=): total 은 거른 뒤의 수(쪽 수·「검색 결과 N개」의 재료).
+// filters = 서버가 받은 거르기의 메아리(2026-12-09 사유 거르기와 함께 -- dms-k8s 이식). reason 키는 사유 거르기를 아는 파드만 싣는다:
+// batchView.pageOf 가 사유로 거른 조회를 이 키로만 믿는다(롤링 배포 중 옛 파드의 거르지 않은 쪽을 거른 쪽으로 보이지 않게). 옵션(?) =
+// 사유 거르기 이전 파드·기존 fixture.
+export interface BatchItemsPage {
+  total: number; offset: number; limit: number; items: BatchItem[];
+  filters?: { q: string | null; status: string | null; reason?: string | null };
+}
 // 가벼운 전 항목(?view=payloads) -- 현재 항목 CSV·rm 겹침 즉답용. 조인 필드는 없다.
 export interface BatchPayloadItem { seq: number; payload: Record<string, unknown>; status: string }
 export interface BatchItem {

@@ -310,6 +310,15 @@ export function errnoText(errno: number | null): string {
   if (errno === null) return "이유 모름";
   return ERRNO_TEXT[errno] ?? `오류 ${errno}`;
 }
+/** errno → 리눅스 기호 이름(ENOSPC 등, 2026-12-09 배치 사유 요약의 errno 분포 라벨 -- 운영자가 로그·문서에서 찾는 이름, dms-k8s 이식).
+ *  ERRNO_TEXT 와 같은 번호만 안다 -- 모르는 번호는 null(호출측이 번호를 그대로 보인다, 이름을 지어내지 않는다). */
+const ERRNO_NAME: Record<number, string> = {
+  1: "EPERM", 2: "ENOENT", 5: "EIO", 13: "EACCES", 17: "EEXIST", 20: "ENOTDIR", 21: "EISDIR", 28: "ENOSPC", 30: "EROFS",
+  36: "ENAMETOOLONG", 39: "ENOTEMPTY", 40: "ELOOP", 95: "EOPNOTSUPP", 122: "EDQUOT",
+};
+export function errnoName(errno: number): string | null {
+  return Object.prototype.hasOwnProperty.call(ERRNO_NAME, errno) ? ERRNO_NAME[errno] : null;
+}
 
 /** 도구가 시작되기 전에 멈춘 사유 — 데이터는 바뀌지 않았다(포탈 괴리 [10]·[12]·[16]). 실행 단계 실패라도 이 코드면
  *  「일부 파일이 이미 복사·삭제됐을 수 있다」 고 말하지 않는다. 제출 실패 접두(…_submit_failed:…)·관문(…_at_step)은

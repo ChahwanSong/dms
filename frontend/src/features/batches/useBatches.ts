@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient,
 import { ApiError, apiGet, apiSend } from "../../lib/api";
 import { scheduleEnabled } from "../../lib/batchSchedule";
 import type { Batch, BatchDetail, BatchSummary, RequestScanStats } from "../../lib/types";
-import { BATCH_ITEMS_PAGE_SIZE, headerOf, pageOf, payloadsOf, type BatchHeader,
+import { BATCH_ITEMS_PAGE_SIZE, headerOf, pageOf, payloadsOf, reasonsOf, type BatchHeader,
          type BatchItemsParams } from "./batchView";
 
 // 서버 routes_batches._TERMINAL_BATCH 의 거울. 상세 폴링 중지와 목록의 "삭제 가능"
@@ -85,7 +85,7 @@ export const useBatch = (id: string) =>
     queryFn: async (): Promise<BatchHeader> =>
       headerOf(await apiGet<BatchSummary>(`/api/admin/batches/${id}?view=summary`)),
     refetchInterval: (q) => headerPollInterval(q.state.data as BatchHeader | undefined) });
-// 항목 한 쪽(?view=items). 키는 ["batch", id, "items", {page,q,status}] -- 접두 ["batch", id] 유지(위 주석). 쪽·검색·상태를
+// 항목 한 쪽(?view=items). 키는 ["batch", id, "items", {page,q,status,reason}] -- 접두 ["batch", id] 유지(위 주석). 쪽·검색·상태를
 // 바꾸는 동안 앞 쪽을 자리표시로 둔다(같은 배치일 때만 -- 다른 배치의 항목이 이 배치 머리 밑에 비치면 안 된다). 폴링은 머리와
 // 같은 규칙인데 항목 응답엔 배치 상태가 없어 호출측이 머리의 상태를 넘긴다. 옛 파드(전체 배치 응답)면 pageOf 가 화면에서
 // 같은 규칙으로 거르고 자른다.
@@ -109,10 +109,34 @@ export const useBatchItems = (id: string, params: BatchItemsParams, batchStatus:
                                       limit: String(BATCH_ITEMS_PAGE_SIZE) });
       if (params.q !== "") p.set("q", params.q);
       if (params.status !== null) p.set("status", params.status);
+      // 사유 거르기(2026-12-09 사유 요약의 막대 클릭): 서버가 SQL 쪽·검색 쪽 두 갈래 모두에서 거르고 filters 메아리로 받았음을 알린다
+      // -- 메아리에 reason 이 없으면 pageOf 가 거른 쪽으로 믿지 않는다.
+      if (params.reason != null) p.set("reason", params.reason);
       return pageOf(await apiGet<unknown>(`/api/admin/batches/${id}?${p}`), params);
     },
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === id ? prev : undefined),
     refetchInterval: pollWhile(batchStatus) });
+};
+// 사유 요약(?view=reasons, 2026-12-09 dms-k8s 이식 -- BatchReasonSummary). 키는 ["batch", id, "reasons"] -- 접두 ["batch", id] 유지(위
+// useBatch 주석: 항목 변이·재실행·삭제의 무효화가 이 키도 함께 건다). 머리(2.5초)보다 느린 10초: 서버가 상태·사유 GROUP BY 와 실패
+// 항목 근거 GROUP BY(근거 없는 옛 항목이 있으면 그 자식 잡 summary 최대 5000개까지)를 읽는다 -- 사유 분포는 초 단위로 볼 것이 아니다.
+// 종단이면 멈추고, 머리가 종단으로 넘어가는 순간 한 번 더 받는다(useBatchItems 와 같은 이유 -- 마지막 항목들의 끝 사유를 놓치지 않게).
+// 404(기록 삭제)에서 따로 멈추지 않는다: ssc 머리(useBatch)·항목 쪽도 404 에서 같은 규칙으로 폴링한다(dms-k8s 의 batchGone 은 그
+// 라인 전용 -- 한 화면의 조회들이 같은 규칙을 따른다). 사유 요약 모양이 아닌 응답(옛 파드)은 null 이다(reasonsOf).
+export const BATCH_REASONS_POLL_MS = 10_000;
+export const useBatchReasons = (id: string, batchStatus: string | undefined) => {
+  const qc = useQueryClient();
+  const seen = useRef(batchStatus);
+  useEffect(() => {
+    const was = seen.current;
+    seen.current = batchStatus;
+    if (was !== undefined && was !== batchStatus && BATCH_TERMINAL.has(batchStatus ?? "")) {
+      void qc.invalidateQueries({ queryKey: ["batch", id, "reasons"] });
+    }
+  }, [qc, id, batchStatus]);
+  return useQuery({ queryKey: ["batch", id, "reasons"],
+    queryFn: async () => reasonsOf(await apiGet<unknown>(`/api/admin/batches/${id}?view=reasons`)),
+    refetchInterval: BATCH_TERMINAL.has(batchStatus ?? "") ? false : BATCH_REASONS_POLL_MS });
 };
 // 가벼운 전 항목(?view=payloads -- seq·payload·status): 현재 항목 CSV·rm 항목 추가의 겹침 즉답이 **창을 열었을 때만** 한 번
 // 받는다(enabled = 열림). 폴링하지 않고, 열 때마다 다시 받는다(staleTime 0 — 명시한다: 전역 기본 staleTime 5초면 5초 안에 다시

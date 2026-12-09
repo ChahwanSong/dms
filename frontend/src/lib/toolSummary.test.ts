@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
-  ACTION_LABELS, errnoText, failureCounts, hasFailureItems, isPreToolReason, kindsCountParts, kindsText, opLabel,
+  ACTION_LABELS, errnoName, errnoText, failureCounts, hasFailureItems, isPreToolReason, kindsCountParts, kindsText, opLabel,
   previewWarnings, readSummary, RM_LINK_WARNING, sumKinds, summaryTool,
 } from "./toolSummary";
 
@@ -157,6 +157,22 @@ describe("합·문구 헬퍼", () => {
       "허용되지 않음(소유자만 가능한 변경)"]);
     expect(errnoText(999)).toBe("오류 999");
     expect(errnoText(null)).toBe("이유 모름");
+  });
+
+  test("errnoName: errnoText 와 같은 번호만 기호 이름(ENOSPC 등), 모르면 null(지어내지 않는다)", () => {
+    // 비 root(LDAP) 잡에서 흔한 EACCES 13·EDQUOT 122 도 이 표에 있다
+    expect([28, 5, 13, 122].map(errnoName)).toEqual(["ENOSPC", "EIO", "EACCES", "EDQUOT"]);
+    expect(errnoName(999)).toBeNull();
+    // 표 전체를 값으로 못 박는다(Linux errno 기호 -- 95 는 EOPNOTSUPP: glibc 에선 ENOTSUP 과 같은 번호지만 strerror·도구 로그가
+    // 쓰는 이름은 EOPNOTSUPP 다). 이름 하나가 틀어져도 사유 요약의 errno 라벨이 거짓이 된다
+    expect([1, 2, 5, 13, 17, 20, 21, 28, 30, 36, 39, 40, 95, 122].map(errnoName)).toEqual([
+      "EPERM", "ENOENT", "EIO", "EACCES", "EEXIST", "ENOTDIR", "EISDIR", "ENOSPC", "EROFS", "ENAMETOOLONG", "ENOTEMPTY",
+      "ELOOP", "EOPNOTSUPP", "EDQUOT"]);
+    // 기호를 아는 번호는 이유 문구도 안다(두 표가 어긋나지 않게)
+    for (const n of [1, 2, 5, 13, 17, 20, 21, 28, 30, 36, 39, 40, 95, 122]) {
+      expect(errnoName(n)).not.toBeNull();
+      expect(errnoText(n)).not.toBe(`오류 ${n}`);
+    }
   });
 
   test("isPreToolReason: 도구 시작 전 사유·제출 실패 접두만 참, 도구 실패 사유·일반 실패는 거짓", () => {
