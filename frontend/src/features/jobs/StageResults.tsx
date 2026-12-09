@@ -111,7 +111,9 @@ function FailureBlock({ s, tool, phaseWord, onOpenOutput, outputExpired = false 
           {samples.map((x, i) => (
             <li key={i} className="min-w-0 text-sm">
               <span className="font-medium">{opLabel(x.op)}</span>
-              <span className="text-ink/70">{` · ${sampleReasonText(x.op, x.errno, outputExpired)}${x.errno !== null ? ` (errno ${x.errno})` : ""}`}</span>
+              {/* 지연 쓰기 실패(fsync·close)는 같은 경로의 비우기(truncate) 실패 표본이 보이면 「0 바이트로 비워 둡니다」를 말하지 않는다. */}
+              <span className="text-ink/70">{` · ${sampleReasonText(x.op, x.errno, outputExpired,
+                samples.some((t) => t.op === "truncate" && t.path === x.path))}${x.errno !== null ? ` (errno ${x.errno})` : ""}`}</span>
               <code className="mt-0.5 block font-mono text-xs text-ink break-all">{visiblePath(x.path)}</code>
             </li>
           ))}

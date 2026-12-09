@@ -250,6 +250,10 @@ const OP_LABELS: Record<string, string> = {
   "short-read": "소스 읽기가 예상보다 짧음",
   xattr: "확장 속성",
   truncate: "크기 맞춤",
+  // 2026-12-09 지연 쓰기 오류(포크 -- 목적지 fd 의 fsync·close 실패를 그 파일의 복사 실패로 센다): NFS 계열이 공간 부족을 쓰기가 아니라
+  // 마무리(fsync)·닫기(close) 때 알린다. 러너 parsers._MFU_FAILED_TO_OPS 의 이름.
+  fsync: "쓰기 마무리(fsync)",
+  close: "파일 닫기",
   mknod: "파일 생성",
   seek: "위치 이동",
   other: "기타",
@@ -276,9 +280,21 @@ const ERRNO_TEXT: Record<number, string> = {
   95: "지원하지 않는 종류",
   122: "쿼터 초과",
 };
+/** 지연 쓰기 실패 표본(fsync·close -- 포크가 「Failed to fsync|close output file」을 찍는다). 이 줄은 실패한 목적지 파일을 0 바이트로
+ *  비우는(그래서 다음 sync 가 크기가 달라 다시 복사하는) 포크 빌드만 찍는다 -- summary 에 「비웠다」는 키는 없으므로 그 빌드의 동작으로
+ *  말하고, 같은 경로의 비우기(truncate) 실패 표본이 보이면 그 말을 하지 않는다(truncateFailed). */
+const WRITE_BACK_OPS: ReadonlySet<string> = new Set(["fsync", "close"]);
+
 /** 실패 예시 한 줄의 이유 -- errno 가 있으면 errnoText, 없으면 연산이 말하는 이유(2026-12-09: short-read·대체 표본 copy 는 errno 를
- *  찍지 않는 줄이라 「이유 모름」이 거짓에 가깝다). outputExpired 면 지워진 stdout.log 를 가리키지 않는다. */
-export function sampleReasonText(op: string, errno: number | null, outputExpired = false): string {
+ *  찍지 않는 줄이라 「이유 모름」이 거짓에 가깝다). outputExpired 면 지워진 stdout.log 를 가리키지 않는다. 지연 쓰기 실패(fsync·close)는
+ *  데이터가 스토리지에 다 쓰이지 않았다는 말을 앞에 붙이고 errno 이유를 끝에 둔다(호출측이 그 뒤에 「(errno N)」을 붙인다). */
+export function sampleReasonText(op: string, errno: number | null, outputExpired = false, truncateFailed = false): string {
+  if (WRITE_BACK_OPS.has(op)) {
+    const what = truncateFailed
+      ? "데이터가 스토리지에 다 쓰이지 않았고 파일 비우기도 실패했습니다(다시 실행해도 다시 복사하지 않을 수 있습니다)"
+      : "데이터가 스토리지에 다 쓰이지 않았습니다 — 다시 실행하면 다시 복사합니다(이 파일은 0 바이트로 비워 둡니다)";
+    return `${what} · ${errnoText(errno)}`;
+  }
   if (errno !== null) return errnoText(errno);
   if (op === "short-read") return "읽은 크기가 목록의 크기보다 짧았습니다(복사 중 소스가 바뀌었을 수 있습니다)";
   if (op === "copy") return outputExpired ? "원인 줄을 예시로 잡지 못했습니다" : "원인 줄은 stdout.log 에 있습니다";
@@ -365,8 +381,10 @@ export function summaryTool(s: ReadSummary, jobTool: unknown): string | null {
 
 // dsync·drm 실패 예시(오류 줄의 동사 -- 러너 parsers._mfu_op)를 덮는 수. 복사 실패 한 건은 원인 줄(열기·읽기·쓰기 …)을
 // 예시로 남기고 「Failed to copy」(errno 없음)로 셈에 든다. 여기 없는 연산(속성 chmod·chown·utime·xattr, walk 의 opendir,
-// 모르는 줄 other 등)은 어느 수에도 들지 않는다.
-const COPY_SAMPLE_OPS: ReadonlySet<string> = new Set(["copy", "open", "read", "write", "seek", "truncate", "stat", "short-read"]);
+// 모르는 줄 other 등)은 어느 수에도 들지 않는다. 지연 쓰기 실패(fsync·close)도 포크가 그 파일의 「Failed to copy」로 찍는다.
+const COPY_SAMPLE_OPS: ReadonlySet<string> = new Set([
+  "copy", "open", "read", "write", "seek", "truncate", "stat", "short-read", "fsync", "close",
+]);
 const CREATE_SAMPLE_OPS: ReadonlySet<string> = new Set(["mkdir", "symlink", "mknod"]);
 const REMOVE_SAMPLE_OPS: ReadonlySet<string> = new Set(["unlink", "rmdir", "remove"]);
 

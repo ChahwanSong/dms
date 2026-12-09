@@ -6,7 +6,7 @@
 import { render, screen, within } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
 import { reasonText } from "../../lib/api";
-import { abortedForSpace, readSummary, sampleReasonText } from "../../lib/toolSummary";
+import { abortedForSpace, failureCounts, opLabel, readSummary, sampleReasonText } from "../../lib/toolSummary";
 import { ExecutionResult, abortedNote, resultNotes } from "./StageResults";
 
 const SYNC = { operation: "sync", tool: "dsync" } as const;
@@ -106,5 +106,54 @@ describe("사유 문구", () => {
     expect(reasonText("destination_full_attributes")).toMatch(/^목적지 공간 또는 쿼터가 가득 차 일부 항목의 속성/);
     expect(reasonText("preview_source_link_unreadable")).toContain("사라졌거나 바뀌었을 수 있습니다");
     expect(reasonText("preview_source_link_unreadable")).toContain("데이터는 바뀌지 않았습니다");
+  });
+});
+
+// 지연 쓰기 실패(포크가 목적지 fd 의 fsync·close 실패를 그 파일의 복사 실패로 센다 -- 러너 op fsync·close).
+describe("지연 쓰기 실패(fsync·close) 표본", () => {
+  const writeBack = (samples: { op: string; path: string; errno: number | null }[], copyFailed = 1) => ({
+    ...base, returncode: 1, reason: "destination_full", copy_failed: copyFailed, create_failed: 0, metadata_errors: 0,
+    tool_errors: copyFailed + samples.length, failure_samples: samples,
+  });
+
+  test("라벨과 이유 -- 스토리지에 다 쓰이지 않음, 다시 복사, errno 이유는 끝에", () => {
+    expect(opLabel("fsync")).toBe("쓰기 마무리(fsync)");
+    expect(opLabel("close")).toBe("파일 닫기");
+    const fsync = sampleReasonText("fsync", 28);
+    expect(fsync).toBe("데이터가 스토리지에 다 쓰이지 않았습니다 — 다시 실행하면 다시 복사합니다(이 파일은 0 바이트로 비워 둡니다) · 공간 부족");
+    expect(sampleReasonText("close", 122)).toMatch(/다시 복사합니다\(이 파일은 0 바이트로 비워 둡니다\) · 쿼터 초과$/);
+    // 같은 경로의 비우기(truncate) 실패가 보이면 「비워 둡니다」를 말하지 않는다.
+    const notEmptied = sampleReasonText("close", 5, false, true);
+    expect(notEmptied).not.toContain("0 바이트");
+    expect(notEmptied).toContain("파일 비우기도 실패했습니다");
+    expect(notEmptied.endsWith("· 입출력 오류")).toBe(true);
+    // 다른 연산은 그대로(truncateFailed 는 지연 쓰기 표본만 본다).
+    expect(sampleReasonText("open", 28, false, true)).toBe("공간 부족");
+  });
+
+  test("실패 항목 예시 한 줄 -- errno 번호가 errno 이유 바로 뒤에 온다, 복사 실패 수가 표본을 덮는다", () => {
+    const summary = writeBack([{ op: "fsync", path: "/t/d/f1", errno: 28 }]);
+    expect(failureCounts(readSummary(summary), "dsync")).toEqual({ total: 1, byOp: [["복사", 1]] });
+    render(<ExecutionResult summary={summary} job={SYNC} />);
+    const box = screen.getByRole("region", { name: "실패 항목" });
+    expect(within(box).getByRole("heading", { name: "실패 항목 1개" })).toBeInTheDocument();
+    const items = within(within(box).getByRole("list", { name: "실패 항목 예시" })).getAllByRole("listitem");
+    expect(items[0]).toHaveTextContent(
+      "쓰기 마무리(fsync) · 데이터가 스토리지에 다 쓰이지 않았습니다 — 다시 실행하면 다시 복사합니다(이 파일은 0 바이트로 비워 둡니다) · 공간 부족 (errno 28)/t/d/f1");
+  });
+
+  test("비우기까지 실패한 파일은 다시 복사를 장담하지 않는다", () => {
+    render(<ExecutionResult summary={writeBack([{ op: "close", path: "/t/d/f2", errno: 5 },
+      { op: "truncate", path: "/t/d/f2", errno: 5 }, { op: "fsync", path: "/t/d/f3", errno: 5 }], 2)} job={SYNC} />);
+    const items = within(screen.getByRole("list", { name: "실패 항목 예시" })).getAllByRole("listitem");
+    expect(items[0]).toHaveTextContent("파일 닫기 · 데이터가 스토리지에 다 쓰이지 않았고 파일 비우기도 실패했습니다");
+    expect(items[0]).not.toHaveTextContent("0 바이트");
+    expect(items[1]).toHaveTextContent("크기 맞춤 · 입출력 오류 (errno 5)");
+    expect(items[2]).toHaveTextContent("0 바이트로 비워 둡니다");                    // 다른 경로는 비운 쪽 문장 그대로
+  });
+
+  test("이름의 줄바꿈은 경로에 \\n 두 글자로 보인다(러너가 쪼개진 레코드를 이은 표본)", () => {
+    render(<ExecutionResult summary={writeBack([{ op: "fsync", path: "/t/d/a\\nb", errno: 28 }])} job={SYNC} />);
+    expect(screen.getByText("/t/d/a\\nb")).toBeInTheDocument();
   });
 });
