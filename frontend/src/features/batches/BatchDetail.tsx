@@ -7,7 +7,7 @@ import { useBatch, useBatchAll, useBatchItems, useBatchPayloads, useConfirmBatch
          useAddBatchItem, useReplaceBatchItems, useRerunBatchItems,
          useDisableAutoConfirm, useDisableSkipPreview, needsBatchConfirm, autoConfirmable, isSkipPreview, useParseBatchCsv,
          skipHoldHoldsAutoConfirm, batchGone } from "./useBatches";
-import { ITEM_NOT_RUN, ITEM_SEARCH_LABEL, ITEM_SEARCH_RULE, ITEM_STATUS_CHIPS, REASON_NONE, chipStatus,
+import { FAILED_COUNT_LABEL, ITEM_NOT_RUN, ITEM_SEARCH_LABEL, ITEM_SEARCH_RULE, ITEM_STATUS_CHIPS, REASON_NONE, chipStatus,
          directToolsOf, itemPageCount, parseItemsPage, parseReason, type BatchDirectTools, type BatchHeader,
          type BatchPayloadItem } from "./batchView";
 import { BatchReasonSummary, shortReason } from "./BatchReasonSummary";
@@ -1852,7 +1852,9 @@ export function BatchDetail() {
                         variant={b ? batchPillVariant(b.status) : undefined}
                         label={b ? batchStatusLabel(b.status) : undefined}
                         help={b ? batchStateHelp(b.status) : null} />
-            <span className="text-muted text-sm">{b?.operation} · 성공 {b?.succeeded_count}/실패 {b?.failed_count}/전체 {b?.item_count}</span>
+            {/* 세 수의 이름은 목록 열과 같다 -- 가운데는 failed_count(Failed + Rejected)라 「실패·거부」(FAILED_COUNT_LABEL,
+                2026-12-09: 「실패」라고만 부르면 바로 아래 사유 카드의 실패·거부 수와 어긋났다). */}
+            <span className="text-muted text-sm">{b?.operation} · 성공 {b?.succeeded_count}/{FAILED_COUNT_LABEL} {b?.failed_count}/전체 {b?.item_count}</span>
             {/* 특권 실행 문구는 로드되면 항상 -- 통일 게이트 후 배치는 전부 관리자
                 특권(root) 실행이다. 행별 auth_method/owner 유무로 재판정하지 않는다:
                 프론트는 allowlist 를 모르므로 판정 흉내가 더 큰 거짓말이 된다(구형

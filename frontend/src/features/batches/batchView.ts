@@ -9,6 +9,12 @@ import { searchTokens, matchRanges } from "../../components/ui/Highlight";
 import { storageLabel } from "../usage/usageTabs";
 import type { Batch, BatchItem } from "../../lib/types";
 
+// 배치의 failed_count 를 부르는 이름(2026-12-09 BACKLOG 「배치 머리 「실패」 수와 사유 카드의 어긋남」 -- d57 실증: 머리 「실패 2」,
+// 사유 카드 「실패 1·거부 1」). 서버 failed_count 는 Failed + Rejected 다(BatchesRepository._recount·bump_counts -- 자식을 만들기 전에
+// 거부된 항목도 실패 1). 같은 화면의 사유 카드(BatchReasonSummary)는 실패와 거부를 따로 세므로 그 수를 「실패」라고만 부르면 둘이
+// 어긋난다 -- 상세 머리·목록 열·스케줄 회차 기록이 이 한 이름을 쓴다(목록과 머리는 같은 뜻이라 둘을 같이 바꿨다).
+export const FAILED_COUNT_LABEL = "실패·거부";
+
 // 「대상 스토리지」 글자(2026-11-16 사용자 요청 -- 목록의 「작업」 열 오른쪽). 서버가 첫 항목 payload 에서 읽을 때 파생한 값이다
 // (배치는 스토리지 한 종류·한 쌍 -- domain.validate_batch). scan·rm 은 스토리지 이름, sync 는 「출발 → 도착」(같아도 화살표 --
 // 정보가 같고 규칙이 하나다). 모르면(null·부재 -- 항목 0개·깨진 payload·옛 서버) null 이라 칸은 「—」(빈 글자로 접지 않는다).

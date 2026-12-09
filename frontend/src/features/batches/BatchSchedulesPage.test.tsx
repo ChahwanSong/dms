@@ -229,7 +229,7 @@ test("기록 창: 결과·사유·직전 회차(0 은 「0개」, null 은 표�
   await userEvent.click(await screen.findByRole("button", { name: "야간 스캔 기록" }));
   const dlg = await screen.findByRole("dialog", { name: "실행 기록 — 야간 스캔" });
   expect(await within(dlg).findByText("시작함")).toBeInTheDocument();
-  expect(within(dlg).getByText(/항목 0개 다시 실행 · 직전 회차 Completed · 성공 2 · 실패 0 · 전체 2/)).toBeInTheDocument();
+  expect(within(dlg).getByText(/항목 0개 다시 실행 · 직전 회차 Completed · 성공 2 · 실패·거부 0 · 전체 2/)).toBeInTheDocument();
   expect(within(dlg).getByText("건너뜀")).toBeInTheDocument();
   expect(within(dlg).getByText("배치 상태 확인 대기")).toBeInTheDocument();
   expect(calls.filter((c) => c.method === "RUNS")).toEqual([{ method: "RUNS", path: "s1" }]);

@@ -965,7 +965,7 @@ test("없는(지워진) 배치: 「배치를 찾을 수 없습니다」 + 목록
   expect(await screen.findByText("배치를 찾을 수 없습니다 — 기록이 지워졌을 수 있습니다")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: "배치 목록으로" })).toHaveAttribute("href", "/admin/batches");
   expect(screen.getByRole("link", { name: "전체 작업에서 이 배치의 작업 보기" })).toHaveAttribute("href", "/jobs?batch=b1");
-  // 404 는 다시 읽어도 404 -- 「다시 시도」도, 숫자 없는 「성공 /실패 /전체」·「…」 배지·빈 항목 카드도 없다
+  // 404 는 다시 읽어도 404 -- 「다시 시도」도, 숫자 없는 「성공 /실패·거부 /전체」·「…」 배지·빈 항목 카드도 없다
   expect(screen.queryByRole("button", { name: "다시 시도" })).toBeNull();
   expect(screen.queryByText(/성공 .*\/실패/)).toBeNull();
   expect(screen.queryByText("…")).toBeNull();
@@ -1016,6 +1016,13 @@ test("Cancelled 배치도 실패 항목이 있으면 「실패분 재실행」 �
   renderBatch({ status: "Cancelled", failed_count: 0 });
   expect(await screen.findByRole("button", { name: "전체 재실행" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "실패분 재실행" })).toBeNull();
+});
+
+test("머리의 세 수: 가운데는 failed_count(실패 + 거부)라 「실패·거부」 — 사유 카드가 둘을 따로 세는 수와 어긋나지 않게", async () => {
+  // 2026-12-09 (d57 실증): 머리 「실패 2」, 같은 화면의 사유 카드 「실패 1·거부 1」. 목록 열과 같은 이름이다(FAILED_COUNT_LABEL).
+  renderBatch({ status: "Completed", item_count: 5, succeeded_count: 1, failed_count: 2 });
+  expect(await screen.findByText("sync · 성공 1/실패·거부 2/전체 5")).toBeInTheDocument();
+  expect(screen.queryByText(/성공 1\/실패 2/)).toBeNull();
 });
 // --- 항목 편집(수정·삭제·추가): 종단 배치는 전 항목, 활성 배치는 Queued 만 ---
 

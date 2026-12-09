@@ -289,13 +289,16 @@ test("리페치로 활성이 된(재실행된) 배치는 선택에서 빠지고,
   expect(all.indeterminate).toBe(false);
 });
 
-test("「진행」 열은 세 수의 이름(성공/실패/전체)과 칸 title 로 뜻을 말한다", async () => {
+test("「진행」 열은 세 수의 이름(성공/실패·거부/전체)과 칸 title 로 뜻을 말한다", async () => {
   // 2026-11-11 (B80): 「1/1/2」를 「2개 중 1개 진행」으로 오독했다.
+  // 2026-12-09: 가운데 수는 failed_count(Failed + Rejected)라 「실패」가 아니라 「실패·거부」 -- 상세 머리와 같은 이름(사유 카드는 둘을
+  // 따로 센다).
   renderList([row({ batch_id: ID1, status: "Completed", succeeded_count: 1, failed_count: 1, item_count: 2 })]);
   const cell = await screen.findByText("1/1/2");
-  expect(screen.getByRole("columnheader", { name: "성공/실패/전체" })).toBeInTheDocument();
+  expect(screen.getByRole("columnheader", { name: "성공/실패·거부/전체" })).toBeInTheDocument();
   expect(screen.queryByRole("columnheader", { name: "진행" })).toBeNull();
-  expect(cell).toHaveAttribute("title", "성공 1 · 실패 1 · 전체 2");
+  expect(screen.queryByRole("columnheader", { name: "성공/실패/전체" })).toBeNull();
+  expect(cell).toHaveAttribute("title", "성공 1 · 실패·거부 1 · 전체 2");
 });
 
 test("「배치 생성」은 버튼 모양의 링크 하나다(a 안의 button 없음 — Tab 한 번)", async () => {
