@@ -4,7 +4,7 @@ import config from "../tailwind.config";
 // 값은 문자열이거나(평면 토큰) 객체다(stage 묶음) -- 존재만 본다.
 const colors = (config.theme?.extend?.colors ?? {}) as Record<string, unknown>;
 for (const key of ["accent", "accenthover", "navy", "infobg", "panel", "line",
-                   "ok", "okbg", "bad", "badbg", "busy", "busybg", "attn", "attnbg", "warn",
+                   "ok", "okbg", "bad", "badbg", "busy", "busybg", "attn", "attnbg", "warn", "warnink",
                    "canvas", "surface", "ink", "muted"]) {
   test(`토큰 ${key} 가 팔레트에 있다`, () => expect(colors[key]).toBeTruthy());
 }

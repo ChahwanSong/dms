@@ -13,8 +13,12 @@
 //    다크 모드가 없다(토큰이 생기면 같이 따른다).
 // 상태 채움 검증(dataviz validate_palette, light): ok·bad·warn·muted·busy 는 띠 PASS, warn 은 대비 2.05:1(relief -- 라벨·표 보기),
 // 성공·실패의 적록 색약 ΔE 6.7 은 6~8 하한대라 2px 틈 + 아이콘 + 라벨이 함께 간다(합법 조건), 취소의 회색(채도 0)은 일부러 중립이다.
-// attn 은 bad 와 정상 시각 ΔE 6.1 이라 채움에서 뺐다(tailwind.config warn 주석).
-import { useId, useMemo, useState } from "react";
+// attn 은 bad 와 정상 시각 ΔE 6.1 이라 채움에서 뺐고, 아이콘에도 쓰지 않는다(attn 은 「운영자 행동 필요」 하나의 색 -- 머리 배지
+// 「확인 대기」와 같은 앰버가 「거부」 아이콘에 오면 행동 필요로 읽힌다, 2026-12-09 리뷰). 거부 아이콘은 warn 의 어두운 단계 warnink.
+// 이 요약의 상태색은 **분할 막대 조각을 가르는 한 벌**이라 항목 목록 StatusPill(jobState.pillVariant -- 거부·취소 빨강, 대기 회색)과
+// 다르다: 붙은 조각인 실패·거부·취소가 한 빨강이면 막대에서 갈리지 않는다. 그래서 색만으로 상태를 말하지 않고 늘 라벨·아이콘이
+// 함께 가며, 카드 안에 「색은 이 요약의 구분용」이라고 적는다(LEGEND_NOTE).
+import { useId, useLayoutEffect, useMemo, useState } from "react";
 import { Ban, CheckCircle2, CircleHelp, Hourglass, MinusCircle, XCircle, type LucideIcon } from "lucide-react";
 import { Card } from "../../components/ui/Card";
 import { Segmented } from "../../components/ui/Segmented";
@@ -26,14 +30,15 @@ import { useBatchReasons } from "./useBatches";
 import { REASON_NONE, type BatchFailedDetail, type BatchReasonGroup, type BatchReasons } from "./batchView";
 
 // 상태 구성(분할 막대·타일)의 조각. 진행 중 = 아직 끝나지 않은 항목(Queued·Materialized). 순서 = 막대의 순서: 실패와 거부를 붙이되
-// 거부는 노랑(warn)이라 빨강과 정상 시각 ΔE 가 넉넉하다(검증기 22 이상). icon 은 그 상태의 3:1 이상 토큰(비글자 그래픽 대비).
+// 거부는 노랑(warn)이라 빨강과 정상 시각 ΔE 가 넉넉하다(검증기 22 이상). icon 은 그 상태의 3:1 이상 토큰(비글자 그래픽 대비) --
+// warn 자체는 2.05:1 이라 같은 계열의 어두운 단계 warnink(4.77:1)를 쓴다(attn 재사용 금지 -- 위 머리 주석).
 export interface StatusPart {
   key: string; label: string; statuses: readonly string[]; icon: LucideIcon; fill: string; iconCls: string;
 }
 export const STATUS_PARTS: readonly StatusPart[] = [
   { key: "Succeeded", label: "성공", statuses: ["Succeeded"], icon: CheckCircle2, fill: "bg-ok", iconCls: "text-ok" },
   { key: "Failed", label: "실패", statuses: ["Failed"], icon: XCircle, fill: "bg-bad", iconCls: "text-bad" },
-  { key: "Rejected", label: "거부", statuses: ["Rejected"], icon: Ban, fill: "bg-warn", iconCls: "text-attn" },
+  { key: "Rejected", label: "거부", statuses: ["Rejected"], icon: Ban, fill: "bg-warn", iconCls: "text-warnink" },
   { key: "Cancelled", label: "취소", statuses: ["Cancelled"], icon: MinusCircle, fill: "bg-muted", iconCls: "text-muted" },
   { key: "Active", label: "진행 중", statuses: ["Queued", "Materialized"], icon: Hourglass, fill: "bg-busy",
     iconCls: "text-busy" },
@@ -60,8 +65,10 @@ export function shortReason(code: string | null): string {
   return code === null ? "사유 기록 없음" : reasonText(code).split(" — ")[0];
 }
 
-// 막대 길이(%) -- 0 이 아닌 값은 최소 1.5%(극소값이 픽셀 0 으로 사라지면 「없음」으로 거짓말한다 -- BarChart MIN_PCT 와 같은 이유).
-const barPct = (n: number, total: number): number => (n <= 0 || total <= 0 ? 0 : Math.max(1.5, (n / total) * 100));
+// 막대 길이(%) -- 0 이 아닌 값은 최소 1.5%(극소값이 픽셀 0 으로 사라지면 「없음」으로 거짓말한다 -- BarChart MIN_PCT 와 같은 이유),
+// 최대 100%(서버는 키마다 잡 수 ≤ jobs_read 로 내지만 -- batch_reasons._fold -- 옛 파드·변조 값이 칸 밖으로 넘치지 않게).
+const barPct = (n: number, total: number): number =>
+  (n <= 0 || total <= 0 ? 0 : Math.min(100, Math.max(1.5, (n / total) * 100)));
 
 export function statusPartsOf(r: BatchReasons): { part: StatusPart; count: number }[] {
   const rows = STATUS_PARTS.map((part) => ({
@@ -71,8 +78,20 @@ export function statusPartsOf(r: BatchReasons): { part: StatusPart; count: numbe
   return rows;
 }
 
-export const notRunCount = (r: BatchReasons): number =>
+// 사유를 세는 항목(실패·거부·취소)의 수. 「실행되지 않은 항목」이 아니다 -- Failed 에는 도구가 돌다 멈춘 실행 실패(destination_full·
+// tool_aborted -- 일부 파일이 이미 복사·삭제됐을 수 있다)도 들어 있다(toolSummary 의 「시작 전 사유」만 「데이터는 바뀌지 않았다」고
+// 말한다). batchView.ITEM_NOT_RUN 은 확인 창(미리보기 단계)의 뜻이라 이 카드의 문구로 옮기지 않는다(2026-12-09 리뷰).
+export const reasonItemCount = (r: BatchReasons): number =>
   REASON_PARTS.reduce((acc, p) => acc + (r.status_counts[p.key] ?? 0), 0);
+
+// 사유 그룹의 식별 키 -- 사유 기록 없음(null)과 어떤 사유 코드(변조 행의 「-」·빈 글자 포함)도 겹치지 않는다. 툴팁 앵커·목록 key 가
+// 배열 순번이 아니라 이 키를 쓴다(폴링으로 순위가 바뀌면 순번이 다른 사유를 가리킨다 -- 2026-12-09 리뷰).
+const groupKey = (g: BatchReasonGroup): string => (g.reason_code === null ? "none" : `code:${g.reason_code}`);
+
+// 이 요약의 색이 항목 목록의 상태 표시(StatusPill)와 다르다는 각주(위 머리 주석) -- 색만 보고 목록의 같은 색 pill 을 찾지 않게.
+const LEGEND_NOTE = "색은 이 요약 안의 상태 구분용입니다 — 아래 항목 목록의 상태 표시 색과 다릅니다";
+// 표 보기의 비율 각주 -- 소수 한 자리로 하나씩 반올림한다(한 상태 안의 합을 억지로 100.0% 에 맞추면 어떤 행은 반올림이 틀린다).
+const ROUNDING_NOTE = "비율은 소수 한 자리로 반올림해, 한 상태 안의 합이 100%와 조금 다를 수 있습니다";
 
 // errno 분포 키 → 라벨. 「other」 = 상위 키 밖을 서버가 접은 것(batch_reasons.DETAIL_KEY_CAP).
 function errnoLabel(key: string): { main: string; sub: string | null } {
@@ -97,7 +116,7 @@ type View = "chart" | "table";
 const VIEW_OPTIONS: readonly { value: View; label: string }[] = [
   { value: "chart", label: "차트" }, { value: "table", label: "표로 보기" }];
 
-export function BatchReasonSummary({ batchId, batchStatus, activeStatus, activeReason, onPick }: {
+export function BatchReasonSummary({ batchId, batchStatus, activeStatus, activeReason, onPick, onClear }: {
   batchId: string;
   batchStatus: string | undefined;
   // 지금 항목 목록에 걸린 거르기(주소 ?status=&reason=) -- 같은 행을 「눌림」으로 보인다.
@@ -105,14 +124,16 @@ export function BatchReasonSummary({ batchId, batchStatus, activeStatus, activeR
   activeReason: string | null;
   // 행을 누름 = 항목 목록을 이 상태 + 사유로(reason null = 사유 기록 없음).
   onPick: (status: string, reason: string | null) => void;
+  // 눌린 행을 다시 누름 = 사유 거르기만 푼다(상태 거르기는 남는다 -- 항목 카드의 사유 칩 ✕ 와 같다). 행은 aria-pressed 토글이다.
+  onClear: () => void;
 }) {
   const q = useBatchReasons(batchId, batchStatus);
   const [view, setView] = useState<View>("chart");
   const titleId = useId();
   const data = q.data ?? null;
   if (data === null) return null;            // 불러오는 중·옛 파드(422·전체 응답) -- 항목 표의 상태 칩이 그대로 말한다
-  const notRun = notRunCount(data);
-  if (notRun === 0) return null;             // 실패·거부·취소가 없으면 그리지 않는다(0 은 정상값 -- 말할 사유가 없다)
+  const counted = reasonItemCount(data);
+  if (counted === 0) return null;            // 실패·거부·취소가 없으면 그리지 않는다(0 은 정상값 -- 말할 사유가 없다)
   return (
     <Card role="region" aria-labelledby={titleId}>
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -120,14 +141,14 @@ export function BatchReasonSummary({ batchId, batchStatus, activeStatus, activeR
         <Segmented label="사유 요약 보기" options={VIEW_OPTIONS} value={view} onChange={setView} />
       </div>
       <p className="mt-1 text-sm text-muted">
-        {`실행되지 않은 항목 ${n0(notRun)}개 — 전체 ${n0(data.item_total)}개의 ${pctText(notRun, data.item_total)}`}
+        {`실패·거부·취소 항목 ${n0(counted)}개 — 전체 ${n0(data.item_total)}개의 ${pctText(counted, data.item_total)}`}
         {view === "chart" && " · 사유 막대를 누르면 아래 항목 목록이 그 사유로 걸러집니다"}
       </p>
       <StatusOverview r={data} />
       {view === "chart"
         ? REASON_PARTS.map((part) => (
             <ReasonChart key={part.key} part={part} r={data} activeStatus={activeStatus} activeReason={activeReason}
-                         onPick={onPick} />))
+                         onPick={onPick} onClear={onClear} />))
         : <ReasonTable r={data} />}
     </Card>
   );
@@ -162,15 +183,21 @@ function StatusOverview({ r }: { r: BatchReasons }) {
         })}
       </ul>
       {/* 얇은 분할 막대(dataviz 「Segmented bar -- thin」): 8px, 조각마다 둥근 끝, 글자 없음, 조각 사이 2px 틈(gap-0.5). 조각은
-          탭 정지가 아니다 -- 같은 수·비율을 위 타일(범례)과 막대 전체의 접근 이름이 말한다. 극소 조각은 최소 4px. */}
+          탭 정지가 아니다 -- 같은 수·비율을 위 타일(범례)과 막대 전체의 접근 이름이 말한다. 극소 조각은 최소 4px. 마우스 툴팁의
+          맞히기 상자는 조각마다 24px 높이(h-6)이고 8px 막대는 그 가운데에 그린다(dataviz 「hit target 은 표식보다 크게」 -- 8px 띠는
+          맞히기 어렵다, 2026-12-09 리뷰). 올린 조각은 살짝 옅어진다(반응을 보인다). */}
       {r.item_total > 0 && (
-        <div role="img" aria-label={label} className="mt-3 flex h-2 w-full gap-0.5">
+        <div role="img" aria-label={label} className="mt-2 flex h-6 w-full items-center gap-0.5">
           {shown.map(({ part, count }) => (
-            <div key={part.key} {...tip.bind(part.key)}
-                 className={`h-full min-w-1 rounded-full ${part.fill}`} style={{ flexGrow: count, flexBasis: 0 }} />
+            <div key={part.key} {...tip.bind(part.key)} className="flex h-full min-w-1 items-center"
+                 style={{ flexGrow: count, flexBasis: 0 }}>
+              <div className={`h-2 w-full rounded-full ${part.fill} ${
+                tip.active?.key === part.key ? "opacity-80" : ""}`} />
+            </div>
           ))}
         </div>
       )}
+      <p className="mt-1 text-xs text-muted">{LEGEND_NOTE}</p>
       {tip.active && active && (
         <HoverTip anchor={tip.active.rect} onClose={tip.close}>
           <p><strong className="font-semibold">{`${n0(active.count)}개 · ${pctText(active.count, r.item_total)}`}</strong></p>
@@ -182,19 +209,25 @@ function StatusOverview({ r }: { r: BatchReasons }) {
 }
 
 // --- 상태 하나의 사유 순위 막대 ---
-function ReasonChart({ part, r, activeStatus, activeReason, onPick }: {
+function ReasonChart({ part, r, activeStatus, activeReason, onPick, onClear }: {
   part: StatusPart; r: BatchReasons; activeStatus: string | null; activeReason: string | null;
-  onPick: (status: string, reason: string | null) => void;
+  onPick: (status: string, reason: string | null) => void; onClear: () => void;
 }) {
   const total = r.status_counts[part.key] ?? 0;
   const groups = useMemo(() => r.groups.filter((g) => g.status === part.key), [r.groups, part.key]);
-  const tip = useHoverAnchor<number>();
+  // 툴팁 앵커는 사유 키(groupKey)로 잡는다. 툴팁 자리는 열 때 잰 행의 화면 사각형이라, 폴링으로 순위가 바뀌어 행이 움직이면 닫는다
+  // (같은 자리에 다른 사유의 툴팁이 남지 않게 -- 다시 올리거나 포커스하면 새 자리에서 연다). 순위가 그대로면 수만 새로 보인다.
+  const tip = useHoverAnchor<string>();
+  const order = groups.map(groupKey).join("\n");
+  const closeTip = tip.close;
+  useLayoutEffect(() => { closeTip(); }, [order, closeTip]);
   const descBase = useId();
   if (total === 0) return null;
   const omitted = r.groups_omitted[part.key];
   const Icon = part.icon;
   const kinds = groups.length + (omitted?.groups ?? 0);
-  const activeGroup = tip.active === null ? undefined : groups[tip.active.key];
+  const activeGroup = tip.active === null ? undefined : groups.find((g) => groupKey(g) === tip.active?.key);
+  const activePressed = activeGroup !== undefined && isPressed(activeGroup, part.key, activeStatus, activeReason);
   return (
     // 폭 상한(max-w-4xl): 넓은 화면(본문 1440)에서 행이 1200px 로 늘면 사유 글자와 수가 화면 양 끝으로 갈라져 한 행으로 읽히지
     // 않는다(2026-12-09 하네스 스크린숏 확인). 타일·분할 막대는 카드 폭 그대로.
@@ -207,13 +240,16 @@ function ReasonChart({ part, r, activeStatus, activeReason, onPick }: {
       </h3>
       <ul className="mt-1.5 space-y-0.5">
         {groups.map((g, i) => {
-          const pressed = activeStatus === part.key && activeReason === (g.reason_code ?? REASON_NONE);
+          const pressed = isPressed(g, part.key, activeStatus, activeReason);
           const short = shortReason(g.reason_code);
+          // 눌린 행을 다시 누르면 사유 거르기만 푼다(aria-pressed 토글 -- 상태 거르기는 남는다).
+          const action = pressed ? "사유 거르기 풀기" : "항목 목록을 이 사유로 거르기";
           return (
-            <li key={g.reason_code ?? REASON_NONE}>
-              <button type="button" {...tip.bind(i)} onClick={() => onPick(part.key, g.reason_code)}
+            <li key={groupKey(g)}>
+              <button type="button" {...tip.bind(groupKey(g))}
+                      onClick={() => (pressed ? onClear() : onPick(part.key, g.reason_code))}
                       aria-pressed={pressed} aria-describedby={`${descBase}-${i}`}
-                      aria-label={`${short} ${n0(g.count)}개(${part.label}의 ${pctText(g.count, total)}) — 항목 목록을 이 사유로 거르기`}
+                      aria-label={`${short} ${n0(g.count)}개(${part.label}의 ${pctText(g.count, total)}) — ${action}`}
                       className={`w-full rounded-lg px-2 py-1.5 text-left hover:bg-panel focus-visible:outline-none
                                   focus-visible:ring-2 focus-visible:ring-accent ${pressed ? "bg-panel" : ""}`}>
                 <span className="flex items-baseline justify-between gap-3 text-sm">
@@ -248,7 +284,9 @@ function ReasonChart({ part, r, activeStatus, activeReason, onPick }: {
           {activeGroup.reason_code !== null && <p className="mt-0.5 font-mono text-muted">{activeGroup.reason_code}</p>}
           {activeGroup.seqs.length > 0 && (
             <p className="mt-0.5 text-muted">{`예: 항목 ${activeGroup.seqs.join(", ")}`}</p>)}
-          <p className="mt-0.5 text-muted">누르면 아래 항목 목록을 이 사유로 거릅니다</p>
+          <p className="mt-0.5 text-muted">
+            {activePressed ? "다시 누르면 사유 거르기를 풉니다" : "누르면 아래 항목 목록을 이 사유로 거릅니다"}
+          </p>
           </div>
         </HoverTip>
       )}
@@ -257,6 +295,11 @@ function ReasonChart({ part, r, activeStatus, activeReason, onPick }: {
       )}
     </section>
   );
+}
+
+// 행이 지금 항목 목록에 걸린 거르기(주소 ?status=&reason=)와 같은가.
+function isPressed(g: BatchReasonGroup, status: string, activeStatus: string | null, activeReason: string | null): boolean {
+  return activeStatus === status && activeReason === (g.reason_code ?? REASON_NONE);
 }
 
 // 스크린 리더의 설명(aria-describedby) -- 마우스 툴팁과 같은 사실(전체 문장·코드·예시 항목).
@@ -275,17 +318,36 @@ function evidenceNote(d: BatchFailedDetail, failed: number): string {
     + "100%를 넘을 수 있습니다";
 }
 
+// 실패 근거가 비었을 때의 한 줄(차트·표 보기 공용) -- 잡이 없음 · 읽은 요약 없음(0% 를 지어내지 않는다). 그 밖은 null.
+function evidenceEmpty(d: BatchFailedDetail): string | null {
+  if (d.jobs_total === 0) return "실패 항목에 실행된 잡이 없어 결과 요약이 없습니다.";
+  if (d.jobs_read === 0) return `잡 ${n0(d.jobs_scanned)}개를 살폈지만 읽을 수 있는 결과 요약이 없습니다(요약 없음·옛 형식).`;
+  return null;
+}
+const NO_ERRNO = "결과 요약에 기록된 오류 번호(errno)가 없습니다.";
+
+// 실패 근거의 중단·연산·도구 -- 차트 보기 FailedEvidence 의 dl·도구 줄과 같은 사실을 표 보기의 행으로(표로 바꿔도 사라지지 않게,
+// 2026-12-09 리뷰). 중단·연산은 읽은 요약에서만 나온다(jobs_read 0 이면 모름 -- 행을 만들지 않는다), 도구는 살핀 잡 전부.
+interface EvidenceRow { id: string; kind: string; name: string; n: number }
+function evidenceRows(d: BatchFailedDetail): EvidenceRow[] {
+  const rows: EvidenceRow[] = [];
+  if (d.jobs_read > 0) {
+    rows.push({ id: "aborted", kind: "도구 중단(MPI abort)", name: "전체", n: d.aborted });
+    for (const [k, n] of entries(d.abort_ops)) rows.push({ id: `abort:${k}`, kind: "중단 연산", name: abortOpText(k), n });
+    for (const [k, n] of entries(d.ops)) rows.push({ id: `op:${k}`, kind: "실패한 연산", name: opText(k), n });
+  }
+  for (const [k, n] of entries(d.tools)) rows.push({ id: `tool:${k}`, kind: "도구", name: toolText(k), n });
+  return rows;
+}
+
 function FailedEvidence({ d, failed }: { d: BatchFailedDetail; failed: number }) {
   const errnos = entries(d.errnos);
+  const empty = evidenceEmpty(d);
   return (
     <div className="mt-3 rounded-lg bg-panel px-3 py-2.5">
       <h4 className="text-xs font-semibold text-muted">실패 근거 — 잡 결과 요약에서 본 오류</h4>
-      {d.jobs_total === 0 ? (
-        <p className="mt-1 text-sm text-muted">실패 항목에 실행된 잡이 없어 결과 요약이 없습니다.</p>
-      ) : d.jobs_read === 0 ? (
-        <p className="mt-1 text-sm text-muted">
-          {`잡 ${n0(d.jobs_scanned)}개를 살폈지만 읽을 수 있는 결과 요약이 없습니다(요약 없음·옛 형식).`}
-        </p>
+      {empty !== null ? (
+        <p className="mt-1 text-sm text-muted">{empty}</p>
       ) : (<>
         {errnos.length > 0 ? (
           <ul className="mt-1.5 space-y-1" aria-label="오류(errno)별 잡 수">
@@ -311,7 +373,7 @@ function FailedEvidence({ d, failed }: { d: BatchFailedDetail; failed: number })
             })}
           </ul>
         ) : (
-          <p className="mt-1 text-sm text-muted">결과 요약에 기록된 오류 번호(errno)가 없습니다.</p>
+          <p className="mt-1 text-sm text-muted">{NO_ERRNO}</p>
         )}
         <dl className="mt-2 space-y-0.5 text-sm">
           <div className="flex flex-wrap gap-x-2">
@@ -341,6 +403,8 @@ function FailedEvidence({ d, failed }: { d: BatchFailedDetail; failed: number })
 function ReasonTable({ r }: { r: BatchReasons }) {
   const d = r.failed_detail;
   const errnos = d === null ? [] : entries(d.errnos);
+  const facts = d === null ? [] : evidenceRows(d);
+  const empty = d === null || (r.status_counts.Failed ?? 0) === 0 ? null : evidenceEmpty(d);
   // 머리 칸은 한 줄(390 폭에서 「항목 수」가 음절마다 꺾였다 -- 표는 가로로 민다), 예시 seq 도 한 줄.
   const th = "whitespace-nowrap px-2 py-1.5 text-left font-medium text-muted";
   const td = "px-2 py-1.5 align-top";
@@ -359,7 +423,7 @@ function ReasonTable({ r }: { r: BatchReasons }) {
               const total = r.status_counts[part.key] ?? 0;
               if (total === 0) return [];
               const rows = r.groups.filter((g) => g.status === part.key).map((g) => (
-                <tr key={`${part.key}:${g.reason_code ?? REASON_NONE}`} className="border-b border-line/60">
+                <tr key={`${part.key}:${groupKey(g)}`} className="border-b border-line/60">
                   <td className={`${td} whitespace-nowrap`}>{part.label}</td>
                   <td className={td}>
                     {shortReason(g.reason_code)}
@@ -408,9 +472,36 @@ function ReasonTable({ r }: { r: BatchReasons }) {
           </table>
         </div>
       )}
-      {d !== null && d.jobs_total > 0 && (
-        <p className="text-xs text-muted">{evidenceNote(d, r.status_counts.Failed ?? 0)}</p>
+      {empty !== null && <p className="text-sm text-muted">{empty}</p>}
+      {d !== null && empty === null && errnos.length === 0 && (r.status_counts.Failed ?? 0) > 0 && (
+        <p className="text-sm text-muted">{NO_ERRNO}</p>
       )}
+      {d !== null && facts.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[18rem] text-sm">
+            <caption className="sr-only">실패 잡의 중단·연산·도구별 잡 수</caption>
+            <thead className="border-b border-line">
+              <tr><th className={th}>실패 근거</th><th className={th}>항목</th>
+                  <th className={`${th} text-right`}>잡 수</th></tr>
+            </thead>
+            <tbody>
+              {facts.map((f) => (
+                <tr key={f.id} className="border-b border-line/60">
+                  <td className={`${td} whitespace-nowrap`}>{f.kind}</td>
+                  <td className={td}>{f.name}</td>
+                  <td className={`${td} text-right tabular-nums`}>{n0(f.n)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="space-y-1">
+        {d !== null && d.jobs_total > 0 && (
+          <p className="text-xs text-muted">{evidenceNote(d, r.status_counts.Failed ?? 0)}</p>
+        )}
+        <p className="text-xs text-muted">{ROUNDING_NOTE}</p>
+      </div>
     </div>
   );
 }

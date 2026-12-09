@@ -1667,9 +1667,17 @@ export function BatchDetail() {
   }, { replace: true });
   // 사유 요약의 막대(2026-12-09): 상태 + 사유를 주소 쓰기 한 번에(나눠 쓰면 같은 틱의 두 호출이 서로를 지운다 -- 아래 「검색 지우기」
   // 주석) 걸고 항목 목록으로 스크롤한다(요약 카드가 목록 위에 있어 결과가 화면 밖에서 바뀐다). 움직임 줄이기면 바로 옮긴다.
+  // 막대 클릭은 요약(배치 전체 기준 수)에서 내려가는 **새 거르기**라 걸려 있던 검색어도 지운다: 검색을 남기면 목록이 막대에 적힌
+  // 수(예: 163)보다 적게(검색과 AND) 걸려 요약과 목록이 어긋나 보인다(2026-12-09 리뷰). 지우기는 주소에만 쓴다 -- 검색칸은 아래
+  // 「주소 → 칸」 effect 가 따라온다. 「검색 지우기」처럼 search.set("") 을 같이 부르면 칸의 적용값이 주소보다 먼저 바뀐 렌더에서
+  // 「칸 → 주소」 effect 가 옛 주소(?q=…)로 setParams 를 한 번 더 불러 방금 쓴 status·reason 을 지웠다(vitest 재현 -- 「검색 지우기」는
+  // 그 두 번째 쓰기도 같은 키를 지워 드러나지 않는다).
+  // 포커스는 항목 카드 머리로 옮긴다(스크롤만 하면 포커스가 화면 밖 요약 버튼에 남아 다음 Tab 이 다시 위로 끌고 간다 -- 같은 리뷰).
+  const itemsHeadRef = useRef<HTMLHeadingElement>(null);
   const pickReason = (st: string, code: string | null) => {
     setParams((cur) => {
       const next = new URLSearchParams(cur);
+      next.delete("q");
       next.set("status", st);
       next.set("reason", code ?? REASON_NONE);
       next.delete("page");
@@ -1678,6 +1686,7 @@ export function BatchDetail() {
     const reduced = typeof window !== "undefined"
       && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
     document.getElementById(ITEMS_CARD_ID)?.scrollIntoView?.({ block: "start", behavior: reduced ? "auto" : "smooth" });
+    itemsHeadRef.current?.focus({ preventScroll: true });
   };
   const clearReason = () => setParams((cur) => {
     const next = new URLSearchParams(cur);
@@ -2104,7 +2113,7 @@ export function BatchDetail() {
       {/* 실패·거부·취소 사유 요약(2026-12-09 -- BatchReasonSummary). 항목 목록 바로 위: 막대를 누르면 아래 목록이 그 상태 + 사유로
           걸린다(주소 ?status=&reason=). 실패·거부·취소가 없으면 카드 자체가 없다. */}
       {b && <BatchReasonSummary batchId={batchId} batchStatus={b.status} activeStatus={statusFilter}
-                                activeReason={reasonFilter} onPick={pickReason} />}
+                                activeReason={reasonFilter} onPick={pickReason} onClear={clearReason} />}
       {/* 항목: 표 대신 리스트 + 행 펼침. 표(td) 안에 버튼·flex 를 넣으면 e2e L2
           (display=table-cell 불변식)가 무는 함정이라, 펼침 UI 는 표 밖 리스트가
           구조적으로 안전하다. 기본 행은 컴팩트(순번·대상 요약·상태), 상세(사유·
@@ -2126,7 +2135,9 @@ export function BatchDetail() {
                      onChange={() => { disarm();
                                        setSelected(allChecked ? new Set() : new Set(deletableSeqs)); }} />
             )}
-            <h2 className="font-medium">항목</h2>
+            {/* tabIndex -1: 사유 막대를 누르면 포커스가 여기로 온다(pickReason) -- Tab 순서에는 넣지 않는다. */}
+            <h2 ref={itemsHeadRef} tabIndex={-1}
+                className="rounded font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent">항목</h2>
           </div>
           <div className="flex flex-wrap gap-2">
             {/* 노출 조건은 인라인 시절 그대로: CSV 계열·추가는 항목 존재(스토리지
@@ -2203,11 +2214,13 @@ export function BatchDetail() {
               </span>
             )}
             {/* 거르는 중에만 건수(거르지 않으면 머리의 「전체 N」이 이미 말한다). 쪽·검색을 바꾸는 동안(앞 쪽이 자리표시)은
-                옛 건수라 말하지 않고, 아직 데이터가 없을 때도 수를 쓰지 않는다(모름 ≠ 0). */}
-            {itemsQ.isPlaceholderData
-              ? <span className="whitespace-nowrap text-sm text-muted">불러오는 중…</span>
-              : filtered && total !== undefined && (
-                <span className="whitespace-nowrap text-sm text-muted">{`검색 결과 ${total.toLocaleString("ko-KR")}개`}</span>)}
+                옛 건수라 말하지 않고, 아직 데이터가 없을 때도 수를 쓰지 않는다(모름 ≠ 0). 감싼 칸은 늘 있는 aria-live 영역이다 --
+                사유 막대·상태 칩·검색으로 목록이 바뀐 것을 스크린 리더가 듣는다(2026-12-09 리뷰 -- 영역이 바뀔 때 생기면 읽지 않는다). */}
+            <span aria-live="polite" className="whitespace-nowrap text-sm text-muted">
+              {itemsQ.isPlaceholderData
+                ? "불러오는 중…"
+                : filtered && total !== undefined && `검색 결과 ${total.toLocaleString("ko-KR")}개`}
+            </span>
           </div>
         )}
         {/* 액션 바 자리 예약: 선택 여부와 무관하게 같은 높이의 컨테이너를 늘 그리고
