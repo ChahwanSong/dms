@@ -54,6 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
+| 12-10 | d60 | 배치 사유 ⑤(옛 항목 행) 질의 계획 고정 — 스칼라 서브쿼리만·모양이 틀린 summary(returncode 타입·짝 없는 서로게이트·NaN·깊은 중첩·BIGINT 초과)가 잡·배치를 멈추지 않게 |
 | 12-09 | d58 → d59 | dsync 지연 쓰기 오류(fsync·close) — 실패로 세고 그 파일을 0 바이트로(포크 c9fa2d9)·이름이 쪼갠 오류 레코드를 표본에서 다시 잇기·배치 사유 요약 실패 근거 상한 없이(항목 종단 때 한 번)·「실패·거부」 이름 |
 | 12-09 | d57 | 배치 상세 「실패·거부·취소 사유」 요약·시각화 — 상태 타일·분할 막대·상태별 사유 순위(누르면 항목이 그 사유로 걸림)·실패 근거(errno·중단·연산·도구)·표로 보기 |
 | 12-09 | d57 | 배치 사유 분석 — dsync 쓰기 중단(ENOSPC)을 stderr 레코드로 destination_full·마커 없으면 summary 사유·미리보기 링크 못 읽음·errno 없는 원인 줄 표본·속성만 공간 부족 사유 |
@@ -120,6 +121,42 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 ---
 
 ## 상세 기록 (최신순)
+
+### 🔧 배치 사유 ⑤(옛 항목 행) 질의 계획 고정 — 스칼라 서브쿼리만·모양이 틀린 summary(returncode 타입·짝 없는 서로게이트·NaN·깊은 중첩·BIGINT 초과)가 잡·배치를 멈추지 않게 — **완료·실증**(2026-12-10, d60)
+
+사용자(2026-12-10): dms-ssc 세션의 이식 에이전트가 보고만 한 dms-k8s 두 건(「reason_overview ⑤ 도 같은 모양이라 잡이 많으면 data_jobs 를 통째로
+훑는다」·「summary_failure_reason 은 rc 가 해시가 안 되는 값이면 TypeError」)을 검토해 달라 → 둘 다 사실(①은 부분 사실 — 「잡이 많으면」이 아니라
+플래너가 Hash Join 을 고르면이고, 실측으론 오히려 7만 행에서 골랐다) → 「고쳐줘」. 코드 `579f0d55`.
+
+- **⑤ 계획 고정**(`BatchesRepository.reason_overview`): 옛 모양 `JOIN data_jobs d ON d.job_id = (스칼라 서브쿼리)` 는 플래너가 Hash Join + data_jobs 전체
+  Seq Scan(넓은 result_summary 를 해시에 담아 temp 로 넘침)을 고를 수 있었다 — 일회용 PG 16·17(5만 항목·옛 Failed 45000, DMS 세션과 같은 jit=off)에서 data_jobs
+  7만 행 86~98ms·temp 43MB, 31만·100만 행은 Nested Loop 23~34ms(오추정), psycopg 의 generic plan 에서도 Hash. dms-ssc d5d316c3 와 같은 문장 — select 목록의
+  스칼라 서브쿼리 셋(잡 id 를 LIMIT 1 로 고르고, 그 id 로 result_summary·tool 을 PK 탐침)만 쓴다. select 목록 스칼라는 조인으로 바뀌지 않아 계획이 고정이다
+  (PG17 44~47ms·PG16 27~32ms, temp 없음 — 조금 느린 값이 고정의 값). ④ 분모는 EXISTS 그대로(스칼라 판정이 세 규모 모두 72~122ms 로 늘 더 느렸다). 이 모양의
+  추정 비용(~1.25e5)이 jit_above_cost 를 넘어 URL 로 jit 를 켠 배포는 폴링마다 LLVM ~7~8ms 가 붙는다(docstring). 시험이 실행 SQL 모양을 고정한다(④ EXISTS·⑤ JOIN
+  없음·PK 탐침 둘). 동치는 검토가 sqlite·PG custom/generic 무작위 22800 회 대조.
+- **returncode 타입 가드**(`execution_manifests.summary_failure_reason`): int 가 아니면(list·dict 는 `in` 에서 TypeError, float 1.0 은 받아들여졌다) None. 예전엔
+  종단 전이 **전**에 던져 잡이 `run_once` 의 step_error 루프에 매 스윕 꼈다(재시도 상한 없음 — 실행·미리보기 폴백 모두).
+- **summary 신뢰 경계**(적대 검토 1차가 찾은 같은 계열 — 성공 경로에도 있던 기존 결함): `stepper._read_summary`(세 읽기 지점 — 실패 보충·실행 성공·미리보기
+  성공)가 `_summary_store_problem` 으로 짝 없는 서로게이트(파일 바이트는 엄격 UTF-8 이어도 `\udcff` 이스케이프 → DB 드라이버 UnicodeEncodeError), NaN·Infinity
+  (`NaN`·`1e999`)·32 단 넘는 중첩(DB 엔 들어가지만 Starlette JSONResponse allow_nan=False·재귀 jsonable_encoder 라 그 요청의 잡 목록·배치 항목이 500 — 2차 검토
+  실측)을 모름(None)으로 접고 이벤트 `summary_unstorable`(ref·문제 이름)을 남긴다 — 실행 성공은 「요약 없음」, 미리보기 성공은 `empty_preview`, 실패·시간초과는
+  넘겨받은 사유. `data_jobs._as_count` 는 BIGINT 초과(PG 22003·sqlite OverflowError — 같은 루프)를 모름으로(JSON 사본은 남김, 0 은 정상값), 어댑터
+  `read_summary` 는 RecursionError(상한 안 깊은 중첩)도 None.
+- **미리보기 files 합의 상한**(2차 검토 — 기존 결함): `batch_orchestrator.preview_files` 가 같은 `_as_count` 를 쓴다. 상한이 없던 때 4300 자리 files 둘의 합이
+  confirm 감사 행 dump_json 에서 ValueError → 자동 확인은 orchestrator 틱마다 던져 뒤(created_at) 배치와 `sweep_cancelled` 까지 멈췄고(미리보기 만료까지) 사람의
+  확인은 500. orchestrator 의 배치 단위 격리는 BACKLOG 「배치 하나의 예외가 orchestrator 틱 전체를 멈춘다」(기존 구조 — 이번엔 원인만 막음).
+- **검토**: 1차 8 에이전트(SQL 동치·계획·바인딩 확인, 경계 결함 a·docstring 수치 둘 확정), 2차 6 에이전트(위 두 기존 결함 + 시험 빈 단언 하나 확정, 「성공의 접힌
+  summary 가 미룸 경로로 간다」는 반박). 새 시험은 고치기 전 코드에서 실패 확인(19 + 1건).
+- **실증(d60, 테스트베드)**: d59 에서 NFS 쿼터로 만든 sync 배치(5 항목 — Failed `destination_full` 셋·Succeeded·Rejected `source_not_readable`)의 근거를 NULL 로 지워
+  옛 항목을 흉내 낸 뒤 view=reasons 를 d59 와 d60 에서 받아 **바이트 동일**(legacy 3/3·errno 122×3·aborted 3·dsync 3). d60 컨트롤러 안에서 reason_overview 가
+  라이브 PG 에 보내는 문장을 잡아 ④ EXISTS·⑤ JOIN 없음·PK 탐침 둘 확인(테스트베드 EXPLAIN 은 옛·새 모두 Nested Loop/PK, 결과 차집합 0). 같은 파드에서 rc
+  `[1]`·dict·1.0 → None(d59 는 TypeError 둘·1.0 은 tool_aborted), 서로게이트·NaN·1e999·40 단 → 문제 이름, 큰 int·정상 summary → None, `_as_count`·`preview_files`
+  경계. 컨트롤러·API 로그 오류 0·재시작 0. 실증 배치는 요청 삭제 API 로 지우고 쿼터·디렉터리 원복, ingress-nginx 2 복원. 전수 pytest 7020 passed·21 skipped
+  (1 실패 `test_job_runner_stream::test_a_reader_left_blocked_keeps_its_pipe_fd_open_after_return` 는 부하 중 타이밍 — 단독 3회 199/199, 변경 무관; 직전 전수 7012 에선 통과).
+- **덤(호스트)**: 실측용 일회용 PG 컨테이너를 `docker rm -f`(‑v 없이)로 지워 익명 PGDATA 볼륨 ~15.6GB 가 쌓여 호스트 `/` 가 12MB 남음까지 갔다 — 내 볼륨만
+  내용(global/1262 의 DB 이름)으로 가려 지웠고 실측 스크립트는 `rm -f -v`.
+- **dms-ssc**: ⑤ 는 이미 d5d316c3 로 같은 문장. rc 가드·summary 경계·preview_files 상한은 ssc 에도 같은 코드가 있으면 같은 결함이다 — 이식은 그 세션 몫(넘김).
 
 ### 🔧 dsync 지연 쓰기 오류(fsync·close) — 실패로 세고 그 파일을 0 바이트로(포크 c9fa2d9)·이름이 쪼갠 오류 레코드를 표본에서 다시 잇기·배치 사유 요약 실패 근거 상한 없이(항목 종단 때 한 번)·「실패·거부」 이름 — **완료·실증**(2026-12-09, d58 → d59)
 
