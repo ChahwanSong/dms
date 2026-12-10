@@ -812,6 +812,38 @@ CHANGELOG 「7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄�
   pod-gc 가 따로 수거하므로 DB 행만 지운다」고 하지만 pod-gc 는 `builds.terminal_older_than` 의 **행**으로 파드 이름을
   만든다(`pod_gc.py` 46-56행) — 행을 지우면 그 빌드·프로브 파드는 pod-gc 시야 밖으로 영영 남는다. 처방: 삭제
   라우트가 파드를 먼저 terminate(빌드 러너, 404 삼킴)하거나 빌드 삭제에도 아웃박스.
+- 🔧 **배치 하나의 예외가 orchestrator 틱 전체를 멈춘다**(2026-12-10 dms-k8s 검토로 발견, 기존 구조 — ssc 도 같은 모양) —
+  `BatchOrchestrator.run_once` 는 `for batch in list_active() + list_awaiting_confirm(): self._drive(batch)` 를 배치별로 감싸지
+  않아(둘 다 created_at 순), 한 배치의 `_drive` 가 던지면 뒤 배치들과 `sweep_cancelled`(취소된 배치의 살아 있는 자식 그물)가 그
+  틱에 돌지 않는다 — 같은 배치가 매 틱 던지면 매 틱이다(사용자 배치·스케줄 회차가 미리보기 만료까지 멈춘다). 찾은 원인(미리보기
+  files 합의 4300 자리 초과 → confirm 감사 행 dump_json ValueError)은 `preview_files` 가 `data_jobs._as_count` 상한을 쓰게 해
+  막았다(d212). 처방 후보: stepper 의 행 단위 격리처럼 배치 단위 try + 이벤트(`_materialize` 주석이 이미 같은 필요 — 「예외를
+  올리면 run_once 가 배치마다 돌다 멈춰 모든 배치가 매 틱」 — 를 적어 둠) — 같은 배치가 매 틱 던지는 것은 이벤트 소음 상한과
+  함께 본다.
+- 🔧 **접힌 summary 의 이벤트 두 가지 어긋남**(2026-12-10 d212 이식 검토, dms-k8s 579f0d55 와 같은 코드 — 그 라인에도 보고) —
+  `stepper._read_summary` 가 쓸 수 없는 summary 를 None 으로 접으면 실행 성공 분기는 지금의 「요약 없음」 경로를 그대로 탄다. ① base 판정이
+  실패하는 동안(`_defer_summary` — 이 잡의 summary.json 은 읽혔는데 base 표본 판정만 실패하는 드문 경우, 예 최근 잡 디렉터리 표본이 모두
+  지워짐) 매 틱 다시 읽어 `summary_unstorable` 을 다시 남긴다(상한 `SUMMARY_DEFER_MAX_SECONDS` 20분 — 틱 5초면 잡 하나 최대 ~240건, 실측
+  재현 10틱 10건; 잡은 멈추지 않는다). ② 확정 때 `summary_unreadable`(「컨트롤러가 base 를 못 읽는 배포 오구성」 뜻 — 포탈 안내도 그쪽)이
+  `summary_unstorable` 뒤에 하나 더 남는다(시험이 지금 순서를 고정 — `test_a_lone_surrogate_in_the_summary_does_not_block_the_execution_terminal`
+  ·`test_summary_unstorable_event_is_recorded_outside_any_open_transaction`). 처방 후보: `_read_summary` 가 접힘 표지를 함께 돌려주고
+  `_poll_execution` 이 접혔으면 지연·`summary_unreadable` 을 건너뛴다(읽기는 성공했으니 base 는 보인다) — 두 라인을 같이 고친다.
+- 🔧 **dscan 리포트 소비자의 상한 없는 정수**(2026-12-10 d212 이식 검토, 기존 결함, 같은 신뢰 계열 — API 500 경로, 잡·orchestrator 는 멈추지
+  않는다) — `api/routes_scan_paths._is_number` 의 `math.isfinite` 는 float 최대(~1.8e308)를 넘는 정수에서 OverflowError, `_total_bytes` 의 버킷
+  합이 4300 자리를 넘으면 JSONResponse 에서 ValueError 다(소비처: 요청 상세의 scan 리포트·스캔 경로 통계 `GET /api/user/scan-paths/{id}/stats`·사용량
+  `routes_usage._project_report` — `_read_digest` 는 파싱 예외(ValueError·RecursionError)만 접고 투영의 OverflowError 는 접지 않는다). ssc 에선
+  dscan-report.json 이 잡 실행 신원이 쓰는 phase 디렉터리에 있다. 처방: int 는 isfinite 를 건너뛰고 범위(0..2**63-1)로 보거나
+  try 로 감싸고, 합에 `data_jobs._COUNT_MAX` 상한(넘으면 None).
+- 🔧 **러너의 dscan-report.json 읽기는 봉쇄 사슬 밖**(2026-12-10 d212 이식 검토, 기존 구조) — `dms_job_runner.parsers.parse_scan_counts` 는 리포트를
+  root 의 평범한 `open()` 으로 읽는다(심링크 따라감·소유자·nlink·크기 상한 없음 — FIFO 면 러너가 멈춘다). summary.json 리더(`artifact_files`
+  사슬)와 다르다. 6b chown 뒤 phase 디렉터리에 닿는 손(§2b-3 를 어긴 사이트·호스트 root)은 이 이름에 심링크·쓰기 불가 파일을 심어 dscan 쓰기를
+  실패시키고 러너가 그 파일의 수를 summary 에 옮기게 할 수 있다(summary·DB 쪽 피해는 `_as_count`·`_summary_store_problem` 이 막는다 — 리포트를
+  직접 읽는 API 소비자는 위 항목). 처방
+  후보: 러너도 O_NOFOLLOW·S_ISREG·크기 상한으로 연다.
+- 🔧 **이식 전에 저장된 그릴 수 없는 summary 행**(2026-12-10 d212, 운영 메모) — d212 는 새 행만 막는다. 그 전에 NaN·Infinity·재귀 한도(~1000 단)
+  근처 중첩 summary 가 저장된 잡이 있으면 그 요청의 잡 목록·배치 상세 응답은 여전히 500 이다(dms-k8s 와 같다). 테스트베드·프로덕션에서 의심되면
+  점검 질의(`result_summary`·`preview_summary` 에 `NaN`·`Infinity` 글자, 깊은 중첩은 `[[[[[[[[[[`·`{"n": {"n":` 같은 반복 글자·길이)로 찾는다 —
+  코드 변경은 하지 않았다.
 - 🔧 **pod-gc·취소의 ref 미검증 terminate**(DB 신뢰 경계) — 요청 삭제 정리는 ref 가 **그 잡의 DMS 명명**일 때만
   지운다(`purge_runner.parse_ref` — `pod/dms-preflight-<job12>-…`·`vcjob/dms-<op>-<phase>-<job12>`, 거른 ref 는
   `purge_ref_rejected`). 그러나 pod-gc(`pod_gc.py` 34행)와 취소(`api/cancel.py` `terminate_job`)는 phase_refs 값을

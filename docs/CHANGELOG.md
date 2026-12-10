@@ -95,6 +95,58 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
   10.10.10.11~15. 실 Chrome: 컨트롤 상태 화면 힌트 문구 동일 + 「권장 값 채우기」로
   입력이 그 목록으로 채워짐(캡처 d126-no-proxy-hint.png).
 
+### ✅ 모양이 틀린 summary 가 잡·배치를 멈추지 않게 — summary 신뢰 경계·BIGINT 상한·깊은 중첩·미리보기 files 합 상한(dms-k8s 이식) — **구현**(2026-12-10, dms-ssc)
+
+d210 이식 끝에 이 라인이 dms-k8s 로 **보고만** 한 두 건(⑤ 옛 항목 JOIN 이 data_jobs 를 통째로 훑는다·`summary_failure_reason` 의 해시 불가 rc
+TypeError)을 dms-k8s 가 고치면서(579f0d55·bdc1e5e5, d60 실증) 적대 검토 두 번이 같은 계열의 기존 결함 넷을 더 찾아 같은 커밋에서 막았다. ⑤(A —
+d5d316c3)와 rc 가드(B — 5da1b9d1)는 ssc 에 이미 있었으므로 **나머지 넷(C·D·E·F) + 문서·시험 보강**을 ssc 코드에 손 이식했다(k8s 판으로 파일을
+덮지 않음). 새 사용자 결정·새 사유 코드·새 DB 열은 없다(`summary_unstorable` 은 이벤트 종류).
+
+- **신뢰(ssc 사실 — k8s 보다 무겁다)**: k8s 는 summary.json 이 root 전용 base 에 root 러너가 쓰는 파일이라 넷이 「변조·러너 회귀 방어」였다. ssc 는
+  러너가 phase 디렉터리를 잡 실행 신원에게 넘기고(`dms_job_runner.runner` 6b `chown -R uid:gid`) 컨트롤러 리더도 소유자 uid ∈ {0, 잡 실행 uid}를
+  받는다(`wiring.build_summary_reader` → `artifact_files.inode_allowed`) — 실행 신원으로 그 경로에 닿는 손은 summary.json·dscan-report.json 을 바꿀 수
+  있다. 부모 디렉터리 잠금(`deploy/README.md` §2b-3 의 750·700, 테스트베드 770)은 배포 규칙이라 코드는 믿지 않는다(docstring 도 그렇게 썼다).
+- **C summary 신뢰 경계**(`stepper._summary_store_problem`·`_summary_too_deep`·`JobStepper._read_summary`): 짝 없는 서로게이트(`\udcff` JSON
+  이스케이프 — 파일 바이트는 ASCII 라 엄격 UTF-8 관문을 지난다)는 DB 쓰기에서 UnicodeEncodeError, NaN·Infinity·재귀 한도(~1000 단) 근처의 깊은
+  중첩은 DB(TEXT)엔 들어가지만 포탈 API 가 응답을 못 만들어 500 이다. 이런 summary 는 모름(None)으로 접고 `summary_unstorable`(payload ref·error)
+  경고를 남긴다 — 깊이는 러너 3단 대비 여유를 둔 32 단을 넘으면 접는다(`TooDeep`, 스택으로 센다). 세 읽기 지점(`_surface_failed_artifact`·
+  `_poll_execution` 성공·`_poll_preview` 성공)이 모두 거친다. None 의 뜻은 자리마다 지금의 「summary 없음」(실행 성공 = summary_unavailable,
+  미리보기 성공 = empty_preview 거부, 실패 = summary 사유 폴백 없음 — 마커가 있으면 마커, 없으면 넘어온 사유). 예전엔 서로게이트가 성공·실패·시간초과·미리보기 **모두**
+  종단 전이 전에 던져 잡이 run_once 의 step_error 루프에 매 스윕 꼈다(재시도 상한 없음 — 비종단이라 요청 삭제도 막힌다).
+- **D BIGINT 상한**(`data_jobs._COUNT_MAX = 2**63-1` — `_as_count`): 넘는 files·bytes 는 typed 칸에 모름(NULL — 0 이 아니다), JSON 사본은 그대로.
+  예전엔 PG 22003·sqlite OverflowError 로 같은 step_error 루프. 러너는 sync·rm 수치는 int64 로 자르지만 **dscan 은 자르지 않는다**
+  (`parse_scan_counts` 의 total_entries, `_scan_total_bytes` 의 히스토그램 bytes 합) — ssc 에선 실행 신원이 쓰는 dscan-report.json 만으로도
+  닿고, 이론상 **변조 없이도** 겉보기 크기 합이 8 EiB 를 넘는 희소 파일이면 넘을 수 있다(러너는 버킷 bytes 를 상한 없이 합친다 — `parsers`;
+  dscan 이 st_size 를 uint64 버킷으로 더한다는 것은 포크 소스 기준, 이 저장소 밖).
+- **E 어댑터 깊은 중첩**(`execution_volcano.read_summary`): 1 MiB 상한 안의 `"[" * 20만` 은 json.loads 가 RecursionError — except 밖이라 성공
+  분기에서 같은 루프였다. 이제 모름.
+- **F 미리보기 files 합 상한**(`batch_orchestrator.preview_files` 가 `data_jobs._as_count` 를 쓴다): 4300 자리 files 둘의 합(4301 자리)이 confirm
+  감사 행 dump_json 에서 ValueError → 자동 확인은 orchestrator 틱마다 던져 run_once 가 배치별로 감싸지 않으니 그 뒤의 확인 대기(PreviewReady)
+  배치들(created_at 순 — 활성 배치는 먼저 돈다)과 `sweep_cancelled` 가 그 틱에 돌지 않았고(미리보기 만료·배치 취소·자동 확인 끄기까지), 사람의
+  확인은 500 이었다. 러너의 미리보기 수는 모두 int64 로 잘리므로 F 는 summary.json 변조 방어다.
+- **사용자가 닿는가(ssc, 검토 재확인)**: ① 그릴 수 없는 summary 를 브라우저로 싣는 응답은 둘 — `GET /api/user/requests/{id}/jobs`(`routes_jobs.list_jobs`
+  — 요청자 본인 또는 그 요청을 연 관리자, result_summary·preview_summary)와 `GET /api/admin/batches/{id}` 의 view 없음·`all`·`items`(`list_items_detail`
+  — preview_summary, 관리자). 관리자 전체 목록(요청·배치·사용량·metrics)·`view=summary`·`reasons`·`payloads`·`:confirm` 응답에는 없다. ② dscan
+  리포트 경로(위 D). ③ 배치 자식은 `identity.privilege_policy` 가 IF_ELIGIBLE — 자격이 있으면 root(쓸 수 있는 uid 0), 요청자가 자격을 잃으면 거부가 아니라
+  배치 생성자 자신의 LDAP 신원으로 강등된다(owner_username ≠ 요청자면 planner 가 `privileged_not_authorized` 로 거부) — 그 uid 가 쓸 수 있는 것은
+  자기 잡의 summary 뿐이다. 정상 배포에선 요청자 셸이 base 부모를 지나지 못한다(§2b-3).
+- **이미 있던 것**: A ⑤ 스칼라 서브쿼리(d5d316c3, 문장 k8s 와 바이트 동일)·B rc int 가드(5da1b9d1). k8s 의 docstring 보강으로 `reason_overview` 에
+  k8s 실측(④ 는 EXISTS 유지 — 스칼라 판정이 PG 16·17 에서 늘 더 느림, 옛 ⑤ JOIN 은 generic plan 에서도 Hash, jit 문턱)을 더하고 시험 둘(④ EXISTS·⑤
+  스칼라 SQL 모양 고정 + 잡 없는 옛 항목을 최신 자리에 둔 수 의미)을 옮겼다. B 쪽 보강 시험(미리보기 실패의 odd rc·matrix 루프·step_error 0)도.
+- **문서**: ARCHITECTURE 「파일 이름은 바이트다」에 summary 신뢰 경계 한 문장(ssc 판은 「§7 「root 제어면」 3·4」 반 문장과 「러너가 자르지 않는
+  dscan 값 포함」 괄호를 더하고, 깊은 중첩은 「재귀 한도 근처에서 API 가 못 그린다 — 32 단은 방어값」으로 — k8s 판의 「32 단 넘는 중첩은 API 가
+  못 그린다」는 실측(jsonable_encoder 990 단까지 됨)과 달라 고쳐 옮겼다, k8s 에 보고; k8s 에서 그 뒤에 이어지는 dscan invalid_name_entries 문장은
+  ssc 에 원래 없다). BACKLOG: orchestrator 배치 단위 격리, 접힌 summary 이벤트 어긋남 둘(k8s 같은 코드 — 그 라인에 보고),
+  dscan 리포트 소비자 상한 없는 정수(API 500), 러너의 dscan-report.json 읽기 봉쇄 밖, 이식 전 저장 행.
+- **시험**: 여섯 파일(`test_stepper_summary_reason_1209`·`test_execution_volcano`·`test_batch_auto_confirm`·`test_batch_reason_evidence`·
+  `test_batch_confirm_gate`·`test_events_outside_transaction`)이 수정 전 src(0ee3b8e6)에서 **29 실패**(k8s 판을 ssc 로 옮긴 21 — 서로게이트 ×
+  실행 셋·미리보기 셋, 그릴 수 없는 summary × 실행·미리보기 넷씩, BIGINT 실행 넷, 깊은 JSON 어댑터, preview_files·orchestrator 틱, 경계 함수 — +
+  검토 보강 8: 실패·시간초과의 그릴 수 없는 summary 넷, BIGINT 시간초과 둘, 사람 확인 라우트 BIGINT, 트랜잭션 밖 `summary_unstorable` 이벤트), 수정
+  뒤 273 passed·2 skipped(PG 전용). 회귀 가드 둘(BIGINT 경계값 2**63-1 은 승격, 미리보기 BIGINT 는 사본 그대로 ConfirmPending)은 수정 전에도 통과가
+  맞다. 변이 8 모두 죽음(검토 보강 전 측정): 접기 끔 15·상한 무력화 6·RecursionError 안 잡음 1·preview_files 옛 검사 1·B 가드 제거 7·⑤ JOIN 2·
+  깊이 검사 끔 3·실패 경로 미배선 4. 역순 실행 통과(순서 무관). 전수 **5131 passed·41 skipped**(tmpfs basetemp — 디스크 TMPDIR 은 VM IO 와 겹쳐
+  30분에 30%라 끊고 다시 돌렸다), e2e **35 passed**(3.8분 — 하네스의 v2 summary 가 바뀐 세 읽기 지점을 실제로 돈다). 프런트 무변경이라 vitest·tsc 생략.
+
 ### ✅ 7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄바꿈 — 없는 /api JSON 404·405·보호 화면 /me 5xx 제자리 재시도·세션 만료 /me 폭주 차단·표 칸 nowrap·점검 파드 고정 시한 10분(dms-k8s 이식) — **d211 출하·실증**(2026-12-10, dms-ssc)
 
 d210 실증 뒤 남겨 둔 dms-k8s 7434e1c5 의 결함 넷(#1·#2·#3·#5 — #4 vcjob 시한은 62ebad69 로 이미 이식)을 사용자 결정 「권고대로. #2 도 수행.」대로
