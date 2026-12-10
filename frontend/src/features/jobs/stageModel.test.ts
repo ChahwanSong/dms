@@ -131,6 +131,28 @@ test("재점검 실패: 사유 접두 execution_recheck_failed, 또는 마커 �
   expect(deriveJobStages(b).autoOpen).toEqual({ stage: "exec", key: "log:exec_preflight" });
 });
 
+test("점검 파드 시한 초과(preflight_timed_out·execution_recheck_timed_out): 사유 접두로 그 점검 단계 timed_out, 그 로그가 열린다", () => {
+  // 2026-12-10 dms-k8s 7434e1c5 #5 이식: 두 코드는 그 점검 파드 단계뿐이다(REASON_PREFIX_STEP) -- 전이의 from_state 에 기대지
+  // 않는다. 재점검 쪽은 미리보기 생략 배치의 자식(Preflight → Executing 승인 전이, preview ref 없음)도 같은 단계다.
+  const pre = job({ state: "TimedOut", reason_code: "preflight_timed_out", phase_refs: { preflight: "pod/a" },
+    transitions: [t(null, "Pending", 0), t("Pending", "Preflight", 1), t("Preflight", "TimedOut", 9)] });
+  expect(deriveJobStages(pre).failure).toMatchObject({ step: "preflight", evidence: "reason_prefix" });
+  expect(statuses(pre)).toMatchObject({ preflight: "timed_out", preview: "skipped" });
+  expect(deriveJobStages(pre).autoOpen).toEqual({ stage: "pre", key: "log:preflight" });
+  expect(deriveJobStages(pre).executionStarted).toBe(false);
+  const ex = job({ state: "TimedOut", reason_code: "execution_recheck_timed_out",
+    phase_refs: { preflight: "a", preview: "b", exec_preflight: "c" },
+    transitions: [...SYNC_OK_TR.slice(0, 5), t("Executing", "TimedOut", 30)] });
+  expect(deriveJobStages(ex).failure).toMatchObject({ step: "exec_preflight", evidence: "reason_prefix" });
+  expect(statuses(ex)).toMatchObject({ exec_preflight: "timed_out", execution: "skipped", confirm: "done" });
+  expect(deriveJobStages(ex).autoOpen).toEqual({ stage: "exec", key: "log:exec_preflight" });
+  expect(deriveJobStages(ex).executionStarted).toBe(false);
+  const skipped = job({ state: "TimedOut", reason_code: "execution_recheck_timed_out",
+    phase_refs: { preflight: "a", exec_preflight: "c" },
+    transitions: [t(null, "Pending", 0), t("Pending", "Preflight", 1), t("Preflight", "Executing", 5), t("Executing", "TimedOut", 30)] });
+  expect(deriveJobStages(skipped).failure).toMatchObject({ step: "exec_preflight", evidence: "reason_prefix" });
+});
+
 test("실행 시간 초과(TimedOut + execution_failed): execution timed_out", () => {
   const j = job({ state: "TimedOut", reason_code: "execution_failed:deadline", phase_refs: ALL_REFS,
     transitions: [...SYNC_OK_TR.slice(0, 6), t("Executing", "TimedOut", 50)] });

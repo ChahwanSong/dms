@@ -101,6 +101,23 @@ def _summary_fingerprint(summary):
 DIAG_TAIL_BYTES = 16 * 1024
 DIAG_MAX_ENTRIES = 4
 
+# 사전 점검(preflight)·실행 직전 재점검(exec_preflight) 파드의 시한(activeDeadlineSeconds, 초) -- 정책값이 아니다(2026-12-10
+# dms-k8s 7434e1c5 결함 #5 이식, 사용자 승인 「권고대로」). 예전엔(slice7 §1.4) 정책 preview_timeout_seconds 를 이 파드들에도
+# 걸었다: 미리보기 타임아웃을 짧게 잡으면 미리보기 vcjob 이 서기도 전에 점검 파드가 죽어 Rejected preflight_failed(「실패한
+# 검사를 고쳐라」)로 끝났고(dms-k8s PO-03·03b: 1초·3초), ssc 의 더 흔한 모양은 반대쪽이다 -- 시드 12h, 또는 deploy/README.md §6
+# 옛 예시대로 미리보기 값이 null 이면 점검 파드에 시한이 아예 없어(execution_manifests.build_preflight_pod 는 값이 있을 때만
+# 싣는다) 멈춘 마운트 위의 점검이 잡을 12시간~무기한 「사전 점검 중」으로 붙잡고 같은 경로의 새 요청을 Conflict 로 막았다.
+# 점검 스크립트는 경로 몇 개의 test·realpath·stat(ssc 는 + 보조 그룹 자기검증 id -G·base 검사)뿐이라 트리 크기와 무관하게
+# 몇 초면 끝난다(테스트베드 실측 p99 10s·최대 411s). 10분은 차가운 노드의 잡 이미지 받기(kubelet 의 시한은 파드 startTime
+# 부터라 이미지 pull 도 센다 -- 레지스트리 장애·잘못된 DMS_JOB_IMAGE 도 같은 시한 초과로 끝난다, 포탈 문구가 이것도 가리킨다)와
+# 느린 스토리지를 넉넉히 덮고, 그보다 길면 멈춘 마운트·노드 이상일 가능성이 크다. 넘기면 TimedOut(preflight_timed_out·
+# execution_recheck_timed_out -- _poll_preflight·_poll_or_submit_execution; 요청은 Failed). 설정 키로 빼지 않는다: 점검의 양은
+# 정책·사이트와 무관하다(purge_runner.PURGE_POD_DEADLINE_SECONDS 선례, 두 라인 같은 값). 한계: 스케줄 전(Pending)에는 발화하지
+# 않고(kubelet 이 파드를 받은 뒤부터 센다 -- execution_manifests._container 주석), 죽일 수 없는 D 상태 대기면 kubelet 이 종단
+# phase 를 못 써 RUNNING 으로 남을 수 있다(docs/BACKLOG.md). 정책 화면 캡션의 「10분」은 tests/test_timeout_enforcement.py 가
+# 이 값과 묶는다.
+PREFLIGHT_DEADLINE_SECONDS = 600
+
 
 def _diag_entry(pod, log):
     """박제 항목 하나. log=None(얻을 수 없었다)은 None 그대로 저장한다 --
@@ -707,8 +724,12 @@ class JobStepper:
         # 미지 tool 은 _step_one 층1 가드(슬라이스 24)가 이미 종단시켰으므로 여기서
         # 직접 인덱싱해도 KeyError 불능이다. policy None 은 이제 "정책 행이 지워진"
         # 운영 조작뿐이라 크래시 대신 타임아웃 없음으로 관용한다(기존 동작 유지).
+        # 사전 점검·실행 직전 재점검 파드는 정책과 무관한 고정 시한이다(PREFLIGHT_DEADLINE_SECONDS, 2026-12-10 dms-k8s #5 이식) --
+        # 정책의 두 값은 미리보기·실행 vcjob 에만 걸리고, 정책 행이 없거나 미리보기 값이 null 이어도 점검 파드는 이 값이다.
         policy = self._repos.control.get_policy(TOOL_TO_POLICY[job["tool"]])
-        if policy is None:
+        if phase in ("preflight", "exec_preflight"):
+            timeout = PREFLIGHT_DEADLINE_SECONDS
+        elif policy is None:
             timeout = None
         elif phase == "execution":
             timeout = policy["execution_timeout_seconds"]
@@ -1304,6 +1325,15 @@ class JobStepper:
             if granted is not None:
                 return granted
             return self._submit_preview(job)
+        if status == ExecStatus.TIMED_OUT:
+            # 점검 파드가 고정 시한(PREFLIGHT_DEADLINE_SECONDS)을 넘겼다(2026-12-10 dms-k8s 7434e1c5 #5 이식) -- 점검이 끝나지 않았으니
+            # 마커 사유도 없다. preflight_failed(「로그에서 실패한 검사를 보라」)로 접지 않고 시간 초과로 끝낸다(요청 Failed). 박제는
+            # 미리보기 시간 초과와 같이 diag=. _preflight_reason 보다 **앞**이어야 한다: 그 안의 LDAP 보류 접기(ldap_unavailable)는
+            # 사라진 파드(FAILED)용이고, 보류는 파드가 Succeeded 한 뒤에만 생겨 시한 초과와 겹치지 않는다. 배치 취소가 닿은 자식이면
+            # _finalize 가 Cancelled 로 바꾼다(TimedOut 은 polled 없이도 전환 대상).
+            self._finalize(job, DataJobState.TIMED_OUT, reason_code="preflight_timed_out",
+                           diag=("preflight", ref))
+            return DataJobState.TIMED_OUT.value
         # diag= 를 넘기지 않는 이유: _preflight_reason 이 이미 박제했다(전이 전).
         reason = self._preflight_reason(job, "preflight", ref,
                                         reason_code="preflight_failed")
@@ -1580,6 +1610,11 @@ class JobStepper:
             if self._stop_for_batch_cancel(job):
                 return "Cancelled"
             return self._submit_execution(job, DataJobState.EXECUTING)
+        if status == ExecStatus.TIMED_OUT:
+            # 재점검 파드의 고정 시한 초과(_poll_preflight 의 짝 -- 사유만 실행 직전 재점검 쪽, 실행은 내지 않는다).
+            self._finalize(job, DataJobState.TIMED_OUT, reason_code="execution_recheck_timed_out",
+                           diag=("exec_preflight", refs["exec_preflight"]))
+            return DataJobState.TIMED_OUT.value
         # 재검증도 같은 preflight 스크립트다 -- 미리보기와 confirm 사이에 목적지가
         # 파일로 바뀌는 TOCTOU 가 여기서 잡히므로 사유를 뭉개지 않는다.
         reason = self._preflight_reason(job, "exec_preflight", refs["exec_preflight"],

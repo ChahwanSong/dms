@@ -569,10 +569,15 @@ curl -sf -X POST "$API/api/admin/storages" "${AUTH[@]}" -H 'content-type: applic
 # node_cpu_insufficient_at_step 으로 끝낸다(자동으로 줄여 다시 내지 않는다 -- 다시 제출). 의도대로 돌리려면
 # procs_per_node ≤ 그 상한으로 둔다 -- 테스트베드(allocatable 1800m, 예비 500)는 상한 1 이다. procs_per_node 상한은
 # 1024(워커당 rank 위생 상한, 그 위는 저장 422).
+# preview_timeout_seconds(2026-12-10): PUT 은 행을 통째로 바꾸므로 이 키를 빼면 null(= 미리보기 vcjob 무기한)로 저장된다 --
+# 43200(12h, 마이그레이션 시드·테스트베드 라이브 값)을 명시한다. 사전 점검·실행 직전 재점검 파드는 이 값과 무관하게 고정
+# 10분(stepper.PREFLIGHT_DEADLINE_SECONDS)이고 scan(미리보기 없음)은 이 값을 쓰지 않는다. 아래 execution_timeout_seconds 의
+# 3600(1h)은 작은 시험용 예시값이다 -- 시드는 86400(24h)이고, 넘기면 실행이 TimedOut 으로 끊긴다(rm·sync 는 일부만 반영된 채).
 for tool in scan dsync nsync rm; do
   curl -sf -X PUT "$API/api/admin/policies/$tool" "${AUTH[@]}" -H 'content-type: application/json' -d '{
     "max_nodes": 3, "procs_per_node": 2, "queue": "dms-data",
     "default_priority": "mid", "max_priority": "high",
+    "preview_timeout_seconds": 43200,
     "execution_timeout_seconds": 3600, "enabled": true}'
 done
 

@@ -1,4 +1,6 @@
 import { expect, test } from "vitest";
+import { REASON_MESSAGES } from "../../lib/api";
+import { jobStateHelp } from "../../lib/stateHelp";
 import type { DataJob, RequestDetail, Transition } from "../../lib/types";
 import { deriveJobStages } from "./stageModel";
 import { deriveKpi, deriveOutcome, focusJob, toolNeverStarted } from "./requestOutcome";
@@ -424,6 +426,49 @@ test("V9 제출 보류 배너: 끝난 단계가 도는 것처럼 말하지 않�
   expect(o.next?.text).toContain("모두 실패하면 작업이 중단됩니다");
   // 보류 기록이 없으면 지금까지 그대로
   expect(outcome({ state: "Planned" }, [j]).title).toBe("사전 점검 중입니다");
+});
+
+test("점검 파드 시한 초과(TimedOut preflight_timed_out·execution_recheck_timed_out)는 그 점검 단계지만 「실패한 검사」를 가리키지 않고 잡 이미지 받기까지 원인으로 든다", () => {
+  // 2026-12-10 dms-k8s 7434e1c5 #5 이식: 점검 파드의 고정 시한 초과는 Rejected preflight_failed 가 아니라 TimedOut 이다 -- 죽은
+  // 점검 파드엔 실패한 검사(마커)가 없으므로 「실패한 검사를 고쳐라」·「경로나 권한이 바뀌었을 수 있다」는 사유 문구와 어긋난다.
+  // ssc 문구는 잡 이미지 받기(시한은 파드 startTime 부터라 이미지 pull 도 센다 -- 레지스트리 장애·잘못된 잡 이미지)도 든다.
+  const pre = job({ state: "TimedOut", reason_code: "preflight_timed_out", phase_refs: { preflight: "pod/p" },
+    transitions: [...PRE_TR, t("Preflight", "TimedOut", 9)] });
+  expect(deriveJobStages(pre).failure).toMatchObject({ step: "preflight", evidence: "reason_prefix" });
+  const po = outcome({ state: "Failed", events: [] }, [pre]);
+  expect([po.title, po.tone]).toEqual(["사전 점검 단계에서 시간이 초과되었습니다", "bad"]);
+  expect(po.next?.text).toBe("점검이 제한 시간 안에 끝나지 않았습니다 — 잡 이미지 받기(레지스트리)·스토리지 응답·노드 상태를 확인한 뒤 다시 제출하세요. 데이터는 변경되지 않았습니다.");
+  expect(po.next?.text).not.toContain("실패한 검사");
+  expect(po.next?.actions).toEqual(["failLog", "newJob"]);
+  expect(po.failTarget).toEqual({ jobId: "j1", stage: "pre", key: "log:preflight" });
+  const ex = job({ state: "TimedOut", reason_code: "execution_recheck_timed_out",
+    phase_refs: { preflight: "a", preview: "b", exec_preflight: "c" }, transitions: [...TO_EXEC, t("Executing", "TimedOut", 25)] });
+  expect(deriveJobStages(ex).failure).toMatchObject({ step: "exec_preflight", evidence: "reason_prefix" });
+  const eo = outcome({ state: "Failed", events: [] }, [ex]);
+  expect(eo.title).toBe("실행 직전 재점검 단계에서 시간이 초과되었습니다");
+  expect(eo.next?.text).toBe("재점검이 제한 시간 안에 끝나지 않아 실행하지 않았습니다 — 잡 이미지 받기(레지스트리)·스토리지 응답·노드 상태를 확인한 뒤 다시 제출하세요. 데이터는 변경되지 않았습니다.");
+  expect(eo.next?.text).not.toContain("경로나 권한");
+  expect(eo.failTarget).toEqual({ jobId: "j1", stage: "exec", key: "log:exec_preflight" });
+  // 같은 단계의 거부(Rejected)는 그대로 검사·경로를 가리킨다.
+  const rej = outcome({ state: "Rejected", events: [] }, [job({ ...pre, state: "Rejected", reason_code: "preflight_failed",
+    transitions: [...PRE_TR, t("Preflight", "Rejected", 9)] })]);
+  expect(rej.next?.text).toContain("실패한 검사");
+  const exRej = outcome({ state: "Rejected", events: [] }, [job({ ...ex, state: "Rejected", reason_code: "execution_recheck_failed",
+    transitions: [...TO_EXEC, t("Executing", "Rejected", 25)] })]);
+  expect(exRej.next?.text).toContain("경로나 권한");
+});
+
+test("ssc 판 문구 고정: 점검 시한 초과 사유 문구·TimedOut 상태 설명도 잡 이미지 받기(레지스트리)를 원인으로 든다", () => {
+  // 2026-12-10 사용자 승인 결정값(dms-k8s 7434e1c5 #5 이식 리뷰): k8s 판은 「스토리지 응답·노드 상태」만 든다. ssc 는
+  // activeDeadlineSeconds 가 파드 startTime 부터라 레지스트리 장애·잘못된 DMS_JOB_IMAGE 도 같은 사유로 끝나므로 이미지
+  // 받기를 함께 든다 -- 뒤에 오는 k8s cherry-pick 이 같은 줄을 덮어도 시험이 붉어지게 배너 밖의 두 곳(사유 문구·상태
+  // 설명)도 여기서 고정한다. 상태 설명의 이미지 받기는 어느 단계로도 한정하지 않는다(vcjob task 파드도 startTime 부터 센다).
+  for (const code of ["preflight_timed_out", "execution_recheck_timed_out"]) {
+    expect(REASON_MESSAGES[code]).toContain("잡 이미지를 받지 못했거나(레지스트리)");
+    expect(REASON_MESSAGES[code]).toContain("데이터는 바뀌지 않았습니다");
+  }
+  expect(jobStateHelp("TimedOut")).toContain("(잡 이미지 받기 시간 포함) — 실행 중이었다면");
+  expect(jobStateHelp("TimedOut")).toMatch(/^사전 점검·미리보기·실행 직전 재점검·실행 중 한 단계가/);
 });
 
 test("N3 artifact_base_* 파드 마커 거부는 그 파드 단계를 탓하고 로그로 데려간다, 관문 이벤트가 있으면 지금까지처럼 다음 단계 시작 전", () => {

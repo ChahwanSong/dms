@@ -137,9 +137,11 @@ export function submitFailedPhase(reasonCode: string | null | undefined): Phase 
 // destination_full 등, execution_manifests.TOOL_FAILURE_REASONS)도 같다: 러너가 미리보기·실행 어느 쪽에서든 같은 코드를
 // 내므로(stepper._run_failure_reason) 코드만으로 단계를 정하면 미리보기 실패를 실행 실패로 칠한다.
 const REASON_PREFIX_STEP: Record<string, StepId> = {
-  preflight_failed: "preflight",
+  // *_timed_out(점검 파드 고정 시한 초과 -- stepper.PREFLIGHT_DEADLINE_SECONDS, 2026-12-10 dms-k8s 7434e1c5 #5 이식)은 그 점검 파드
+  // 단계뿐이다(잡 이미지 받기·스토리지·노드 원인이어도 그 파드가 끝나지 않은 단계다).
+  preflight_failed: "preflight", preflight_timed_out: "preflight",
   preview_failed: "preview", preview_timed_out: "preview", empty_preview: "preview",
-  execution_recheck_failed: "exec_preflight",
+  execution_recheck_failed: "exec_preflight", execution_recheck_timed_out: "exec_preflight",
   execution_failed: "execution",
   preview_expired: "confirm",
 };

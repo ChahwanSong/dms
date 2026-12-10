@@ -761,8 +761,9 @@ def _apply_migrations(db: Database) -> None:
         # 모든 도구가 같은 기본값을 쓴다: preview 12h(43200) / execution 24h(86400).
         # 초안의 1h/30m 은 activeDeadlineSeconds 가 실제로 걸리지 않던 시절의 값이라,
         # 데드라인이 진짜로 발동하게 된 뒤로는 대규모 작업을 중간에 죽인다(drm 은 부분
-        # 삭제로 남는다). preview 는 dry-run 이지만 대상 트리가 크면 오래 걸리고,
-        # preflight/exec_preflight 파드의 데드라인으로도 쓰인다.
+        # 삭제로 남는다). preview 는 dry-run 이지만 대상 트리가 크면 오래 걸린다 -- 이 값은
+        # 미리보기 vcjob 에만 걸린다. 사전 점검·실행 직전 재점검 파드는 정책과 무관한 고정
+        # stepper.PREFLIGHT_DEADLINE_SECONDS(600s)다(2026-12-10 dms-k8s 7434e1c5 #5 이식).
         # 운영자가 포탈 /admin/policies 에서 언제든 조정한다.
         ("scan", 4, 43200, 86400),
         ("dsync", 8, 43200, 86400),
