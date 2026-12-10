@@ -95,7 +95,7 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
   10.10.10.11~15. 실 Chrome: 컨트롤 상태 화면 힌트 문구 동일 + 「권장 값 채우기」로
   입력이 그 목록으로 채워짐(캡처 d126-no-proxy-hint.png).
 
-### ✅ 모양이 틀린 summary 가 잡·배치를 멈추지 않게 — summary 신뢰 경계·BIGINT 상한·깊은 중첩·미리보기 files 합 상한(dms-k8s 이식) — **구현**(2026-12-10, dms-ssc)
+### ✅ 모양이 틀린 summary 가 잡·배치를 멈추지 않게 — summary 신뢰 경계·BIGINT 상한·깊은 중첩·미리보기 files 합 상한(dms-k8s 이식) — **d212 출하·실증**(2026-12-10, dms-ssc)
 
 d210 이식 끝에 이 라인이 dms-k8s 로 **보고만** 한 두 건(⑤ 옛 항목 JOIN 이 data_jobs 를 통째로 훑는다·`summary_failure_reason` 의 해시 불가 rc
 TypeError)을 dms-k8s 가 고치면서(579f0d55·bdc1e5e5, d60 실증) 적대 검토 두 번이 같은 계열의 기존 결함 넷을 더 찾아 같은 커밋에서 막았다. ⑤(A —
@@ -146,6 +146,15 @@ d5d316c3)와 rc 가드(B — 5da1b9d1)는 ssc 에 이미 있었으므로 **나�
   맞다. 변이 8 모두 죽음(검토 보강 전 측정): 접기 끔 15·상한 무력화 6·RecursionError 안 잡음 1·preview_files 옛 검사 1·B 가드 제거 7·⑤ JOIN 2·
   깊이 검사 끔 3·실패 경로 미배선 4. 역순 실행 통과(순서 무관). 전수 **5131 passed·41 skipped**(tmpfs basetemp — 디스크 TMPDIR 은 VM IO 와 겹쳐
   30분에 30%라 끊고 다시 돌렸다), e2e **35 passed**(3.8분 — 하네스의 v2 summary 가 바뀐 세 읽기 지점을 실제로 돈다). 프런트 무변경이라 vitest·tsc 생략.
+- **출하(d212)**: 코드 bb5b0311·문서 53a4a8d0 push → cron `SYNCED 0ee3b8e -> 53a4a8d` 뒤 포탈 빌드 **`dms` 하나**(빌드 f40fcc87, commit
+  53a4a8d0, Succeeded) → 릴리스 dms-api(#213, 20초 Applied) → 옛 파드 사라짐 확인 → dms-controller(#214, 20초 Applied) → 옛 파드 삭제 + 30초.
+  dms-agent·잡 이미지(`DMS_JOB_IMAGE`)는 d210 그대로. 새 DB 열·base 매니페스트 변경 없음 → `apply -k` 안 함(오버레이는 dms newTag 만 d212).
+- **실증(d212)**: 순수 함수 점검(`handoff/fix60-ssc/materials/probe-ssc.py`, 읽기 전용) — 릴리스 **전** d211 컨트롤러·API: rc `[1]`·dict·1.0·True·None →
+  None, 1·255 → `tool_aborted`(B 는 이미 있음), `boundary: not in image`. 릴리스 **뒤** d212 컨트롤러·API 둘 다: rc 같음 + `store_problem` valid·big-int →
+  None, surrogate → `UnicodeEncodeError`, nan·1e999 → `ValueError`, depth40 → `TooDeep`, `_as_count` 2**63-1 → 그대로·2**63·-1·True → None,
+  `preview_files huge x2 + 5 -> 5 2`. 컨트롤러·API 로그(15분) Traceback·step_error 0, 재시작 0, 릴리스 뒤 events 0건(유휴 — `step_error`·
+  `summary_unstorable` 없음), 컨트롤러 base 점검 06:11:34Z ok(새 파드). 라이브에 나쁜 summary·큰 preview files 를 심는 재현과 선택 종단 간 실증은
+  하지 않았다(단위 시험 + 파드 점검이 k8s d60 실증과 같은 수준 — `/cephfs/dms`·base 권한 무변경).
 
 ### ✅ 7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄바꿈 — 없는 /api JSON 404·405·보호 화면 /me 5xx 제자리 재시도·세션 만료 /me 폭주 차단·표 칸 nowrap·점검 파드 고정 시한 10분(dms-k8s 이식) — **d211 출하·실증**(2026-12-10, dms-ssc)
 
