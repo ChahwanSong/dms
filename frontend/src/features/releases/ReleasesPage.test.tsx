@@ -90,6 +90,16 @@ describe("ReleasesPage", () => {
     await screen.findByRole("heading", { name: "릴리스" });
   });
 
+  // 2026-12-10 dms-k8s 7434e1c5 #3 같은 부류(이식): 라이브 d210 390 에서 이력 시각이 「2026-12-10 / 05:37:06 KST」 2줄(50행
+  // 전부)로 꺾였다. jsdom 은 배치를 계산하지 않으므로 클래스만 고정한다.
+  it("이력 표의 시각 칸은 nowrap -- 좁은 창에서 여러 줄로 쪼개지지 않는다", async () => {
+    wrap(<ReleasesPage />);
+    const stamp = await screen.findByText("2026-08-06 09:00:00 KST");
+    expect(stamp.tagName).toBe("TD");
+    expect(stamp).toHaveClass("whitespace-nowrap");
+    expect(screen.getByText("2026-08-05 09:00:00 KST")).toHaveClass("whitespace-nowrap");
+  });
+
   it("선택이 없으면 제출이 비활성이고, 선택한 것만 한 배치로 보낸다", async () => {
     let posted: unknown = null;
     server.use(http.post("/api/admin/releases", async ({ request }) => {

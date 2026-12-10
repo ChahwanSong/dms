@@ -1047,6 +1047,41 @@ test("항목 제목은 주변 글자(text-sm)와 같은 크기 — 체크박스�
   expect(title.className).not.toMatch(/\btext-xs\b/);
 });
 
+// 2026-12-10 (dms-k8s 73d29c1e 의 B75 손 이식, 사용자 결정 (b)안 -- 연산 접두 「scan · 」·「sync · 」는 그대로 둔다): 라이브 d210
+// 390px 실측에서 한 줄에 체크박스·행 버튼(순번·요약·배지)·수정·삭제가 놓여 요약 칸이 9.2px(내용 546px)만 남아 「s」 한 글자만
+// 보였다 -- 항목끼리 구분할 수 없고 절대경로는 title 뿐이라 터치 기기에선 볼 길이 없다. jsdom 은 배치를 계산하지 않으므로 반응형
+// 클래스 계약을 고정한다.
+test("항목 행은 좁은 폭(sm 미만)에서 줄바꿈된다 — 요약은 접어 보이고(sm 이상만 truncate) 수정·삭제는 다음 줄, 접두는 그대로", async () => {
+  renderDetailed();                              // 종단 배치 — 전 항목 수정·삭제 가능
+  const summary = await screen.findByText("scan · s1:team");    // (b)안: summarizeItem 출력 그대로
+  expect(summary.className).toMatch(/\bbreak-all\b/);
+  expect(summary.className).toMatch(/\bsm:truncate\b/);
+  expect(summary.className).not.toMatch(/(^| )truncate\b/);       // sm 미만에서 잘라 내지 않는다
+  const actions = screen.getByRole("button", { name: "항목 0 삭제" }).parentElement!;
+  expect(actions).toContainElement(screen.getByRole("button", { name: "항목 0 수정" }));
+  // sm 미만: 한 줄을 다 차지해 다음 줄로(요약 들여쓰기 ITEM_INDENT 에 맞춤), sm 이상: 종전처럼 같은 줄 끝
+  expect(actions.className).toMatch(/\bbasis-full\b/);
+  expect(actions.className).toMatch(/\bsm:basis-auto\b/);
+  expect(actions.className).toMatch(/(^| )ml-\[4\.75rem\]/);
+  expect(actions.className).toMatch(/\bsm:ml-0\b/);
+  const row = actions.parentElement!;
+  expect(row.className).toMatch(/\bflex-wrap\b/);
+  expect(screen.getByRole("button", { name: "항목 0 상세" }).parentElement).toBe(row);
+  // 편집 중엔 「수정」만 빠지고 「삭제」는 같은 묶음에 남는다
+  await userEvent.click(screen.getByRole("button", { name: "항목 0 수정" }));
+  expect(screen.queryByRole("button", { name: "항목 0 수정" })).toBeNull();
+  expect(screen.getByRole("button", { name: "항목 0 삭제" }).parentElement!.className).toMatch(/\bbasis-full\b/);
+});
+
+test("고칠 수 없는 항목 행엔 수정·삭제 묶음이 없다 — 빈 basis-full 줄로 행이 늘지 않는다", async () => {
+  renderAt("Running");                           // 항목 0 = Materialized(활성 배치 — 수정·삭제 없음)
+  const toggle = await screen.findByRole("button", { name: "항목 0 상세" });
+  await screen.findByText("Materialized");
+  const row = toggle.parentElement!;
+  expect(row.className).toMatch(/\bflex-wrap\b/);
+  expect(row.querySelector(".basis-full")).toBeNull();
+});
+
 test("펼침 패널: 섹션마다 구분선·여백 — 정보 덩어리가 뭉쳐 보이지 않는다", async () => {
   server.use(statsHandler("r1", { calls: 0 }));
   renderDetailed();

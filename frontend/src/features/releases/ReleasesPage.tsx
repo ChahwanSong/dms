@@ -221,7 +221,9 @@ export function ReleasesPage() {
             <tbody>
               {history.map((r) => (
                 <tr key={r.id} className="border-t border-black/5">
-                  <td className="py-2">{kstStampOrDash(r.applied_at)}</td>
+                  {/* 시각 칸은 nowrap(9fbef86 규약, 2026-12-10 dms-k8s 7434e1c5 #3 같은 부류 이식) -- 라이브 d210 390 에서
+                      「2026-12-10 / 05:37:06 KST」 2줄로 쪼개졌다. */}
+                  <td className="py-2 whitespace-nowrap">{kstStampOrDash(r.applied_at)}</td>
                   <td>{r.component}</td>
                   <td>{r.tag ?? "—"}</td>
                   <td><StatusPill state={r.state} variant={releasePillVariant(r.state)} /></td>

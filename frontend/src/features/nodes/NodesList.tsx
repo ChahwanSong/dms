@@ -159,7 +159,9 @@ function LastReport({ node, nowMs, compact }: { node: NodeInfo; nowMs: number; c
             : ` · 시각 차이 -${fmtDuration(-skew!)}(시계 또는 프로브 지연)`}</span>
         )}
       </div>
-      {!compact && <div className={`text-xs ${bad ? "" : "text-muted"}`}>{kstStamp(node.reported_at)}</div>}
+      {/* 시각 줄도 nowrap(2026-12-10 dms-k8s 7434e1c5 #3 이식) -- 노드 표 맨 끝 칸이라 좁은 창(390·768·1024)에서
+          「2026-12-10 07:10:04 KST」가 4줄로 쪼개졌다(라이브 d210 실측). */}
+      {!compact && <div className={`text-xs whitespace-nowrap ${bad ? "" : "text-muted"}`}>{kstStamp(node.reported_at)}</div>}
     </div>
   );
 }
@@ -473,7 +475,10 @@ export function NodesList() {
               const cpu = cpuLoadText(os);
               return (
                 <tr key={n.node_name} className={`border-t border-line ${n.fresh ? "" : "bg-badbg/40"}`}>
-                  <td className="py-2 font-medium">{n.node_name}</td>
+                  {/* 노드명·「상세」 버튼은 nowrap(9fbef86 규약, 2026-12-10 dms-k8s 7434e1c5 #3 이식) -- 창 폭 1240 미만에서 열이
+                      min-content 로 줄면 이름이 하이픈에서, 버튼은 음절마다 꺾였다(라이브 d210). 가로 넘침은 Table 래퍼
+                      (overflow-x-auto)가 맡는다. */}
+                  <td className="py-2 font-medium whitespace-nowrap">{n.node_name}</td>
                   {/* 리포트 지연 행만: 새 이름 힌트(서버 renamed_to) + 「기록 삭제」(2026-11-25 -- 이름이 바뀌었거나 클러스터에서 뺀 노드의
                       옛 행 정리). 정상 행은 지워도 다음 보고에 다시 생겨(서버 409 node_fresh) 버튼을 그리지 않는다. pr-3 = 옆
                       「배치 제외」 버튼과 간격. */}
@@ -502,7 +507,7 @@ export function NodesList() {
                   <td className="pr-6"><UsageBar pct={memoryPct(os)} /></td>
                   <td className="py-2">
                     <Dialog title={`${n.node_name} 상세`} size="xl"
-                            trigger={<Button variant="ghost">상세</Button>}>
+                            trigger={<Button variant="ghost" className="whitespace-nowrap">상세</Button>}>
                       <NodeDetail node={n} />
                     </Dialog>
                   </td>

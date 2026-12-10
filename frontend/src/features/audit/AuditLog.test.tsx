@@ -72,6 +72,22 @@ test("펼치기: 변경된 필드만 이전→이후로 보이고, 닫기·단�
   expect(screen.queryByText("storage_name")).not.toBeInTheDocument();
 });
 
+// 2026-12-10 dms-k8s 7434e1c5 #3 이식: 라이브 d210 390·768·900 에서 시각 칸이 4줄, 「펼치기」가 펼/치/기 3줄로 꺾여 행이 87px 로
+// 늘었다(50행 전부). jsdom 은 배치를 계산하지 않으므로 클래스만 고정한다 -- 한 줄인지는 e2e 03 의 375 점검이 잰다.
+test("시각 칸·「펼치기」(「닫기」) 버튼은 nowrap -- 좁은 창에서 음절마다 꺾이지 않는다", async () => {
+  server.use(http.get("/api/admin/audit-log", () => HttpResponse.json(ENTRIES)));
+  wrap();
+  const stamp = await screen.findByText("2026-08-19 09:00:00 KST");
+  expect(stamp.tagName).toBe("TD");
+  expect(stamp).toHaveClass("whitespace-nowrap");
+  expect(screen.getByText("2026-08-05 09:00:00 KST")).toHaveClass("whitespace-nowrap");
+  const toggles = screen.getAllByRole("button", { name: "펼치기" });
+  expect(toggles).toHaveLength(2);
+  for (const btn of toggles) expect(btn).toHaveClass("whitespace-nowrap");
+  await userEvent.click(toggles[0]);
+  expect(screen.getByRole("button", { name: "닫기" })).toHaveClass("whitespace-nowrap");
+});
+
 test("auditDiff: 생성(before null)은 새 값 전부, 동일 저장은 빈 배열, 스냅샷 없음은 null", () => {
   const base = { id: 1, mutation_class: "x", operation: "y", target_key: "z",
                  actor: "a", at: "t" };

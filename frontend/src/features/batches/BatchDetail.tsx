@@ -1213,7 +1213,12 @@ const BatchItemRow = memo(function BatchItemRow({
           구조로 막는다 — stopPropagation 불필요). 항목은 표(Table)가 아니라
           리스트 구조라(위 카드 주석 — d54 결정) e2e L2(td 안 flex/버튼
           불변식)는 애초에 안 문다 — 실측: td 없음. */}
-      <div className="flex items-center gap-3">
+      {/* 좁은 폭(sm 미만)에선 줄바꿈된다(2026-12-10 dms-k8s 73d29c1e 의 B75 손 이식 — 라이브 d210 390px 실측: 체크박스·행 버튼·
+          수정·삭제가 한 줄이라 요약 칸이 9.2px(내용 546px)만 남아 「s」 한 글자만 보였다). 수정·삭제는 다음 줄(요약 들여쓰기에
+          맞춤)로 내리고, 요약은 잘라 내지 않고 접어 보인다(절대경로는 title 뿐이라 터치 기기에선 볼 길이가 없다). sm 이상은 종전
+          한 줄 + truncate — 640~1240 에서 남는 말줄임은 이번 범위 밖이다. 연산 접두(「sync · 」)는 그대로 둔다(사용자 결정 (b)안 —
+          summarizeItem 은 재실행 미실행 목록도 같이 쓴다). */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         {/* 삭제 가능한 항목만 선택 가능(canEditItem 재사용 — 행 삭제 버튼과
             같은 게이트). disabled 로 끝내지 않고 title 로 이유를 남긴다. */}
         <input type="checkbox" aria-label={`항목 ${it.seq} 선택`}
@@ -1233,7 +1238,7 @@ const BatchItemRow = memo(function BatchItemRow({
               또렷하게), 크기만 한 단 올린다. */}
           {/* 절대경로는 title 로만 — 본문에 이어 붙이면 한 줄이 두 배로
               길어져 truncate 가 정작 대상 경로를 먹는다(좁은 자리 규칙). */}
-          <span className="min-w-0 flex-1 truncate font-mono text-sm"
+          <span className="min-w-0 flex-1 break-all font-mono text-sm sm:truncate"
                 title={absPath ?? undefined}>
             {summarizeItem(operation, it.payload)}
           </span>
@@ -1245,24 +1250,30 @@ const BatchItemRow = memo(function BatchItemRow({
             아래에 열려(펼침과 무관) 대상과 입력이 붙어 있다. 행별 aria-label
             은 삭제 버튼 관례 미러 — 행이 여럿이라 무접두 "수정"은 모호하다.
             노출 조건은 canEditItem 재사용(표시 게이트, 진짜 차단은 서버 409). */}
-        {selectable && !editing && (
-          <Button variant="ghost" aria-label={`항목 ${it.seq} 수정`}
-                  onClick={() => onStartEdit(it)}>수정</Button>
+        {/* 수정·삭제 묶음(2026-12-10 B75 이식): sm 미만에선 한 줄을 다 차지해 다음 줄로 내려간다(요약 들여쓰기에 맞춤 — 위 행
+            주석). 고칠 수 없는 행엔 묶음 자체를 그리지 않는다 — 빈 basis-full 줄이 행 높이를 늘리지 않게. */}
+        {selectable && (
+          <div className={`flex basis-full gap-2 ${ITEM_INDENT} sm:ml-0 sm:basis-auto`}>
+            {!editing && (
+              <Button variant="ghost" aria-label={`항목 ${it.seq} 수정`}
+                      onClick={() => onStartEdit(it)}>수정</Button>
+            )}
+            {/* 삭제는 펼치지 않아도 보이는 행 버튼(펼침 안에서 행으로 이동).
+                노출 조건은 기존 canEditItem 재사용(표시 게이트 — 진짜 차단은
+                서버 409). aria-label 로 행별 이름을 부여해 테스트·스크린리더가
+                어느 항목인지 안다.
+                다중 선택이 생긴 뒤에도 이 버튼을 남기는 이유: 한 건 지우기가
+                체크(1)→선택 삭제(2)→N개 삭제 확인(3) 세 클릭이 되는데, 행
+                버튼은 삭제(1)→삭제 확인(2) 두 클릭이다. 가장 흔한 조작이
+                느려지는 건 정리가 아니라 퇴보라 중복을 감수한다. */}
+            {armed
+              ? <Button aria-label={`항목 ${it.seq} 삭제 확인`}
+                        disabled={deletePending}
+                        onClick={() => onDelete(it.seq)}>삭제 확인</Button>
+              : <Button variant="ghost" aria-label={`항목 ${it.seq} 삭제`}
+                        onClick={() => onArm(it.seq)}>삭제</Button>}
+          </div>
         )}
-        {/* 삭제는 펼치지 않아도 보이는 행 버튼(펼침 안에서 행으로 이동).
-            노출 조건은 기존 canEditItem 재사용(표시 게이트 — 진짜 차단은
-            서버 409). aria-label 로 행별 이름을 부여해 테스트·스크린리더가
-            어느 항목인지 안다.
-            다중 선택이 생긴 뒤에도 이 버튼을 남기는 이유: 한 건 지우기가
-            체크(1)→선택 삭제(2)→N개 삭제 확인(3) 세 클릭이 되는데, 행
-            버튼은 삭제(1)→삭제 확인(2) 두 클릭이다. 가장 흔한 조작이
-            느려지는 건 정리가 아니라 퇴보라 중복을 감수한다. */}
-        {selectable && (armed
-          ? <Button aria-label={`항목 ${it.seq} 삭제 확인`}
-                    disabled={deletePending}
-                    onClick={() => onDelete(it.seq)}>삭제 확인</Button>
-          : <Button variant="ghost" aria-label={`항목 ${it.seq} 삭제`}
-                    onClick={() => onArm(it.seq)}>삭제</Button>)}
       </div>
       {/* 삭제 실패 사유는 시도한 행 밑에만 — variables(마지막 mutate 의
           seq)로 행을 특정한다(전 행에 도배하면 어느 삭제가 실패했는지

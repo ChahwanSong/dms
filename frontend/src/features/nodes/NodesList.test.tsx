@@ -335,6 +335,34 @@ test("cordon 된 노드를 다시 포함할 때는 uncordon 전까지 배치되�
   expect(await screen.findByRole("dialog", { name: "node-a 다시 포함" })).toHaveTextContent("uncordon 전까지는");
 });
 
+// ---- 2026-12-10 표 안 버튼·칸 nowrap(dms-k8s 7434e1c5 #3 이식) ----
+// 라이브 d210 실측: 창 폭 1240 미만(사이드바가 고정되는 768·1024 데스크톱 포함)·390 에서 노드 표가 열을 min-content 까지 줄여
+// 「배치 제외」가 배/치/제/외 4줄, 「상세」 2줄, 마지막 리포트 시각 4줄, 노드명이 하이픈에서 2줄로 꺾였다. 공용 Button 엔 nowrap 이
+// 없어 표 안 버튼마다 붙인다(9fbef86 규약). jsdom 은 배치를 계산하지 않으므로 클래스만 고정한다 -- 꺾이지 않는 것은 e2e 03 의
+// 375 점검(assertCellsOneLine·L4)이 잰다.
+test("표 안 버튼·노드명·마지막 리포트 시각은 nowrap -- 좁은 창에서 음절마다 세로로 꺾이지 않는다", async () => {
+  const mixed = [{ ...NODES[0], exclusion: { node_name: "node-a", reason: "점검", created_by: "ops",
+                                              created_at: "2026-10-02T00:00:00Z" } }, NODES[1]];
+  renderPlacement(mixed);
+  const nameA = await screen.findByText("node-a");
+  const rowA = nameA.closest("tr")!;
+  const rowB = screen.getByText("node-b").closest("tr")!;
+  // 노드명 칸(td) 자체
+  expect(nameA.tagName).toBe("TD");
+  expect(nameA).toHaveClass("whitespace-nowrap");
+  expect(screen.getByText("node-b")).toHaveClass("whitespace-nowrap");
+  // 배치 칸의 두 갈래(제외된 노드 = 다시 포함, 아닌 노드 = 배치 제외)
+  expect(within(rowA).getByRole("button", { name: "node-a 다시 포함" })).toHaveClass("whitespace-nowrap");
+  expect(within(rowB).getByRole("button", { name: "node-b 배치 제외" })).toHaveClass("whitespace-nowrap");
+  // 「상세」 대화상자 트리거
+  for (const row of [rowA, rowB]) {
+    expect(within(row).getByRole("button", { name: "상세" })).toHaveClass("whitespace-nowrap");
+  }
+  // 마지막 리포트 칸의 KST 시각 줄(경과 줄은 원래 nowrap)
+  expect(within(rowA).getByText("2026-08-06 09:00:00 KST")).toHaveClass("whitespace-nowrap");
+  expect(within(rowB).getByText("2026-08-05 09:00:00 KST")).toHaveClass("whitespace-nowrap");
+});
+
 
 // ---- 2026-10-16 사용자 보고 「대시보드의 cpu 사용량은 어떻게 집계하는거야? 코어수가 128이어도 200이 넘어가고」 ----
 // 예전 칸 "128코어 · 213.45" 는 load1 이 사용률처럼 읽혔다 -- 사용률(%)과 부하(load / 코어)를 나눠 이름 붙인다.

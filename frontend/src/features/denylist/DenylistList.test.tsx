@@ -64,6 +64,17 @@ test("releasing an entry issues DELETE for the right subject", async () => {
   expect(released).toBe(true);
 });
 
+// 2026-12-10 dms-k8s 7434e1c5 #3 같은 부류(이식): 표 안 버튼은 nowrap(9fbef86 규약) -- 대상·사유가 길어 열이 min-content 로
+// 줄면 「해제」가 음절마다 꺾일 자리다. jsdom 은 배치를 계산하지 않으므로 클래스만 고정한다(e2e 03 의 375 점검 L4 가 잰다).
+test("「해제」 버튼은 nowrap -- 좁은 창에서 음절마다 꺾이지 않는다", async () => {
+  server.use(http.get("/api/admin/identity-denylist", () => HttpResponse.json(ENTRIES)));
+  wrap();
+  await screen.findByText("alice");
+  const buttons = screen.getAllByRole("button", { name: "해제" });
+  expect(buttons).toHaveLength(2);
+  for (const btn of buttons) expect(btn).toHaveClass("whitespace-nowrap");
+});
+
 test("subject 의 # 는 인코딩되어 정확한 대상에 PUT 된다 -- fragment 절단 금지", async () => {
   // 미인코딩이면 fetch 가 "#1" 을 fragment 로 버려 ".../group/grp" 에 PUT 된다
   // (wrong-target). 공백·비ASCII 는 URL 파서가 자동 인코딩해 재료가 못 된다 --
