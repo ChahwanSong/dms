@@ -1,10 +1,10 @@
+import { useState } from "react";
 import { Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { AuthProvider } from "./AuthContext";
 import { AppShell } from "./AppShell";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { RequireRole } from "./RequireRole";
+import { RequireRole, SessionCheckFailed } from "./RequireRole";
 import { useMe } from "../features/auth/useAuth";
-import { Button } from "../components/ui/Button";
 import { ApiError } from "../lib/api";
 import { Login } from "../features/auth/Login";
 import { JobsList } from "../features/jobs/JobsList";
@@ -35,22 +35,35 @@ import { ReleasesPage } from "../features/releases/ReleasesPage";
 
 function Home() {
   const me = useMe();
-  if (me.isLoading) return <div className="p-6 text-muted">불러오는 중…</div>;
+  // 누른 「다시 시도」가 도는 동안 패널을 그대로 둔다(RequireRole 과 같은 패턴·같은 패널, 2026-12-10 T2 리뷰 -- 예전엔
+  // 「불러오는 중…」으로 바뀌며 버튼이 언마운트돼 포커스가 body 로 떨어졌다. useMe 재시도로 그 공백이 약 1.5초다).
+  const [retrying, setRetrying] = useState(false);
+  // isPending(RequireRole 과 같은 술어, 2026-12-10 dms-k8s 7434e1c5 #2 이식): useMe 의 5xx 재시도는 숨은 탭에서 일시정지한다
+  // (fetchStatus paused) -- 그때 isLoading 은 거짓이라 아래 「/jobs」로 빠져 관리자가 탭에 돌아와도 /admin/dashboard 가 아니라
+  // /jobs 에 남았다.
+  if (me.isPending && !retrying) return <div className="p-6 text-muted">불러오는 중…</div>;
   // §2.4-5: 일시 500/네트워크 오류를 /login 으로 흘려보내면 로그인된 관리자가 "세션
   // 만료"로 오독하고 재로그인한다 -- 리다이렉트 없이 오류 문구 + 재시도를 렌더한다.
   // 단 401(세션 없음)은 진짜 "로그인 필요"라 기존 리다이렉트에 맡긴다: 여기서
   // 오류 화면을 띄우면 문구가 거짓말이 될 뿐 아니라, dms:unauthorized -> me 무효화
   // -> 재조회 401 무한 루프가 된다(AuthContext 는 관찰자가 /login 이동으로
   // 언마운트되어야 루프가 끊긴다 -- AuthContext.tsx 주석 참고).
-  if (me.isError && !(me.error instanceof ApiError && me.error.status === 401)) {
+  // 세션 없음(401)은 /login 으로 바로(2026-12-10, dms-k8s 73d29c1e 이식 — 직전 데이터가 남아 있어도) -- /jobs 를 거치면
+  // RequireRole 이 state.from=/jobs 를 실어(로그인 뒤 복귀) 관리자가 로그인 뒤 대시보드가 아니라 /jobs 에 내렸다. from 없이 가면
+  // 로그인 뒤 「/」 → 역할별 첫 화면이다.
+  const unauthorized = me.isError && me.error instanceof ApiError && me.error.status === 401;
+  if (unauthorized) return <Navigate to="/login" replace />;
+  // 패널은 데이터가 없을 때만(RequireRole 과 같은 술어 — 2026-12-10 교차 리뷰): 확인된 세션의 재조회만 5xx 로 실패한 상태(status
+  // error + 직전 데이터)에서 브레드크럼 HOME 을 누르면 데이터를 두고도 패널을 그렸다. 데이터가 있으면 아래 역할 이동 — 도착한 화면은
+  // RequireRole 이 직전 데이터로 유지한다.
+  if ((me.isError || retrying) && me.data === undefined) {
     return (
-      <div className="p-6 space-y-3">
-        <p className="text-bad">세션 확인에 실패했습니다 — 서버 오류이거나 네트워크 문제일 수 있습니다</p>
-        <Button onClick={() => me.refetch()}>다시 시도</Button>
-      </div>
+      <SessionCheckFailed retrying={retrying} attempt={me.errorUpdateCount}
+                          onRetry={() => { setRetrying(true); void me.refetch().finally(() => setRetrying(false)); }} />
     );
   }
-  if (me.data?.role === "admin") return <Navigate to="/admin/dashboard" replace />;
+  if (me.data === undefined) return <Navigate to="/login" replace />;
+  if (me.data.role === "admin") return <Navigate to="/admin/dashboard" replace />;
   return <Navigate to="/jobs" replace />;
 }
 

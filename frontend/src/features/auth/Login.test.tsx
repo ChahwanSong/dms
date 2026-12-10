@@ -1,7 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useLocation, useNavigationType } from "react-router-dom";
 import { setupServer } from "msw/node";
 import { http, HttpResponse } from "msw";
 import { beforeAll, beforeEach, afterAll, afterEach, test, expect } from "vitest";
@@ -166,6 +166,63 @@ test("navigates to / on successful login", async () => {
   await userEvent.type(screen.getByLabelText("비밀번호"), "good");
   await userEvent.click(screen.getByRole("button", { name: "로그인" }));
   expect(await screen.findByRole("heading", { name: "홈" })).toBeInTheDocument();
+});
+
+// 로그인 뒤 복귀(2026-12-10, dms-k8s 73d29c1e 이식): RequireRole 이 401 로 보낼 때 실은 원래 주소(state.from)로 돌아간다 -- 예전엔
+// 늘 「/」라 딥링크를 잃었다. 봉인 전송(postWithSealedPassword)은 그대로다 -- 바뀐 것은 성공 뒤 이동뿐.
+function renderLoginWithState(state: unknown) {
+  const bodies: { password?: unknown; password_enc?: unknown }[] = [];
+  server.use(http.post("/api/auth/login", async ({ request }) => {
+    bodies.push(await request.json() as { password?: unknown; password_enc?: unknown });
+    return HttpResponse.json({ actor: "alice", role: "user" });
+  }));
+  // 마지막 이동의 종류(POP·PUSH·REPLACE) -- 성공 뒤 이동은 replace 여야 뒤로 가기가 로그인 화면으로 돌아오지 않는다.
+  const nav = { type: "" as string, loc: "" };
+  function NavSpy() {
+    const l = useLocation();
+    nav.type = useNavigationType();
+    nav.loc = l.pathname + l.search + l.hash;
+    return null;
+  }
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[{ pathname: "/login", state }]}>
+        <Routes>
+          <Route path="/login" element={<Login />} />
+          <Route path="/" element={<h1>홈</h1>} />
+          <Route path="/jobs/:id" element={<h1>요청 상세</h1>} />
+        </Routes>
+        <NavSpy />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  return { bodies, nav };
+}
+async function submitLogin() {
+  await userEvent.type(screen.getByLabelText("사용자명"), "alice");
+  await userEvent.type(screen.getByLabelText("비밀번호"), "good");
+  await userEvent.click(screen.getByRole("button", { name: "로그인" }));
+}
+
+test("로그인 성공 뒤 state.from(원래 열려던 내부 경로)으로 replace 이동한다 -- 봉인 전송은 그대로", async () => {
+  const { bodies, nav } = renderLoginWithState({ from: "/jobs/r-1?tab=log#out" });
+  await submitLogin();
+  expect(await screen.findByRole("heading", { name: "요청 상세" })).toBeInTheDocument();
+  expect(nav.loc).toBe("/jobs/r-1?tab=log#out");
+  // push 면 뒤로 가기가 로그인 폼(이미 로그인된)으로 돌아온다 -- RequireRole 도 replace 로 보냈다.
+  expect(nav.type).toBe("REPLACE");
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0].password).toBeUndefined();
+  expect(isSealed(bodies[0].password_enc)).toBe(true);
+});
+
+test("state.from 이 프로토콜 상대 주소면 「/」로 간다(앱 내부 경로만 -- 나머지 규칙은 navigation.test)", async () => {
+  const { nav } = renderLoginWithState({ from: "//evil.example/x" });
+  await submitLogin();
+  expect(await screen.findByRole("heading", { name: "홈" })).toBeInTheDocument();
+  expect(nav.loc).toBe("/");
+  expect(nav.type).toBe("REPLACE");
 });
 
 test("인증번호 안내의 도메인은 서버 설정을 따른다(하드코딩 아님) -- Knox 메일이면 개발용 코드 안내가 없다", async () => {

@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
+import { loginReturnPath } from "../../app/navigation";
 import { useLogin, useRequestCode, useSignup, usePasswordReset } from "./useAuth";
 import { useMailInfo } from "../mail/useMailSettings";
 import { portalTitle, usePortalDocumentTitle } from "../portal/usePortal";
@@ -103,6 +104,9 @@ export function Login() {
   const [notice, setNotice] = useState<string | null>(null);
   const login = useLogin();
   const nav = useNavigate();
+  // RequireRole 이 401 로 보낼 때 실은 원래 주소(state.from) -- 로그인 뒤 그 화면으로 돌아간다(2026-12-10, dms-k8s 73d29c1e
+  // 이식, 없거나 내부 경로가 아니면 「/」 → 역할별 첫 화면). 봉인 전송(useLogin → postWithSealedPassword)은 그대로다.
+  const location = useLocation();
   const subtitle = usePortalDocumentTitle();
   return (
     <div className="min-h-full grid place-items-center p-6">
@@ -137,7 +141,9 @@ export function Login() {
           {mode === "login" && (
             <form onSubmit={(e) => {
                     e.preventDefault();
-                    login.mutate({ username, password }, { onSuccess: () => nav("/") });
+                    // replace: 뒤로 가기가 로그인 화면으로 돌아오지 않게(RequireRole 도 replace 로 보냈다).
+                    login.mutate({ username, password },
+                                 { onSuccess: () => nav(loginReturnPath(location.state), { replace: true }) });
                   }}
                   className="space-y-3">
               <label className="block text-sm">사용자명
