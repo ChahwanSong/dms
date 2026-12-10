@@ -192,6 +192,15 @@ def test_read_summary_missing_is_none():
     assert a.read_summary(ref) is None
 
 
+def test_read_summary_deeply_nested_json_is_none():
+    # 2026-12-10(dms-k8s 579f0d55 이식): 상한(1 MiB) 안의 깊은 중첩은 json.loads 가 RecursionError -- 성공 분기(stepper)는 이
+    # 호출을 감싸지 않으니 새면 잡이 step_error 루프에 낀다. ssc 에선 잡 실행 신원이 쓸 수 있는 파일이다. 모름(None)으로 접는다.
+    deep = "[" * 200_000 + "]" * 200_000
+    a = _adapter(_FakeK8s(), summaries={"/cephfs/dms/artifacts/job123456789abc/execution/summary.json": deep})
+    ref = a.submit(_spec(phase="execution"))
+    assert a.read_summary(ref) is None
+
+
 def test_read_summary_reconstructs_from_labels():
     """컨트롤러 재시작 흉내: 새 어댑터 인스턴스(_summary_paths 빈 상태)가 같은 k8s의
     오브젝트 라벨(dms.io/job-id, dms.io/phase)에서 summary 경로를 재구성한다."""

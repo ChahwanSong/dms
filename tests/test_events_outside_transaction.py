@@ -6,10 +6,11 @@ ROLLBACK으로 격하 -> 진단 기록 하나가 상태 전이 전체를 조용�
 
 그래서 sqlite 위에서도 확인할 수 있는 것 -- "events INSERT가 열린
 `self._db.transaction()` 블록 밖에서 실행됐는가" -- 을 스파이로 관찰한다.
-다섯 지점(planner의 plan_error, stepper의 step_error/terminate_failed/
-summary_unreadable, data_jobs의 terminal_guard_skip) 전부를 각자의 실제 호출
-경로로 재현해서 검사한다.
+여섯 지점(planner의 plan_error, stepper의 step_error/terminate_failed/
+summary_unreadable/summary_unstorable(2026-12-10 dms-k8s 579f0d55 이식),
+data_jobs의 terminal_guard_skip) 전부를 각자의 실제 호출 경로로 재현해서 검사한다.
 """
+import json
 from contextlib import contextmanager
 
 import pytest
@@ -206,3 +207,23 @@ def test_summary_unreadable_event_is_recorded_outside_any_open_transaction(spy, 
     events = repos.observability.events_for_request(rid)
     assert len(events) == 1 and events[0]["event_type"] == "summary_unreadable"
     assert spy.violations == []
+
+
+class _SurrogateSummaryAdapter(StubExecutionAdapter):
+    def read_summary(self, ref: str):
+        return {"files": 1, "bytes": 1, "path": json.loads('"\\udcff"')}   # DB 에 못 쓰는 summary(stepper._summary_store_problem)
+
+
+def test_summary_unstorable_event_is_recorded_outside_any_open_transaction(spy, tmp_path):
+    repos = Repositories(spy)
+    rid, jid = _scan_job(repos)
+    settings = _StepperSettings()
+    settings.artifact_base_uri = f"file://{tmp_path}"
+    stepper = JobStepper(repos, _SurrogateSummaryAdapter(), settings=settings)
+    stepper.run_once()  # Pending -> Preflight
+    stepper.run_once()  # Preflight poll Succeeded -> Running (exec submit)
+    stepper.run_once()  # Running poll Succeeded, _read_summary 가 접는다 -> 「요약 없음」 확정
+
+    kinds = [e["event_type"] for e in repos.observability.events_for_request(rid)]
+    assert kinds == ["summary_unstorable", "summary_unreadable"], kinds
+    assert repos.data_jobs.get_job(jid)["state"] == "Succeeded" and spy.violations == []

@@ -287,6 +287,24 @@ def test_confirm_records_who_confirmed_what(client, db):
     assert json.loads(rows[0]["before_state"]) == {"status": "PreviewReady"}
 
 
+def test_human_confirm_with_a_preview_count_beyond_bigint_is_not_a_500(client, db):
+    # 2026-12-10(dms-k8s 579f0d55 이식 -- 사람 확인 쪽, batch_orchestrator.preview_files docstring): 상한이 없으면 4300 자리 files
+    # 둘의 합이 confirm 감사 행 dump_json 에서 ValueError 로 500 이었다. BIGINT 초과 = 모름(null≠0) -- 확인은 그대로 되고 아는
+    # 값만 더한다.
+    import json
+    _admin(client)
+    repos = client.app.state.repos
+    bid = _batch(repos, status="PreviewReady", n=3)
+    huge = int("9" * 4300)
+    for seq, files in ((0, huge), (1, huge), (2, 7)):
+        _confirmpending_child(repos, bid, seq, summary={"files": files, "bytes": None, "returncode": 0})
+    r = client.post(f"/api/admin/batches/{bid}:confirm", json={"preview_round": 0})
+    assert r.status_code == 200 and r.json() == {"status": "Running"}
+    after = json.loads(db.query("SELECT after_state FROM audit_log WHERE mutation_class = 'batch' "
+                                "AND operation = 'confirm' AND target_key = :b", {"b": bid})[0]["after_state"])
+    assert (after["files_total"], after["files_unknown"], after["files_by_tool"]) == (7, 2, {"dsync": 7})
+
+
 def test_confirm_route_returns_409_when_status_changes_after_read(client, db, monkeypatch):
     # 라우트의 사전 판정은 PreviewReady 를 읽었지만, 쓰는 순간엔 항목 추가로 Previewing 이 돼 있다 -- 원자 갱신이
     # 0 행이라 409, 배치는 Previewing 그대로, 감사 행 없음(사전 판정만 보고 쓰는 회귀를 잡는다).

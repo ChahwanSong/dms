@@ -47,11 +47,22 @@ class _PlanLost(Exception):
     """create_plan_and_job 의 조건부 Pending→Planned 가 졌다 -- 트랜잭션을 롤백시키려고 던진다(밖으로 새지 않는다)."""
 
 
+_COUNT_MAX = 2 ** 63 - 1    # files_count·bytes_count 는 BIGINT -- 러너 parsers._INT64_MAX·job_progress 의 정수 상한과 같은 값
+
+
 def _as_count(value) -> "int | None":
     # result_summary는 신뢰 경계 밖(runner 산출물)이다. bool은 int의 서브클래스라
     # 명시적으로 제외하고, 음수는 계수로서 의미가 없어 버린다 -- 잘못된 값이
-    # typed 컬럼으로 새면 SUM 집계 전체가 오염된다.
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    # typed 컬럼으로 새면 SUM 집계 전체가 오염된다. BIGINT 를 넘는 값(2026-12-10
+    # dms-k8s 579f0d55 이식)도 버린다: 쓰면 PG 22003·sqlite OverflowError 로
+    # set_artifact 가 종단 전이 **전**에 던져 잡이 stepper 의 step_error 루프에
+    # 낀다(재시도 상한 없음). 0 은 정상값이고 넘는 값은 모름이다(JSON 사본은 남는다).
+    # 러너는 sync·rm 수치는 int64 로 자르고(parsers._INT64_MAX) dscan files·bytes
+    # (parse_scan_counts 의 total_entries·_scan_total_bytes 의 히스토그램 합)는 자르지
+    # 않는다 -- 겉보기 크기가 큰 희소 파일이면 변조 없이도 넘을 수 있고, ssc 에선 그
+    # dscan-report.json 이 잡 실행 신원이 쓰는 phase 디렉터리 안에 있다.
+    # batch_orchestrator.preview_files(배치 확인 감사 행의 files 합)도 이 함수를 쓴다.
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > _COUNT_MAX:
         return None
     return value
 

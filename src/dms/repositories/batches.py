@@ -372,7 +372,13 @@ class BatchesRepository:
                             돌지 않는다: 새 항목만 있는 배치의 요약은 data_jobs 를 전혀 읽지 않는다(행마다 잡 서브쿼리 없음).
           ④ legacy 분모     근거가 NULL 이고 자식 잡이 있는 Failed 항목 수(EXISTS -- idx_data_jobs_request, 근거 NULL 조건이 앞이다).
                             옛 항목이 남은 배치에서만 돈다(dms-k8s PG 17 실측: 옛 항목 45000 이면 EXISTS 가 Hash Semi Join 으로
-                            data_jobs 를 통째로 훑었다 -- 첫 판은 이 모양을 **모든** 배치의 폴링마다 돌았다)
+                            data_jobs 를 통째로 훑었다 -- 첫 판은 이 모양을 **모든** 배치의 폴링마다 돌았다).
+                            **EXISTS 그대로 둔다**(2026-12-10 dms-k8s 실측 -- 일회용 PG 16·17, 5만 항목·옛 Failed 45000, data_jobs
+                            7만·31만·100만 행, DMS 세션과 같은 jit=off): 해시는 request_id 한 칸만 담아 좁고, 100만 행에선 플래너가
+                            Nested Loop Semi Join(idx_data_jobs_request Index Only Scan)으로 넘어간다(21~66ms). list_summaries 의
+                            스칼라 판정(`(SELECT 1 … LIMIT 1) IS NOT NULL`)으로 바꾸면 옛 항목마다 탐침이라 같은 세 규모에서
+                            72~122ms 로 늘 더 느렸다 -- 「⑤ 처럼」·「list_summaries 처럼」 바꾸지 마라(다른 질의다 -- 옛 ⑤ JOIN 의
+                            문제는 해시에 넓은 result_summary 를 담는 것이었다)
           ⑤ legacy 행       근거가 NULL 이고 요청이 있는 Failed 항목을 최신 seq 부터 FAILED_DETAIL_CAP 개로 자르고(PK (batch_id,
                             seq) 역순 + LIMIT), 그 항목들의 최신 잡(list_items_detail 과 같은 「최신 잡 하나」 -- created_at DESC,
                             job_id DESC; idx_data_jobs_request)의 result_summary·tool 을 읽는다. **조인하지 않고 스칼라 서브쿼리로만**
@@ -381,7 +387,14 @@ class BatchesRepository:
                             `JOIN data_jobs d ON d.job_id = (스칼라 서브쿼리)` 로 잇기)은 PG 플래너가 Hash Join 을 골라 data_jobs 를
                             **통째로** Seq Scan 해 해시를 만들었다 -- 잡 31만 행에서 157 ms·임시 파일 ~80 MB 를 폴링마다 썼고 비용이
                             배치가 아니라 시스템 전체 잡 수에 비례했다(「어느 쪽이든 안쪽 LIMIT 이 비용을 묶는다」는 Hash Join 에선
-                            거짓이다). 이 모양은 늘 상한 × 탐침 셋이다(sqlite 엔 LATERAL 이 없어 이렇게 쓴다). 요청은 있는데 잡이
+                            거짓이다). psycopg 자동 prepare(같은 문장 5회 실행 뒤 서버 prepare) 뒤 PG 가 고를 수 있는 generic
+                            plan(plan_cache_mode=auto)에서도 옛 JOIN 모양은 Hash Join 을 골랐다(2026-12-10 dms-k8s 검토 실측) --
+                            이 모양은 custom·generic plan 모두 같은 SubPlan 이다. 이 모양은
+                            늘 상한 × 탐침 셋이다(sqlite 엔 LATERAL 이 없어 이렇게 쓴다). 수치는 jit=off(db._SESSION_JIT_OFF_SQL)
+                            기준이다 -- 이 모양의 추정 비용(~1.25e5)이 jit_above_cost(1e5)를 넘어, URL 옵션으로 jit 를 켠 배포는
+                            폴링마다 LLVM 컴파일 ~7~8ms 가 더 붙는다(dms-k8s 실측: jit=off 에서 이 모양 PG17 44~47ms·PG16
+                            27~32ms, 옛 JOIN 이 Nested Loop 를 골랐을 때 23~34ms -- 조금 느린 값이 계획 고정의 값이다). 「JOIN
+                            하나로 줄인다」며 되돌리지 마라 -- tests/test_batch_reason_evidence.py 가 실행 SQL 모양을 고정한다. 요청은 있는데 잡이
                             없는 항목(드물다 -- jid NULL)은 빠진다: 잘린 범위에 있으면 그만큼 덜 읽는다 -- capped 는 「분모 ④ > 실제로
                             읽은 수」라 그대로 말한다. 업그레이드 뒤 옛 항목은 재실행·스케줄 회차가 돌면 줄어든다(Queued 로 되돌리는
                             경로가 근거를 지우고 다음 종단이 새로 쓴다).

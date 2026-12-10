@@ -64,6 +64,7 @@ from .domain import (DomainValidationError, TERMINAL_REQUEST_STATES, auto_confir
                      DataJobState, build_data_payload, resolve_priority, validate_batch_options)
 from .batch_cancel import record_item_terminal, sweep_cancelled
 from .privileged import privileged_admin_problem
+from .repositories.data_jobs import _as_count
 from .skip_preview import SKIP_PREVIEW_OFF, binding_problem, skip_preview_hold
 
 _ITEM_TERMINAL = {"Succeeded", "Failed", "Rejected", "Cancelled"}
@@ -109,8 +110,14 @@ def _preview_tool(item) -> "str | None":
 
 def preview_files(items) -> dict:
     """ConfirmPending 항목 preview_summary.files 의 합(아는 값만)과 모르는 항목 수 -- null≠0: 하나도 모르면 files_total 은
-    None 이고 0 은 정상값이다(rm 의 0 = 대상 경로 없음). DB 가 신뢰 경계라 bool·음수·비정수는 모름으로 센다(stepper 의
-    _as_count 와 같은 결). items = BatchesRepository.list_items_detail.
+    None 이고 0 은 정상값이다(rm 의 0 = 대상 경로 없음). DB 가 신뢰 경계라 bool·음수·비정수·BIGINT 초과는 모름으로 센다
+    (data_jobs._as_count 그 함수를 쓴다 -- 2026-12-10 dms-k8s 579f0d55 이식: 상한이 없으면 4300 자리 files 둘의 합(4301 자리)이
+    confirm 감사 행의 dump_json 에서 ValueError(int 문자열 변환 상한)를 내, 자동 확인은 orchestrator 틱마다 던져 run_once 가
+    배치별로 감싸지 않으니 그 뒤의 확인 대기(PreviewReady) 배치들(created_at 순 -- 활성 배치는 먼저 돈다)과 sweep_cancelled 가
+    그 틱에 돌지 않았고(미리보기 만료·배치 취소·자동 확인 끄기까지), 사람의 확인(routes_batches.confirm_batch)은 500 이었다. 러너의 미리보기 수는 모두 int64 로 잘리므로 항목 하나가 그 값을
+    넘는 길은 summary.json 변조뿐이다 -- ssc 에선 그 파일을 잡 실행 신원이 쓸 수 있고, 배치 자식은 보통 root 이며 자격을 잃은
+    요청자의 자식만 그 LDAP 신원으로 강등된다).
+    items = BatchesRepository.list_items_detail.
 
     files_by_tool(2026-10-27 d192): 같은 합을 도구별로 -- {도구: 그 도구 항목의 아는 files 합}. 미리보기 files 의 뜻이
     도구마다 달라(nsync = 변경 예정 동작 수(삭제·속성 포함), dsync = 소스 전체 항목 수(변경 수 아님), drm = 지울 대상)
@@ -126,8 +133,8 @@ def preview_files(items) -> dict:
     by_tool: dict = {}
     for it in pending:
         s = it.get("preview_summary")
-        v = s.get("files") if isinstance(s, dict) else None
-        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+        v = _as_count(s.get("files")) if isinstance(s, dict) else None
+        if v is not None:
             known.append(v)
             tool = _preview_tool(it)
             if tool is not None:

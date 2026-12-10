@@ -628,6 +628,50 @@ def test_legacy_items_take_the_capped_result_summary_path(db, monkeypatch):
     assert flat and not any("JOIN DATA_JOBS" in s for s in flat), flat
 
 
+def test_legacy_rows_read_the_newest_job_by_scalar_subqueries_never_a_join(db, monkeypatch):
+    # ⑤ 모양 고정(2026-12-10 dms-k8s 579f0d55 의 시험 이식, reason_overview docstring): 잘린 옛 항목의 최신 잡 id 는 LIMIT 서브쿼리
+    # x 의 목록 칸, summary·tool 은 그 id 의 PK 스칼라 탐침 둘이다. `JOIN data_jobs … ON d.job_id = (스칼라 서브쿼리)` 로 되돌리면 PG 가
+    # Hash Join 을 골라 data_jobs 전체를 넓은 result_summary 째 해시하고 temp 로 흘린다(ssc PG16 잡 31만 행 157ms·~80MB; generic
+    # plan 에서도). ④ 분모는 EXISTS 그대로다(스칼라 판정은 옛 항목마다 탐침이라 PG 16·17 실측에서 늘 더 느렸다).
+    repos = Repositories(db)
+    bid = _batch(repos, 2)
+    for seq in range(2):
+        _failed_item(repos, bid, seq, summary=R5)
+    db.execute("UPDATE batch_items SET failure_evidence = NULL WHERE batch_id = :b", {"b": bid})
+    spy = _Spy(db, monkeypatch)
+    d = repos.batches.reason_overview(bid)["failed_detail"]
+    assert (d["legacy_total"], d["legacy_scanned"], d["errnos"]) == (2, 2, {"5": 2})
+    # 서로 다른 문장만(순서 유지) -- query_one 은 안에서 query 를 불러 _Spy 에 같은 문장이 두 번 잡힌다
+    reads = list(dict.fromkeys(" ".join(s.split()) for s in spy.sql if "data_jobs" in s))
+    assert len(reads) == 2, reads                                                        # ④ 분모 + ⑤ 행, 그 밖엔 없다
+    denominator, rows = reads
+    assert "AND EXISTS (SELECT 1 FROM data_jobs d WHERE d.request_id = bi.request_id)" in denominator
+    assert "JOIN" not in rows.upper(), rows
+    assert "ORDER BY d2.created_at DESC, d2.job_id DESC LIMIT 1) AS jid" in rows          # 최신 잡 id = 목록 칸
+    assert "ORDER BY bi.seq DESC LIMIT :cap) x WHERE x.jid IS NOT NULL" in rows            # 자른 뒤에만 잡을 읽는다
+    assert rows.count("FROM data_jobs d WHERE d.job_id = x.jid") == 2                      # summary·tool = PK 탐침 둘
+
+
+def test_a_legacy_item_with_a_request_but_no_job_is_in_neither_count(db, monkeypatch):
+    # 요청은 있는데 잡이 없는 옛 항목(드물다)을 **최신** 자리에(2026-12-10 dms-k8s 579f0d55 의 시험 이식 -- 위
+    # test_legacy_item_with_a_request_but_no_job_is_outside_the_denominator 는 잡 없는 항목을 오래된 seq 0 에 두고 분모만 본다):
+    # ④ 분모(EXISTS)에도 ⑤ 행(jid NULL -- 빠진다)에도 없다. 그 항목이 상한 안 최신 자리를 차지하면 그만큼 덜 읽고, capped 가
+    # 「분모 > 읽은 수」로 그대로 말한다(지어낸 「모름」 행이 없다) -- reason_overview ⑤ docstring 「잘린 범위에 있으면 그만큼 덜 읽는다」.
+    repos = Repositories(db)
+    monkeypatch.setattr(batch_reasons, "FAILED_DETAIL_CAP", 1)
+    bid = _batch(repos, 2)
+    _failed_item(repos, bid, 0, summary=W28)
+    rid = _child(repos, bid, 1, job=False)
+    assert record_item_terminal(repos, bid, 1, rid, RequestState.FAILED.value, reason_code="x")
+    db.execute("UPDATE batch_items SET failure_evidence = NULL WHERE batch_id = :b", {"b": bid})   # 둘 다 옛 항목으로
+    d = repos.batches.reason_overview(bid)["failed_detail"]
+    assert (d["jobs_total"], d["jobs_scanned"], d["jobs_read"]) == (1, 0, 0)
+    assert (d["legacy_total"], d["legacy_scanned"], d["capped"], d["errnos"]) == (1, 0, True, {})
+    monkeypatch.setattr(batch_reasons, "FAILED_DETAIL_CAP", 2)                           # 상한이 넉넉하면 잡 있는 #0 을 읽는다
+    d = repos.batches.reason_overview(bid)["failed_detail"]
+    assert (d["legacy_total"], d["legacy_scanned"], d["capped"], d["errnos"]) == (1, 1, False, {"28": 1})
+
+
 def test_legacy_item_with_a_request_but_no_job_is_outside_the_denominator(db):
     # ④ 분모는 「근거 NULL 이고 자식 **잡**이 있는」 Failed 항목이다(요청만 있는 것이 아니다 -- 계획 전에 실패한 자식): 요청만 보고
     # 세면 ⑤ 가 잇지 못하는 그 항목만큼 legacy_scanned 보다 커져, 아무것도 건너뛰지 않았는데 capped(「옛 항목 일부만 읽음」)가 선다.

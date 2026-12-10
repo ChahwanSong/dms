@@ -87,6 +87,61 @@ _EVENT_THROTTLE_SECONDS = 600
 _throttle_marks: dict = {}         # key -> 마지막으로 기록한 monotonic
 
 
+# summary 의 dict·list 중첩 상한(2026-12-10 dms-k8s 579f0d55 이식) -- 러너 summary 는 3단(summary → failure_samples → 표본)이다.
+# 포탈 API 의 jsonable_encoder 는 재귀라 재귀 한도(~1000단) 근처면 RecursionError(500)다 -- 32 는 그보다 한참 얕은 방어값이다
+# (json.loads·dump_json 의 깊이 한도는 파이썬 버전마다 다르다 -- 이미지 3.11 은 비슷한 ~1000, venv 3.12 는 ~1만).
+_SUMMARY_MAX_DEPTH = 32
+
+
+def _summary_too_deep(summary) -> bool:
+    """dict·list 중첩이 _SUMMARY_MAX_DEPTH 를 넘는가 -- 스택으로 센다(검사 자체가 재귀 한도에 걸리지 않게)."""
+    stack = [(summary, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            children = node.values()
+        elif isinstance(node, (list, tuple)):
+            children = node
+        else:
+            continue
+        if depth > _SUMMARY_MAX_DEPTH:
+            return True
+        stack.extend((child, depth + 1) for child in children)
+    return False
+
+
+def _summary_store_problem(summary) -> "str | None":
+    """summary 를 DB 에 쓰고 포탈이 보여 줄 수 있는가(2026-12-10 dms-k8s 579f0d55 이식) -- 못 하면 문제 이름(예외 클래스 이름·
+    "TooDeep"), 되면 None.
+
+    신뢰(ssc 사실): summary.json 은 잡 실행 신원이 쓸 수 있는 파일이다 -- 러너가 도구를 그 신원으로 돌리려고 phase 디렉터리를
+    넘기고(dms_job_runner.runner 6b `chown -R uid:gid`), 컨트롤러 리더도 소유자 uid ∈ {0, 잡 실행 uid}를 받는다
+    (wiring.build_summary_reader → artifact_files.inode_allowed; 위협 모델은 artifact_files 모듈 docstring,
+    execution_manifests.summary_failure_reason 의 「신뢰(ssc 사실)」, job_progress 의 progress.json 과 같다). 실행 신원으로 그 경로에
+    닿는 손은 바꿀 수 있다 -- 부모 디렉터리 잠금(deploy/README.md §2b-3 의 750·700, 테스트베드는 770)은 배포 규칙이라 코드는 믿지
+    않는다. 같은 디렉터리의 dscan-report.json 도 도구가 그 신원으로 쓰고 러너가 그 값을 summary 에 옮긴다(dscan files·bytes 는
+    int64 로 자르지 않는다 -- 겉보기 크기가 큰 희소 파일이면 변조 없이도 2**63 을 넘을 수 있다; data_jobs._as_count 가 거른다).
+
+    무엇을 거르나: 쓰는 쪽(data_jobs set_artifact·set_preview, requests.finalize_from_job)은 모두 db.dump_json(ensure_ascii=False)
+    글자를 DB 드라이버에 넘긴다. 파일 바이트는 엄격 UTF-8 이어도(artifact_files.read_contained_text) JSON 의 `\\udcff` 같은
+    짝 없는 서로게이트 이스케이프는 json.loads 가 그대로 str 에 담고, 드라이버의 UTF-8 인코딩에서 UnicodeEncodeError 가
+    난다 -- 종단 전이 **전**이라 잡이 run_once 의 step_error 루프에 매 스윕 낀다(재시도 상한 없음). NaN·Infinity(json.loads 가
+    받는 `NaN`·`1e999`)와 깊은 중첩은 DB(TEXT 칸)엔 들어가지만 포탈 API(Starlette JSONResponse 의 allow_nan=False·재귀
+    jsonable_encoder)가 응답을 못 만들어 500 이다 -- result_summary·preview_summary 를 싣는 응답(그 요청의 잡 목록
+    GET /api/user/requests/{id}/jobs, 배치 상세 항목 GET /api/admin/batches/{id})을 그 요청자와 그 화면을 연 관리자가 못 본다.
+    같이 거른다. 정수 크기(BIGINT 컬럼)는 여기서 보지 않는다 -- 그건 data_jobs._as_count 의 상한이 거른다(JSON 사본은 쓸 수
+    있고 보여 줄 수 있다)."""
+    if summary is None:
+        return None
+    if _summary_too_deep(summary):
+        return "TooDeep"
+    try:
+        json.dumps(summary, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")   # db.dump_json + allow_nan=False
+    except (UnicodeEncodeError, ValueError, TypeError, RecursionError) as exc:
+        return type(exc).__name__
+    return None
+
+
 def _summary_fingerprint(summary):
     if not summary:
         return None
@@ -1043,7 +1098,7 @@ class JobStepper:
         bytes_count 로 승격하고(True), **미리보기** 실패·시간초과는 False 로 summary 만 남긴다 -- 미리보기 files 는 할
         예정인 수라 승격하면 지표에 안 한 일이 섞인다(data_jobs.set_artifact)."""
         try:
-            summary = self._exec.read_summary(ref)
+            summary = self._read_summary(job, ref)
         except Exception:
             summary = None
         if summary is not None:
@@ -1052,8 +1107,26 @@ class JobStepper:
                 artifact_uri=f"{self._artifact_base()}/{job['job_id']}",
                 result_summary=summary, promote_counts=promote_counts)
         # 읽은 summary 를 돌려준다(2026-12-09 -- _run_failure_reason 의 사유 폴백이 read_summary 를 두 번 하지 않게: 두 번 읽으면
-        # 카드에 남긴 summary 와 사유의 근거가 어긋날 수 있다).
+        # 카드에 남긴 summary 와 사유의 근거가 어긋날 수 있다). 쓸 수 없어 접힌 summary 는 None 이라 폴백 근거도 없다(넘어온 사유).
         return summary
+
+    def _read_summary(self, job, ref):
+        """어댑터의 summary 읽기 + DB 에 쓰고 포탈이 그릴 수 있는지 검사(2026-12-10 dms-k8s 579f0d55 이식 -- 실행 성공·미리보기
+        성공·실패 보강 세 자리가 모두 이것을 부른다). 어댑터 예외는 그대로 올라간다(호출자마다 지금의 처리 -- 실패 보강은
+        None 으로 접는다). 쓸 수 없는 summary(_summary_store_problem -- ssc 에선 잡 실행 신원이 쓸 수 있는 파일이다)는
+        None(모름)으로 접고 summary_unstorable 경고를 남긴다: 그대로 넘기면 set_artifact·set_preview·finalize_from_job 이 종단
+        전이 **전**에 던져 잡이 step_error 루프에 낀다. None 의 뜻은 자리마다 지금의 「summary 없음」이다 -- 실행 성공 =
+        summary_unavailable(base 가 안 보이면 _defer_summary 의 유한 지연), 미리보기 성공 = empty_preview 거부, 실패 = summary 를
+        쓰지 않고 summary 사유 폴백도 없다(마커가 있으면 마커, 없으면 넘어온 사유). 이벤트는 트랜잭션 밖이다(stepper 는
+        db.transaction() 을 열지 않는다)."""
+        summary = self._exec.read_summary(ref)
+        problem = _summary_store_problem(summary)
+        if problem is None:
+            return summary
+        self._repos.observability.record_event(
+            component="stepper", severity="warning", event_type="summary_unstorable",
+            payload={"ref": ref, "error": problem}, request_id=job.get("request_id"))
+        return None
 
     def _job_gone(self, job_id) -> bool:
         """잡 행이 없는가(요청 삭제). 조회 실패는 False(모름 -- 지금처럼 request_id 를 단 채 남긴다)."""
@@ -1438,7 +1511,7 @@ class JobStepper:
         if status in (ExecStatus.PENDING, ExecStatus.RUNNING):
             return job["state"]
         if status == ExecStatus.SUCCEEDED:
-            summary = self._exec.read_summary(ref)
+            summary = self._read_summary(job, ref)
             if summary is None and self._defer_summary(job, ref):
                 # 이번 틱은 확정하지 않는다(다음 틱이 다시 읽는다 -- _defer_summary). 큐 뒤로 민다(D2 보류와 같은 touch):
                 # claim_steppable 이 updated_at 순 10건이라, 미루는 잡이 앞자리를 차지하면 새 제출·다른 완료 잡이 상한(20분)
@@ -1548,7 +1621,7 @@ class JobStepper:
         if status in (ExecStatus.PENDING, ExecStatus.RUNNING):
             return "PreviewRunning"
         if status == ExecStatus.SUCCEEDED:
-            summary = self._exec.read_summary(ref)
+            summary = self._read_summary(job, ref)
             fingerprint = _summary_fingerprint(summary)
             if fingerprint is None:
                 self._finalize(job, DataJobState.REJECTED, reason_code="empty_preview")
