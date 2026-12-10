@@ -568,7 +568,8 @@ CHANGELOG 「배치 사유 분석·실패 사유 요약 — …」. 원래 사�
 ### 7434e1c5 나머지 넷 + 로그인 복귀·B75 후속 — 2026-12-10 (dms-k8s 7434e1c5 #1·#2·#3·#5 + 73d29c1e 일부 이식)
 
 CHANGELOG 「7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄바꿈」. 사용자 결정 「권고대로. #2 도 수행.」. 지금 동작은 `api/app._SpaFallbackRoute` docstring·
-`stepper.PREFLIGHT_DEADLINE_SECONDS` 주석·`frontend/src/app/RequireRole.tsx`·`useAuth.meRetry`·`AuthContext.tsx`·`navigation.loginReturnPath`. 아래는 남은 것.
+`stepper.PREFLIGHT_DEADLINE_SECONDS` 주석·`frontend/src/app/RequireRole.tsx`·`useAuth.meRetry`·`AuthContext.tsx`·`navigation.loginReturnPath`. **d211 출하·실증
+완료**(2026-12-10 — CHANGELOG 의 라이브 실증 줄). 아래는 남은 것.
 
 - 📝 **점검 파드의 waiting_reason 이 박제되지 않는다**(#5 후속): `read_log` 의 pod/pods 경로는 늘 `waiting_reason=None` 이고(vcjob 경로만 pod brief 의
   값을 돌려준다), 박제(`stepper` 의 `for pod, log, _wr in raw` → `_diag_entry`)는 어느 쪽이든 버린다 —
