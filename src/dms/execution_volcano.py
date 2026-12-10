@@ -624,7 +624,9 @@ class VolcanoExecutionAdapter:
             return None
         try:
             return json.loads(text)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
+            # RecursionError(2026-12-10): 상한(1 MiB) 안의 깊은 중첩 JSON("[" * 20만)은 json.loads 가 RecursionError 를 낸다 -- 성공
+            # 분기(stepper._poll_execution·_poll_preview)는 이 호출을 감싸지 않아 새면 잡이 step_error 루프에 낀다. 모름(None)이다.
             return None
 
     def _reconstruct_summary_path(self, ref):

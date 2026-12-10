@@ -327,19 +327,35 @@ class BatchesRepository:
           ④ legacy 분모     근거가 NULL 이고 자식 잡이 있는 Failed 항목 수(EXISTS, 근거 NULL 조건이 앞이다). 같은 실측에서 옛 항목이
                             45000 이면 PG 가 EXISTS 를 Parallel Hash Semi Join 으로 풀어 data_jobs 를 통째로 훑는다(55ms -- 예전
                             코드는 이 모양을 **모든** 배치의 폴링마다 돌았다). 옛 항목이 남은 배치에서만 돈다 -- 같은 배치가 전부 옛
-                            항목이면 reason_overview 208ms(⑤ 38ms 포함)
+                            항목이면 reason_overview 208ms(2026-12-09 실측 -- 그때의 옛 JOIN 모양 ⑤ 38ms 포함; 지금 ⑤ 의 수치는 아래 ⑤).
+                            **EXISTS 그대로 둔다**(2026-12-10 실측 -- 일회용 PG 16·17, 5만 항목·옛 Failed 45000, data_jobs 7만·31만·
+                            100만 행, DMS 세션과 같은 jit=off): 해시는 request_id 한 칸만 담아 좁고, 플래너가 100만 행에서 Nested Loop
+                            Semi Join(idx_data_jobs_request Index Only Scan)으로 넘어간다(21~66ms). list_summaries 의 스칼라 판정
+                            (`(SELECT 1 … LIMIT 1) IS NOT NULL`)으로 바꾸면 옛 항목마다 탐침이라 같은 세 규모에서 72~122ms 로 늘 더
+                            느렸다 -- 「⑤ 처럼」 바꾸지 마라(옛 ⑤ 의 JOIN 은 해시에 넓은 result_summary 를 담는 것이 문제였다)
           ⑤ legacy 행       근거가 NULL 이고 요청이 있는 Failed 항목을 최신 seq 부터 FAILED_DETAIL_CAP 개 **먼저** 자르고(PK (batch_id,
-                            seq) 역순 -- 안쪽 LIMIT), 그 항목들의 최신 잡(list_items_detail 과 같은 「최신 잡 하나」 -- created_at DESC,
-                            job_id DESC)의 result_summary·tool 을 잇는다. 자르기 전에 잇으면 PostgreSQL 이 실패 항목 전부(최대 50000)의
-                            잡 서브쿼리를 돈 뒤에야 정렬·LIMIT 한다(PG 17 EXPLAIN 실측 -- 10초 폴링마다). 최신 잡 id 는 스칼라
-                            서브쿼리로 고르고 그 id 로 data_jobs 를 잇는다(sqlite 엔 LATERAL 이 없다 -- 열마다 따로 서브쿼리를 쓰지
-                            않으려는 모양). 실제 조인 방식은 PG 플래너가 고른다(PG 16 EXPLAIN ANALYZE 실측, 2026-12-09 리뷰): data_jobs 가
-                            크면(35만 행) data_jobs_pkey Nested Loop -- SubPlan 5000번, 27ms. 작으면(6.7만 행) Hash Join -- data_jobs 를
-                            통째로 Seq Scan 하고(summary 폭 때문에 work_mem 을 넘겨 temp 로 흘린다) SubPlan 은 바깥 행마다 두 번
-                            (loops 10000), 60ms. 「늘 PK 탐침」이라고 가정하지 마라 -- 어느 쪽이든 안쪽 LIMIT 이 바깥 행을 상한 개로
-                            묶어 비용이 그 안에 머문다. 요청은 있는데 잡이 없는 항목(드물다)이 잘린 범위에 있으면 그만큼 덜 읽는다 --
-                            capped 는 「분모 ④ > 실제로 읽은 수」라 그대로 말한다. 업그레이드 뒤 옛 항목은 재실행·회차가 돌면 줄어든다
-                            (Queued 로 되돌리는 경로가 근거를 지우고 다음 종단이 새로 쓴다).
+                            seq) 역순 -- 안쪽 LIMIT. 자르기 전에 잡을 읽으면 PostgreSQL 이 실패 항목 전부(최대 50000)의 잡 서브쿼리를
+                            돈 뒤에야 정렬·LIMIT 한다 -- PG 17 EXPLAIN 실측, 10초 폴링마다), 그 항목들의 최신 잡(list_items_detail 과
+                            같은 「최신 잡 하나」 -- created_at DESC, job_id DESC; idx_data_jobs_request)의 result_summary·tool 을
+                            **조인하지 않고 스칼라 서브쿼리로만** 읽는다(2026-12-10 -- dms-ssc 이식판 d5d316c3 과 같은 모양): 최신 잡
+                            id 는 LIMIT 서브쿼리 x 의 목록 칸이고(잘린 행만 계산 -- LIMIT 이 x 를 끌어올리지 못하게 막는다),
+                            summary·tool 은 그 id 의 PK 탐침 둘이다. PG 는 목록 칸의 스칼라 서브쿼리를 조인으로 바꾸지 않으니 계획이
+                            늘 「상한 × 탐침 셋」이다. 예전 모양(잘린 항목을 `JOIN data_jobs d ON d.job_id = (스칼라 서브쿼리)` 로
+                            잇기)은 플래너가 Hash Join 을 고르면 data_jobs 를 **통째로** Seq Scan 해 넓은 result_summary 째 해시를
+                            만들고 temp 로 흘렸다 -- 비용이 배치가 아니라 시스템 전체 잡 수·summary 폭에 비례했다(「어느 쪽이든 안쪽
+                            LIMIT 이 바깥 행을 묶어 비용이 그 안에 머문다」던 옛 설명은 Hash Join 에선 거짓이었다). 그 해시는 잡이
+                            적을 때도 잘못 골랐다: dms-ssc PG16 실데이터 잡 31만 행 157ms·temp ~80MB, 위 ④ 의 일회용 PG 16·17
+                            (jit=off) 7만 행 86~98ms·temp 43MB(같은 자리 Nested Loop 면 ~25ms -- 오추정). psycopg 가 같은 문장의
+                            5번째 실행부터 쓰는 generic plan 에서도 옛 모양은 Hash Join 을 골랐다(2026-12-10 검토 실측). 이 모양은
+                            custom·generic plan 모두 같은 SubPlan 이고 같은 실측의 세 규모 모두 PG17 44~47ms·PG16 27~32ms·temp
+                            없음이다(Nested Loop 가 잡혔을 때의 옛 모양 23~34ms 보다 조금 느린 값이 계획 고정의 값이다). 수치는
+                            jit=off(db._SESSION_JIT_OFF_SQL) 기준이다 -- 이 모양의 추정 비용(~1.25e5)이 jit_above_cost(1e5)를 넘어,
+                            URL 옵션으로 jit 를 켠 배포는 폴링마다 LLVM 컴파일 ~7~8ms 가 더 붙는다(옛 모양은 문턱 아래였다).
+                            「JOIN 하나로 줄인다」며 되돌리지 마라 -- tests/test_batch_reason_evidence.py 가 모양을 고정한다. sqlite 엔
+                            LATERAL 이 없어 이렇게 쓴다. 요청은 있는데 잡이 없는 항목(드물다 -- jid NULL)은 빠진다(예전 JOIN 과
+                            같다): 잘린 범위에 있으면 그만큼 덜 읽는다 -- capped 는 「분모 ④ > 실제로 읽은 수」라 그대로 말한다.
+                            업그레이드 뒤 옛 항목은 재실행·회차가 돌면 줄어든다(Queued 로 되돌리는 경로가 근거를 지우고 다음 종단이
+                            새로 쓴다).
         한 트랜잭션으로 묶지 않는다(읽기 전용 폴링 -- 진행 중 배치는 질의 사이에 수가 한 틱 움직일 수 있고 다음 폴링이 맞춘다).
         응답에 경로 문자열은 없다(payload·failure_samples[].path 를 읽지 않는다 -- 근거에도 경로가 없다)."""
         counts = self._db.query(
@@ -366,15 +382,19 @@ class BatchesRepository:
                       AND EXISTS (SELECT 1 FROM data_jobs d WHERE d.request_id = bi.request_id)""", {"b": batch_id})
             legacy_total = 0 if total is None else int(total["n"])
             rows = self._db.query(
-                """SELECT bi.seq, d.result_summary, d.tool
-                     FROM (SELECT seq, request_id FROM batch_items
-                            WHERE batch_id = :b AND status = 'Failed' AND failure_evidence IS NULL
-                              AND request_id IS NOT NULL
-                            ORDER BY seq DESC LIMIT :cap) bi
-                     JOIN data_jobs d ON d.job_id = (SELECT d2.job_id FROM data_jobs d2
-                                                      WHERE d2.request_id = bi.request_id
-                                                      ORDER BY d2.created_at DESC, d2.job_id DESC LIMIT 1)
-                    ORDER BY bi.seq DESC""", {"b": batch_id, "cap": batch_reasons.FAILED_DETAIL_CAP})
+                """SELECT x.seq,
+                          (SELECT d.result_summary FROM data_jobs d WHERE d.job_id = x.jid) AS result_summary,
+                          (SELECT d.tool FROM data_jobs d WHERE d.job_id = x.jid) AS tool
+                     FROM (SELECT bi.seq,
+                                  (SELECT d2.job_id FROM data_jobs d2
+                                    WHERE d2.request_id = bi.request_id
+                                    ORDER BY d2.created_at DESC, d2.job_id DESC LIMIT 1) AS jid
+                             FROM batch_items bi
+                            WHERE bi.batch_id = :b AND bi.status = 'Failed' AND bi.failure_evidence IS NULL
+                              AND bi.request_id IS NOT NULL
+                            ORDER BY bi.seq DESC LIMIT :cap) x
+                    WHERE x.jid IS NOT NULL
+                    ORDER BY x.seq DESC""", {"b": batch_id, "cap": batch_reasons.FAILED_DETAIL_CAP})
         out["failed_detail"] = batch_reasons.failed_detail(
             rows, legacy_total=legacy_total, evidence_rows=[r for r in evidence if r["failure_evidence"] is not None])
         return out

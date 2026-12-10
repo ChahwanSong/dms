@@ -919,11 +919,16 @@ def summary_failure_reason(summary, *, phase):
     단계가 맞다(preview = dryrun is True 이고 tool_aborted 또는 미리보기 전용 사유 / execution = dryrun is False 이고 미리보기 전용
     사유가 아님). 봉쇄·워커 준비 사유(EXECUTION_REASONS 의 나머지)는 받지 않는다 -- 도구 전 거부라 summary 에 reason 이 없고 마커로만
     온다. 신뢰: summary 는 launcher(root)가 root 전용 artifact base 에 도구 종료 **뒤** 덮어쓰고, 미리보기 지문·컨펌 게이트가 이미 이
-    파일을 믿는다 -- 화이트리스트 폴백이 여는 새 공격면은 없다(최악이 화이트리스트 안의 사유 문구)."""
+    파일을 믿는다 -- 화이트리스트 폴백이 여는 새 공격면은 없다(최악이 화이트리스트 안의 사유 문구).
+
+    모양이 틀린 값에 던지지 않는다(2026-12-10 -- dms-ssc 이식 검토가 찾았다): returncode 는 int 일 때만 집합과 대조한다. list·dict 는
+    해시가 안 돼 `in` 이 TypeError 를 내고, 호출자(stepper._run_failure_reason -- 실행·미리보기 실패 종단 직전)는 감싸지 않으므로
+    그 잡이 종단하지 못한 채 run_once 의 step_error 루프에 매 스윕 낀다(summary.json 이 그대로인 한). 1.0 같은 float 은 러너가 쓰지
+    않는 모양이라 같이 거른다(예전엔 해시가 1 과 같아 통과했다). 모양이 틀린 summary 는 None(폴백 없음 -- 마커나 넘어온 사유)이다."""
     if not isinstance(summary, dict) or summary.get("detail_version") != 2:
         return None
     rc = summary.get("returncode")
-    if isinstance(rc, bool) or rc not in TOOL_EXIT_CODES:
+    if isinstance(rc, bool) or not isinstance(rc, int) or rc not in TOOL_EXIT_CODES:
         return None
     reason = summary.get("reason")
     if not isinstance(reason, str) or reason not in TOOL_FAILURE_REASONS:

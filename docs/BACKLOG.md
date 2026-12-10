@@ -1084,6 +1084,11 @@ testbed 저장소. 2026-11-06 신규 테스트베드 항목(9·10·12·13 워커
   `claim_row_unreadable` 로 보고; fail-closed 종단은 후속 절 「stepper claim 순환 후속 — 2026-12-07」의 「수화 불가 행의 종단 처리」). 원 기록: (같은 발견) — steppable 행의 `phase_refs`·`worker_pool`·`options` 가 깨진 JSON 이면
   `claim_steppable` 안의 `_hydrate` 가 예외를 올려 매 틱 모든 잡이 멈춘다. 처방: 행 단위 격리(그 행만 이벤트를 남기고 건너뛰거나 fail-closed
   종단 — DB 가 신뢰 경계).
+- 🔧 **배치 하나의 예외가 orchestrator 틱 전체를 멈춘다**(2026-12-10 검토로 발견, 기존 구조) — `BatchOrchestrator.run_once` 는
+  `for batch in list_active() + list_awaiting_confirm(): self._drive(batch)` 를 배치별로 감싸지 않아, 한 배치의 `_drive` 가 던지면 뒤(created_at)의
+  배치들과 `sweep_cancelled` 가 그 틱에 돌지 않는다. 찾은 원인(미리보기 files 합의 4300 자리 초과 → confirm 감사 행 dump_json ValueError)은
+  `preview_files` 가 `data_jobs._as_count` 상한을 쓰게 해 막았다(d60). 처방 후보: stepper 의 행 단위 격리처럼 배치 단위 try + 이벤트
+  (`_materialize` 주석이 이미 같은 필요를 적어 둠) — 같은 배치가 매 틱 던지는 것은 이벤트 소음 상한과 함께 본다.
 - 🔧 **pod-gc·취소의 ref 미검증 terminate**(DB 신뢰 경계) — 요청 삭제 정리는 ref 가 **그 잡의 DMS 명명**일 때만 지운다(`purge_runner.parse_ref` —
   `pod/dms-preflight-<job12>-…`·`vcjob/dms-<op>-<phase>-<job12>`, 거른 ref 는 `purge_ref_rejected`). 그러나 pod-gc
   (`pod_gc.PodGarbageCollector._targets` → `run_once` 의 terminate)와 취소(`api.cancel.terminate_job`)는 phase_refs 값을 그대로 terminate 한다 —

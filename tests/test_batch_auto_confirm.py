@@ -266,6 +266,30 @@ def test_auto_confirm_audit_has_the_same_preview_file_keys_as_a_human_confirm(db
     assert len(rows) == 1 and rows[0]["files_total"] is None and rows[0]["files_unknown"] == 1
 
 
+def test_a_preview_count_beyond_bigint_is_unknown_and_does_not_wedge_the_orchestrator(db):
+    # 2026-12-10 검토: preview_files 에 상한이 없어, 4300 자리(json.loads·int 문자열 변환 상한) files 둘의 합(4301 자리)이
+    # confirm 감사 행의 dump_json 에서 ValueError -- run_once 가 배치별로 감싸지 않아 매 틱 던지고, 뒤의 멀쩡한 배치까지
+    # 확인되지 않았다(미리보기 만료까지). 지금은 data_jobs._as_count 의 BIGINT 상한으로 모름이다(null≠0).
+    repos = Repositories(db)
+    _ops(repos)
+    bad = _batch(repos, n=3)
+    huge = int("9" * 4300)                                               # 10**4299 둘의 합은 아직 4300 자리라 재현이 안 된다
+    for seq, files in ((0, huge), (1, huge), (2, 2 ** 63)):              # 2**63 = BIGINT 상한 + 1 도 모름
+        _rid, jid = _confirmpending_child(repos, bad, seq)
+        db.execute("UPDATE data_jobs SET preview_summary = :s WHERE job_id = :j",
+                   {"s": json.dumps({"files": files, "bytes": None, "returncode": 0}), "j": jid})
+    good = _batch(repos)                                                 # 뒤(created_at)의 멀쩡한 배치
+    _confirmpending_child(repos, good, 0)
+    BatchOrchestrator(repos, settings=_S()).run_once()
+    assert repos.batches.get(bad)["status"] == "Running" and repos.batches.get(good)["status"] == "Running"
+    after = next(json.loads(r["after_state"]) for r in _audit(db, "confirm") if r["target_key"] == bad)
+    assert (after["files_total"], after["files_unknown"], after["files_by_tool"]) == (None, 3, {})
+
+    from dms.batch_orchestrator import preview_files                     # 경계: 상한 그 값은 아는 값
+    edge = [{"job_state": "ConfirmPending", "preview_summary": {"files": 2 ** 63 - 1}}]
+    assert preview_files(edge)["files_total"] == 2 ** 63 - 1
+
+
 def test_full_cycle_previewing_to_execution_without_a_human(db):
     repos = Repositories(db)
     _ops(repos)

@@ -60,6 +60,7 @@ from .domain import (DomainValidationError, TERMINAL_REQUEST_STATES, auto_confir
                      DataJobState, build_data_payload, resolve_priority, validate_batch_options)
 from .batch_cancel import record_item_terminal, sweep_cancelled
 from .privileged import privileged_admin_problem
+from .repositories.data_jobs import _as_count
 from .skip_preview import SKIP_PREVIEW_OFF, skip_preview_hold
 
 _ITEM_TERMINAL = {"Succeeded", "Failed", "Rejected", "Cancelled"}
@@ -133,8 +134,10 @@ def direct_tool_counts(items) -> dict:
 
 def preview_files(items) -> dict:
     """ConfirmPending 항목 preview_summary.files 의 합(아는 값만)과 모르는 항목 수 -- null≠0: 하나도 모르면 files_total 은
-    None 이고 0 은 정상값이다(rm 의 0 = 대상 경로 없음). DB 가 신뢰 경계라 bool·음수·비정수는 모름으로 센다(stepper 의
-    _as_count 와 같은 결). items = BatchesRepository.list_items_detail.
+    None 이고 0 은 정상값이다(rm 의 0 = 대상 경로 없음). DB 가 신뢰 경계라 bool·음수·비정수·BIGINT 초과는 모름으로 센다
+    (data_jobs._as_count 그 함수를 쓴다 -- 2026-12-10: 상한이 없던 때 4300 자리 files 둘의 합이 confirm 감사 행의
+    dump_json 에서 ValueError 를 내, 자동 확인은 orchestrator 틱마다 던져 뒤 배치들까지 멈췄고 사람의 확인은 500 이었다).
+    items = BatchesRepository.list_items_detail.
 
     files_by_tool(2026-10-27 d192): 같은 합을 도구별로 -- {도구: 그 도구 항목의 아는 files 합}. 미리보기 files 의 뜻이
     도구마다 달라(nsync = 변경 예정 동작 수(삭제·속성 포함), dsync = 소스 전체 항목 수(변경 수 아님), drm = 지울 대상)
@@ -150,8 +153,8 @@ def preview_files(items) -> dict:
     by_tool: dict = {}
     for it in pending:
         s = it.get("preview_summary")
-        v = s.get("files") if isinstance(s, dict) else None
-        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+        v = _as_count(s.get("files")) if isinstance(s, dict) else None
+        if v is not None:
             known.append(v)
             tool = _preview_tool(it)
             if tool is not None:

@@ -54,11 +54,17 @@ class _PlanLost(Exception):
     """create_plan_and_job 의 조건부 Pending→Planned 가 졌다 -- 트랜잭션을 롤백시키려고 던진다(밖으로 새지 않는다)."""
 
 
+_COUNT_MAX = 2 ** 63 - 1    # files_count·bytes_count 는 BIGINT -- 러너 parsers._INT64_MAX·job_progress._INT_MAX 와 같은 상한
+
+
 def _as_count(value) -> "int | None":
     # result_summary는 신뢰 경계 밖(runner 산출물)이다. bool은 int의 서브클래스라
     # 명시적으로 제외하고, 음수는 계수로서 의미가 없어 버린다 -- 잘못된 값이
-    # typed 컬럼으로 새면 SUM 집계 전체가 오염된다.
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    # typed 컬럼으로 새면 SUM 집계 전체가 오염된다. BIGINT 를 넘는 값(2026-12-10)도
+    # 버린다: 쓰면 PG 22003·sqlite OverflowError 로 set_artifact 가 종단 전이 **전**에
+    # 던져 잡이 stepper 의 step_error 루프에 낀다(러너는 대부분 int64 로 자르지만
+    # dscan total_bytes 처럼 자르지 않는 값도 있다 -- 넘으면 모름이다).
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > _COUNT_MAX:
         return None
     return value
 
