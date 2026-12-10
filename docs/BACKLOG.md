@@ -553,15 +553,49 @@ CHANGELOG 「배치 사유 분석·실패 사유 요약 — …」. 원래 사�
 - 💡 **사유 요약 ④ legacy 분모의 비용**(2026-12-09 ssc PG16 EXPLAIN): 근거 없는 옛 항목 45000·잡 31만에서 EXISTS 가 Merge Semi Join 으로
   `idx_data_jobs_request` 를 일부 훑는다(Index Only, 52 ms) — 인덱스 크기에 비례한다(⑤ 는 조인을 없애 상한 × 탐침 셋으로 묶었다 — d5d316c3). 옛
   항목은 재실행·스케줄 회차마다 줄고 종단 배치는 한 번만 읽으니(폴링 멈춤) 지금은 그대로 둔다. 커지면 SELECT 목록의 상관 EXISTS 합(항목당 탐침)으로.
-- 💡 **7434e1c5 의 나머지 결함 넷은 이식하지 않았다**(사용자 결정 대기): #1 `/api` 404, #2 RequireRole 5xx, #3 390px nowrap, #5 점검 파드 고정 시한.
-  d210 라이브 390px 캡처에서 배치 항목 행의 경로가 한 줄 말줄임(「syn…」)이라 거의 보이지 않는다 — #3 을 정할 때 함께 본다.
 - 🔧 **e2e 03-layout 이 배치 상세(`/admin/batches/<id>`)를 보지 않는다**(2026-12-09 ssc 리뷰): 새 사유 카드·상태 타일·긴 코드 행·사유 칩의 390px
-  배치는 vitest(구조)와 라이브 스크린샷으로만 확인했다. 실패 항목이 있는 배치를 하네스에 만들어 L2(table-cell)·가로 넘침 검사를 더한다.
+  배치는 vitest(구조)와 라이브 스크린샷으로만 확인했다. 실패 항목이 있는 배치를 하네스에 만들어 L2(table-cell)·가로 넘침 검사를 더한다. 03 시점엔
+  배치가 없으니 07 같은 배치 spec 에 390 점검을 붙이는 안(2026-12-10 B75 항목 행 줄바꿈도 같은 자리에서 잴 수 있다).
+  (7434e1c5 의 나머지 결함 넷은 2026-12-10 이식했다 — 아래 절.)
 - 🧹 **벽시계 시험 흔들림**: `test_request_purger::test_waiting_backoff_is_capped`(299 vs 300)·`test_terminating_pods_block_files_and_surface_after_ten_
-  minutes`(1초 경계)가 호스트 부하에서 흔들린다(Clock = 벽시계 + 오프셋). 파일 재실행은 통과. 처방: 고정 시계.
+  minutes`(1초 경계)가 호스트 부하에서 흔들린다(Clock = 벽시계 + 오프셋). 파일 재실행은 통과. 처방: 고정 시계. 2026-12-10 전수 게이트에선
+  같은 파일의 `test_a_row_that_queued_long_is_not_a_false_stall_on_its_first_sweep`(14 vs 15 — 다른 세션의 전수 pytest 와 겹친 부하)도 흔들렸다(파일
+  재실행 62 passed).
 - 📝 **SQLite(개발·e2e 하네스 전용)의 Failed CAS 읽기 먼저**: `finish_item_if_materialized(Failed)` 가 지연 트랜잭션 안에서 request_id·근거를 읽은 뒤
   쓴다 — 다른 프로세스가 RESERVED 를 쥐고 있으면 busy 대기 없이 곧바로 「database is locked」다(교착 회피). 운영 PostgreSQL 은 무관. 하네스가 흔들리면
   SQLite 연결만 `BEGIN IMMEDIATE` 를 검토(dms-k8s BACKLOG 「e2e 하네스(SQLite) 흔들림」과 같은 뿌리).
+
+### 7434e1c5 나머지 넷 + 로그인 복귀·B75 후속 — 2026-12-10 (dms-k8s 7434e1c5 #1·#2·#3·#5 + 73d29c1e 일부 이식)
+
+CHANGELOG 「7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄바꿈」. 사용자 결정 「권고대로. #2 도 수행.」. 지금 동작은 `api/app._SpaFallbackRoute` docstring·
+`stepper.PREFLIGHT_DEADLINE_SECONDS` 주석·`frontend/src/app/RequireRole.tsx`·`useAuth.meRetry`·`AuthContext.tsx`·`navigation.loginReturnPath`. 아래는 남은 것.
+
+- 📝 **점검 파드의 waiting_reason 이 박제되지 않는다**(#5 후속): `read_log` 의 pod/pods 경로는 늘 `waiting_reason=None` 이고(vcjob 경로만 pod brief 의
+  값을 돌려준다), 박제(`stepper` 의 `for pod, log, _wr in raw` → `_diag_entry`)는 어느 쪽이든 버린다 —
+  잡 이미지 pull 실패(ImagePullBackOff·ErrImagePull)로 10분 뒤 `preflight_timed_out` 이 나도 진단에 원인이 남지 않는다(포탈 문구가 「잡 이미지 받기」를
+  원인 후보로 말할 뿐). 레지스트리 장애·잘못된 `DMS_JOB_IMAGE` 면 릴리스 직후 대량으로 드러난다. 파드 `status.containerStatuses[].state.waiting.reason`
+  을 pod 경로에서도 읽고 박제 항목에 실을지(두 라인 공용).
+- 📝 **죽일 수 없는 D 상태 대기면 600 도 무효일 수 있다**(#5 후속, 미검증): kubelet 은 컨테이너가 실제로 멈춘 뒤에야 종단 phase 를 쓰는 것으로
+  알려져 있어, 멈춘 마운트의 uninterruptible 대기면 파드가 Running 으로 남고 stepper 는 RUNNING 으로 본다. 파일시스템 종류에 따라 다르다. 스케줄 전
+  (Pending) 점검 파드도 시한이 발화하지 않는다(종전과 같다 — `_raise_if_blocked` 만 본다).
+- 🔧 **미리보기 생략 배치 자식의 exec_preflight 시한 초과 시험**(#5 리뷰): stepper 분기는 확인받은 자식과 같은 `_poll_or_submit_execution` 이라
+  동작은 덮였지만 `tests/test_stepper_skip_preview.py`(h 픽스처)에 한 건 두면 좋다.
+- 💡 **`deploy/README.md` §6 정책 예시의 `execution_timeout_seconds` 3600**(기존 값 — 이번 범위 밖): 시드는 86400 인데 예시는 1h 라 그대로 복사한
+  사이트의 큰 sync·rm 이 TimedOut 으로 끊길 수 있다(주석 한 줄로 경고만 더했다). 86400 으로 바꿀지 사용자 확인.
+- 💡 **정책 카드(`PoliciesList`)의 「미리보기 타임아웃」 칸이 scan 에도 보인다** — 정책 창 캡션이 「scan 은 쓰지 않음」을 말하니 필수는 아니다.
+- 💡 **없는 /api 경로의 포탈 문구가 「Not Found」 원문**(#1 후속): 예전 SyntaxError 원문보다 낫고 dms-k8s 와 같다. 한국어 문구가 필요하면
+  `http_404`·`http_405` 를 reasonCodes 양쪽에.
+- 📝 **FastAPI 상한 없음**(#1): `_SpaFallbackRoute.matches` 는 Starlette 내부 모양(`child_scope["path_params"]`)에 기대고 `fastapi>=0.115` 는 상한이
+  없다 — 모양이 바뀌면 예외 없이 제외가 꺼진다(옛 200 index 로 무해하게 무너진다, 307 은 redirect_slashes=False 라 없다). 회귀 시험 8개가 빌드 venv
+  에서 잡지만 이미지 빌드는 시험을 돌리지 않는다 — 판 고정 또는 빌드 뒤 스모크(`/api/x` 가 JSON 404)를 검토.
+- 💡 **73d29c1e 의 나머지 로그인 수정은 미이식**(#2 범위 밖): B01 아이디 trim, 로그인 오류 비우기, `account_disabled` 로그인 문구, fetch 거부의
+  `network_error`(ApiError 0) 변환 — 가져오면 `useAuth.meRetry` 는 이미 status 0 을 네트워크로 재시도한다.
+- 🔧 **배치 상세 항목 행이 640~1240 폭에서는 여전히 한 줄 말줄임**(B75 (b)안 범위 밖): sm 미만만 줄바꿈한다 — 라이브 d210 에서 768 은 147/546px,
+  1024 는 403/546px. 후보: 줄바꿈 경계를 md/lg 로 넓히기, (a)안(접두 'sync · '·'scan · ' 제거 — 약 59px), sync 는 소스/목적지 두 줄.
+- 🔧 **390 화면의 같은 종류 꺾임**(#3 조사에서 봄 — 범위 밖): 노드 상세 디스크 표의 「56.0 MiB」 값·단위가 두 줄, 「cephfs-secondary」 가 하이픈에서
+  꺾임 / 릴리스 대상 표 「새 태그」 select 가 약 36px 로 눌려 「선」만 보임 / 관리자 사이드바(main top 약 1,170px)가 본문 위를 차지 — dms-k8s 73d29c1e 의
+  모바일 「메뉴」 접기 미이식.
+- 💡 **e2e 1024 폭 점검**(선택): 노드 표는 1240 미만 데스크톱에서도 꺾였다. 같은 nowrap 이 빠지면 375 가 먼저 무니 그물로는 지금도 충분하다.
 
 ## 2. 의도적 보류 (결정 — "미구현"이 아님)
 

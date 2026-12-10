@@ -95,6 +95,48 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
   10.10.10.11~15. 실 Chrome: 컨트롤 상태 화면 힌트 문구 동일 + 「권장 값 채우기」로
   입력이 그 목록으로 채워짐(캡처 d126-no-proxy-hint.png).
 
+### ✅ 7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄바꿈 — 없는 /api JSON 404·405·보호 화면 /me 5xx 제자리 재시도·세션 만료 /me 폭주 차단·표 칸 nowrap·점검 파드 고정 시한 10분(dms-k8s 이식) — **구현**(2026-12-10, dms-ssc)
+
+d210 실증 뒤 남겨 둔 dms-k8s 7434e1c5 의 결함 넷(#1·#2·#3·#5 — #4 vcjob 시한은 62ebad69 로 이미 이식)을 사용자 결정 「권고대로. #2 도 수행.」대로
+ssc 코드에 **손 이식**했다(k8s 판으로 파일을 덮지 않음). 「#2 도 수행」 = 권고에서 빼 두었던 73d29c1e 의 **로그인 뒤 원래 화면으로 복귀**도 함께.
+#3 을 정할 때 같이 보기로 한 배치 상세 항목 행 말줄임은 73d29c1e 의 B75 를 **(b)안**(줄바꿈 레이아웃만 — 'sync · '·'scan · ' 접두 유지)으로.
+네 결함 모두 d210 라이브에서 먼저 재현했다(조사 4 + 독립 검증 4).
+
+- **#1 없는 /api 경로**: GET 이 200 index.html 이라 포탈 `request()` 가 SyntaxError 원문을 냈고, POST 전용 `/api/auth/login`·PUT·DELETE 전용 라우트의
+  GET 도 405 대신 index.html 이었다. `api/app._SpaFallbackRoute`(catch-all 의 `matches()` 가 `/api`·`/api/*` 를 Match.NONE — `/apiary` 등은 SPA) +
+  `FastAPI(redirect_slashes=False)`(짝 — 없으면 매치에서 빠진 끝 슬래시 /api 가 TLS 엣지 뒤에서 `http://` 307, SSC 비표준 포트면 깨짐). 회귀 8개
+  (`tests/test_api_spa.py` — k8s 7개를 ssc 라우트로 + 정적 디렉터리 없는 앱의 끝 슬래시), FastAPI 0.141.1(저장소 venv)·0.166.0(라이브 이미지 판) 두 판 통과.
+  ARCHITECTURE 의 틀린 불변식(「/api 가 먼저 매칭된다는 순서가 전제」)과 「라우터 26개」(28)를 바로잡았다.
+- **#2 보호 화면 세션 확인**: RequireRole 이 /me 의 **어떤** 실패든 /login 으로 보내 5xx 한 번(포탈 릴리스 롤아웃 틈 — dms-api 1개)에 딥링크가 안내 없는
+  로그인 폼으로, 작성 중 화면이 탭 복귀 재조회 503 한 번에 작성 상태를 잃었다. 이제 401 만 /login(`state.from`), 5xx·네트워크는 제자리 「세션 확인에
+  실패했습니다」 + 다시 시도(`SessionCheckFailed` — Home 과 같이, 재시도 중 같은 버튼·포커스 유지), useMe 만 5xx·네트워크 2회 재시도(0.5·1초), 대기
+  판정 `isPending`(숨은 탭 일시정지). **세션 만료 /me 폭주**: AuthContext 의 401 무효화가 진행 중 me 를 취소·재조회하는 루프였고, ssc 라이브 독립
+  검증은 그것이 폴링 401 마다 병렬 사슬로 **늘어남**을 보였다(모든 GET 을 401 로 흉내 — /jobs 15초에 35→177/s, 대시보드 12초에 96→398/s). k8s 의
+  `cancelRefetch: false` 가 취소 자체를 없애 끊는다(vitest 재현: 수정 전 폴링 401 12회 → /me 526회·동시 12, 수정 뒤 동시 1). 로그인 복귀:
+  `navigation.loginReturnPath`(내부 경로만 — `//`·`/\`·절대 URL·/login 계열은 「/」, **ssc 는 제어 문자도 거른다** — URL 파서가 탭·개행을 지워
+  「/\t/evil」이 프로토콜 상대가 된다), 성공 뒤 replace 이동, Home 의 401 은 from 없이 /login. useMe 재시도 술어는 73d29c1e 의 status 0 보정
+  (network_error=ApiError(0) 도 네트워크)을 미리 반영했다 — ssc 의 /me 는 지금 status 0 을 만들지 않아 동작은 7434e1c5 와 같고, 나중에 그 변환을
+  가져와도 재시도가 꺼지지 않게 하려는 것. 73d29c1e 의 나머지 로그인 수정(B01 등)은 가져오지 않았다(BACKLOG).
+- **#3 표 칸 nowrap**: 라이브 d210 에서 노드 표는 창 폭 1240 미만(768·1024 데스크톱 포함), 감사 로그는 1000 미만에서 꺾였다 — 「배치 제외」 네 줄,
+  「상세」 두 줄, 리포트 시각 네 줄, 감사 시각 네 줄, 「펼치기」 세 줄. NodePlacement(다시 포함·배치 제외)·NodesList(노드명·상세·마지막 리포트 시각)·
+  AuditLog(시각·펼치기)·DenylistList(해제)·ReleasesPage(이력 시각)에 `whitespace-nowrap`. vitest 클래스 계약 + e2e 03 의 375 점검에 /admin/nodes·
+  /admin/denylist(64자 단일 토큰 규칙을 심고 지움)·/admin/audit 의 칸 줄 수(`assertCellsOneLine`)와 전제 단언 `assertTableOverflows`(표가 넘쳐야
+  nowrap 회귀를 문다 — 정적 변이 탐침에서 nowrap 을 빼면 세 화면 모두 붉음). **B75 (b)안**: 390 에서 항목 요약 칸이 9.2px/546px 라 「s」 한 글자만
+  보였다 — sm 미만 행 flex-wrap·요약 break-all·수정/삭제 다음 줄, sm 이상은 종전 한 줄 truncate. `summarizeItem` 출력은 그대로(재실행 미실행 목록과
+  시험이 기댄다). 640~1240 의 말줄임은 남는다(BACKLOG).
+- **#5 점검 파드 고정 시한**: preflight·exec_preflight 파드에 정책 `preview_timeout_seconds` 가 걸려 — 시드 12h, `deploy/README.md` §6 옛 예시대로면 null =
+  시한 없음 — 멈춘 마운트 위의 점검이 잡을 12시간~무기한 붙잡았다(짧게 잡으면 반대로 점검을 죽여 「실패한 검사를 고쳐라」). 이제 고정
+  `stepper.PREFLIGHT_DEADLINE_SECONDS = 600`(설정 키 없음 — 라이브 점검 체류 232표본 p99 10s·최대 411s, 274 MB 잡 이미지 받기를 덮는다), 넘기면
+  TimedOut `preflight_timed_out`·`execution_recheck_timed_out`(사유 양쪽 등록, 요청은 Rejected → **Failed** — 사용자 승인, 「실패분 재실행」 대상은 같다).
+  **ssc 문구**는 원인에 「잡 이미지 받기(레지스트리)」를 더했다(시한은 파드 startTime 부터라 레지스트리 장애·잘못된 `DMS_JOB_IMAGE` 도 같은 사유 —
+  k8s 판으로 덮이지 않게 `requestOutcome.test` 가 고정). 결과 배너·단계 모델·stateHelp·정책 화면 캡션(scan 칸 유지 + 「scan 은 쓰지 않음·사전 점검은
+  10분」), `deploy/README.md` §6 시드 예시에 `preview_timeout_seconds` 43200, `migrations.py` 시드 주석 정정. 진행 중 잡: 이미 뜬 점검 파드는 옛 시한
+  그대로이고 새 컨트롤러는 그 파드가 시한으로 죽으면 TimedOut 으로 분류할 뿐 — 마이그레이션 없음.
+- **릴리스**: dms 이미지만(api → controller). 에이전트·잡 이미지는 d210 그대로.
+- **시험**: 백엔드 5072 → **5095 passed·41 skipped**(전수 76분, 디스크 TMPDIR — 벽시계 흔들림 1건 `test_request_purger` 은 파일 재실행 62 passed,
+  BACKLOG), vitest 2075/111 → **2104/112 파일**, tsc -b 0, e2e **35 passed**. 트랙마다 수정 전 붉음 먼저 → 독립 리뷰(변이로 시험 구멍을 찾아 메움) →
+  세 관점 교차 리뷰(백엔드 파급·프런트 인증·문서)가 Home 의 「오류 + 직전 데이터」 패널·재실패 alert 재낭독·문서 머리 줄 누락을 더 잡았다.
+
 ### ✅ 배치 사유 분석·실패 사유 요약 — dsync 쓰기 중단 ENOSPC·summary 사유 폴백·「실패·거부·취소 사유」 카드·항목 실패 근거·포크 c9fa2d9 지연 쓰기 오류·vcjob 시한(dms-k8s 이식) — **d210 출하·실증**(2026-12-10, dms-ssc)
 
 원래 사고는 dms-ssc 프로덕션 배치 「gpu1 전체 sync」(1316 항목, Failed 237)다 — 실패 사유가 대부분 뭉뚱그려진 `tool_aborted`·`execution_failed`

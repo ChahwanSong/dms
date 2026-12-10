@@ -197,6 +197,6 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 
 ## 테스트·검증
 
-- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~7분, 5072+ passed — 2026-12-10 배치 사유 이식 기준)
-- 프론트: `cd frontend && npx vitest run` (2075+ passed, 111 파일 — 2026-12-10 배치 사유 이식 기준) · `npx tsc -b`
+- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~7분, 5095+ passed — 2026-12-10 7434e1c5 나머지 넷 이식 기준)
+- 프론트: `cd frontend && npx vitest run` (2104+ passed, 112 파일 — 2026-12-10 7434e1c5 나머지 넷 이식 기준) · `npx tsc -b`
 - e2e(실 브라우저): `cd frontend && npm run test:e2e` (35 passed, ~4분 — 2026-12-10 기준) — **CI 없음, 수기 게이트**
