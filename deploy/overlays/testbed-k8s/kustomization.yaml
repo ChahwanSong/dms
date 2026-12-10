@@ -92,6 +92,7 @@
 #   d57 = 배치 사유 분석(쓰기 중단 ENOSPC·summary 폴백·미리보기 링크·표본·속성만 공간 부족) + 배치 실패·거부·취소 사유 요약
 #   d58 = dsync 지연 쓰기 오류(fsync·close)를 실패로·0 바이트로(포크 c9fa2d9) + 이름이 쪼갠 레코드 잇기 + 배치 근거 상한 없이 + 「실패·거부」
 #   d59 = d58 실증 후속 — 지연 쓰기 「비웠다」 판정을 서로 다른 실패 파일 수로(표본이 실패 줄을 전부 담을 때)
+#   d60 = 배치 사유 ⑤ 옛 항목 질의 계획 고정(스칼라만) + 모양이 틀린 summary(rc 타입·서로게이트·NaN·깊은 중첩·BIGINT 초과)가 잡·배치를 멈추지 않게
 #   태그 bump = 아래 newTag(+ patch-config.yaml 의 DMS_JOB_IMAGE) 커밋 — **dms-k8s 에서만** 한다(2026-10-22 브랜치 분리 뒤
 #   빌드 소스는 /home/mason/dms-dev/dms-k8s 체크아웃 = origin/dms-k8s, main 은 이 클러스터와 무관).
 #   ssc 클러스터의 오버레이(overlays/testbed)는 dms-ssc 브랜치에만 있다(2026-10-26 이 브랜치에서 지웠다 — 체리픽 충돌·엉뚱한 태그 방지).
@@ -122,10 +123,10 @@ resources:
 images:
   - name: set-by-overlay.invalid/dms
     newName: 10.112.0.50:5000/dms
-    newTag: d59
+    newTag: d60
   - name: set-by-overlay.invalid/dms-agent
     newName: 10.112.0.50:5000/dms-agent
-    newTag: d59
+    newTag: d60
 
 patches:
   - path: patch-config.yaml
