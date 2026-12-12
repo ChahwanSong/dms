@@ -1053,3 +1053,36 @@ def test_pg_stop_pressed_during_a_rerun_never_deadlocks(pg2, monkeypatch, stop, 
     got = _together(lambda: b.batches.reset_failed_items(bid) if rerun == "failed"
                     else len(b.batches.reset_items_to_queued(bid, order)), stopping)
     assert got == [40, True], got
+
+
+@pytest.mark.parametrize("net", ["bar", "requeue"])
+def test_pg_the_bulk_nets_lock_items_in_seq_order(pg2, monkeypatch, net):
+    """남은 항목을 한꺼번에 고치는 그물 둘(취소의 장벽 · 남은 Stopped 되돌리기)도 다른 항목 쓰기처럼 seq 순으로 잠근다. 조건에 맞는 행을
+    물리 순서로 잠그는 UPDATE 하나로 두면, 모든 항목을 seq 순으로 잠그는 편집·멈춤과 엇갈려 교착(40P01 -- API 500)이 났다."""
+    import threading
+    import time
+    a, b = pg2
+    bid = _batch(a, n=40, status="Cancelling" if net == "bar" else "Running")
+    for seq in reversed(range(40)):                                                    # 물리 순서 = seq 의 역순
+        a.batches.set_item_status(bid, seq, "Queued" if net == "bar" else "Stopped")
+    for scan in ("indexscan", "indexonlyscan", "bitmapscan"):                          # 색인을 타는 계획이면 우연히 seq 순이 된다
+        a.db.execute(f"SET enable_{scan} = off")
+    half, real = threading.Event(), b.db.query
+
+    def slow(sql, *args, **kw):
+        # 다른 항목 쓰기가 앞쪽 절반을 seq 순으로 쥔 순간을 만든다
+        if "FOR UPDATE" in sql and "batch_items" in sql and not half.is_set():
+            real("SELECT seq FROM batch_items WHERE batch_id = :b AND seq < 20 ORDER BY seq FOR UPDATE", {"b": bid})
+            half.set()
+            time.sleep(0.5)
+        return real(sql, *args, **kw)
+    monkeypatch.setattr(b.db, "query", slow)
+
+    def editing():
+        with b.db.transaction():
+            return b.batches._lock_items_then_batch(bid, with_items=False)[0]["batch_id"]
+
+    def sweeping():
+        assert half.wait(10)
+        return (a.batches.bar_queued_if_cancelling if net == "bar" else a.batches.requeue_stopped_items)(bid)
+    assert _together(editing, sweeping) == [bid, 40]

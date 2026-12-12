@@ -1019,13 +1019,25 @@ class BatchesRepository:
 
     def bar_queued_if_cancelling(self, batch_id) -> int:
         """Cancelling 배치에 경합으로 끼어든 Queued·Stopped 항목을 다시 막는다(컨트롤러 그물·취소 라우트의 마지막 -- 자가 치유). 배치가
-        지금 Cancelling 일 때만(한 문장)."""
-        return self._db.execute_count(
+        지금 Cancelling 일 때만."""
+        return self._update_idle_items(
+            batch_id,
             f"""UPDATE batch_items SET status = 'Cancelled', reason_code = 'cancelled_by_batch', failure_evidence = NULL,
                       updated_at = :now
                   WHERE batch_id = :b AND status IN {_IDLE_ITEMS}
                     AND EXISTS (SELECT 1 FROM batches WHERE batch_id = :b AND status = 'Cancelling')""",
-            {"now": utc_now_iso(), "b": batch_id})
+            idle=_IDLE_ITEMS)
+
+    def _update_idle_items(self, batch_id, sql, *, idle) -> int:
+        """남은 항목(idle 상태)을 한꺼번에 고치는 그물의 쓰기 하나. 항목 전부를 seq 순으로 잠근 뒤 고친다 -- 조건에 맞는 행을 UPDATE 가
+        고른 순서(물리 순서)로 잠그면, seq 순으로 잠그는 편집·멈춤·재실행과 엇갈려 교착(40P01)이 난다(_lock_items_then_batch). 컨트롤러가
+        매 틱 부르고 보통 0건이므로 고칠 것이 없으면 잠그지 않는다(5만 항목 FOR UPDATE 를 매 틱 하지 않는다)."""
+        if self._db.query_one(f"SELECT 1 AS x FROM batch_items WHERE batch_id = :b AND status IN {idle} LIMIT 1",
+                              {"b": batch_id}) is None:
+            return 0
+        with self._db.transaction():
+            self._lock_items_then_batch(batch_id, with_items=False)
+            return self._db.execute_count(sql, {"now": utc_now_iso(), "b": batch_id})
 
     def unrecorded_items(self, batch_id) -> "list[dict]":
         """자식은 끝났는데(또는 요청 행이 사라졌는데) 아직 Materialized 인 항목: (seq, request_id, state -- 요청의 종단 상태, 행이 없으면
@@ -1130,12 +1142,13 @@ class BatchesRepository:
         """굴러가는 배치에 남은 Stopped 항목 → Queued(orchestrator._drive 의 자가 치유). 정상 경로에선 0 이다 -- 재시작이 모두 되돌린다.
         재확인이 없는 옛 컨트롤러가 겹쳐 돈 배포 순간의 잔재처럼 하나라도 남으면 배치가 영영 끝나지 않는다. 확인 대기면 미리보기로
         돌린다(되돌린 항목이 본 적 없는 채 확인에 묻히지 않게)."""
-        n = self._db.execute_count(
+        n = self._update_idle_items(
+            batch_id,
             """UPDATE batch_items SET status = 'Queued', request_id = NULL, reason_code = NULL, failure_evidence = NULL,
                       updated_at = :now
                 WHERE batch_id = :b AND status = 'Stopped'
                   AND EXISTS (SELECT 1 FROM batches WHERE batch_id = :b AND status IN ('Previewing', 'PreviewReady', 'Running'))""",
-            {"now": utc_now_iso(), "b": batch_id})
+            idle="('Stopped')")
         if n:
             self.reopen_if_queued(batch_id)
         return n
