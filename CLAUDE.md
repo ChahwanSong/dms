@@ -212,7 +212,7 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 
 ## 테스트·검증
 
-- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~11분, 7199+ passed · 29 skipped — 2026-12-12 배치 일시중단·같은 태그 재배포(d61) 기준)
+- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~11분, 7202+ passed · 29 skipped — 2026-12-13 배치 일시중단·같은 태그 재배포(d62) 기준)
 - 프론트: `cd frontend && npx vitest run` (2586+ passed, 143 파일 — 2026-12-12 d61 기준) · `npx tsc -b`
 - e2e(실 브라우저): `cd frontend && npm run test:e2e` (48 passed, 21 spec — 빌드 포함, 2026-12-12 d61 기준 — SQLite 하네스 흔들림은 BACKLOG) — **CI 없음, 수기 게이트**(이미지 빌드 전 게이트는
   `deploy/README.md` §8 「이미지 빌드 전 게이트」)
