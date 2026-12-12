@@ -307,6 +307,21 @@ def test_an_object_that_lands_after_paused_is_deleted_before_anything_restarts(o
     assert _post(ops, bid, "resume").json()["status"] == "Running"                    # 다 꺼졌으면 된다
 
 
+def test_deleting_the_last_items_of_a_paused_batch_also_deletes_a_late_object(ops, monkeypatch):
+    """Paused 를 벗어나는 셋째 길(남은 항목을 모두 지워 Completed) -- 그 뒤엔 재시작도 취소도 그물도 끈 잡을 다시 보지 않는다."""
+    repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
+    bid, its, j1, _ = _mixed(ops)
+    assert _post(ops, bid, "pause").json()["status"] == "Paused"
+    late = _late_object(repos, adapter, monkeypatch, j1, recorded=False)
+    late["calls"] = 1                                                                 # stepper 의 삭제 한 번은 이미 실패했다
+    left = [s for s, i in sorted(_items(repos, bid).items()) if i["status"] in ("Queued", "Stopped")]
+    for seq in left[:-1]:
+        assert ops.delete(f"/api/admin/batches/{bid}/items/{seq}").status_code == 200
+        assert repos.batches.get(bid)["status"] == "Paused" and late["alive"] is True
+    assert ops.delete(f"/api/admin/batches/{bid}/items/{left[-1]}").json() == {"deleted": left[-1]}
+    assert repos.batches.get(bid)["status"] == "Completed" and late["alive"] is False
+
+
 def test_resume_is_refused_while_the_cluster_cannot_be_read(ops, db, monkeypatch):
     repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
     bid, *_ = _mixed(ops)
@@ -829,6 +844,31 @@ def test_the_kubernetes_client_passes_the_field_selector_only_when_asked():
     c._core = SimpleNamespace(list_namespaced_pod=lambda ns, **kw: seen.append(kw) or SimpleNamespace(items=[]))
     assert c.list_pod_briefs("dms", "a=b") == [] == c.list_pod_briefs("dms", "a=b", field_selector="status.phase!=Failed")
     assert ["field_selector" in kw for kw in seen] == [False, True] and seen[1]["field_selector"] == "status.phase!=Failed"
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_the_vcjob_list_is_read_page_by_page_and_a_broken_page_is_not_a_short_list(broken):
+    """끝난 vcjob 은 하루 남는다 -- 한 번에 받으면 1만 5천 개에서 호출 하나가 파드 메모리 상한에 닿는다. 가운데 쪽이 실패하면 모름(예외)이다."""
+    from types import SimpleNamespace
+    from dms.execution_volcano import KubernetesClient
+    pages = {None: ("a", "t1"), "t1": ("b", "t2"), "t2": ("c", "")}
+    asked = []
+
+    def listing(group, version, ns, plural, label_selector, limit, _request_timeout, _continue=None):
+        asked.append((_continue, limit))
+        if broken and _continue == "t1":
+            raise RuntimeError("410 Gone")
+        name, token = pages[_continue]
+        return {"metadata": {"continue": token}, "items": [{"metadata": {"name": name, "labels": {"dms.io/job-id": name}}}]}
+    c = KubernetesClient.__new__(KubernetesClient)
+    c._ensure = lambda: None
+    c._custom = SimpleNamespace(list_namespaced_custom_object=listing)
+    if broken:
+        with pytest.raises(RuntimeError):
+            c.list_vcjob_briefs("dms", "dms.io/job-id")
+        return
+    assert [v["name"] for v in c.list_vcjob_briefs("dms", "dms.io/job-id")] == ["a", "b", "c"]
+    assert [t for t, _ in asked] == [None, "t1", "t2"] and {n for _, n in asked} == {500}
 
 
 @pytest.mark.parametrize("op, want", [("scan", "Running"), ("sync", "Previewing")])

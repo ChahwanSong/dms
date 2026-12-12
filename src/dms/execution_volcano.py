@@ -253,6 +253,8 @@ class K8sClient(Protocol):
 _VCJOB_FINISHED = ("Completed", "Failed", "Terminated", "Aborted")
 
 _POD_UNFINISHED = "status.phase!=Succeeded,status.phase!=Failed"
+# vcjob 목록의 쪽 크기 -- 끝난 vcjob 은 TTL(기본 24시간) 동안 남고 하나가 ~10KB 다. 한 번에 받으면 1만 5천 개에서 호출 하나가 파드 상한(1Gi)에 닿는다.
+_VCJOB_PAGE = 500
 
 _CONTROL_PLANE_LABELS = ("node-role.kubernetes.io/control-plane",
                          "node-role.kubernetes.io/master")
@@ -943,22 +945,29 @@ class KubernetesClient:  # pragma: no cover - 실증 대상
     def list_vcjob_briefs(self, namespace, label_selector):
         """라벨로 Volcano Job 을 나열한다 -- [{"name", "deleting", "uid", "labels", "phase"}](요청 삭제 정리, purge_runner.sweep). custom
         objects API 는 원시 JSON(camelCase)이라 deletionTimestamp 를 그대로 본다. 404(CRD 부재)는 빈 목록이 아니라
-        예외다 -- 「vcjob 없음」으로 접으면 Volcano 가 빠진 클러스터에서 정리가 남은 객체를 못 본 채 파일로 넘어간다."""
+        예외다 -- 「vcjob 없음」으로 접으면 Volcano 가 빠진 클러스터에서 정리가 남은 객체를 못 본 채 파일로 넘어간다.
+
+        쪽(_VCJOB_PAGE)마다 요약만 남기고 본문을 버린다(2026-12-12). 쪽 하나라도 실패하면(continue 만료 410 포함) 예외다 -- 일부만 본
+        목록을 전부로 돌려주면 남은 작업을 「없음」으로 읽는다."""
         self._ensure()
-        resp = self._custom.list_namespaced_custom_object(
-            self._VC["group"], self._VC["version"], namespace, self._VC["plural"],
-            label_selector=label_selector,
-            _request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS)
-        out = []
-        for item in (resp or {}).get("items") or []:
-            meta = item.get("metadata") or {}
-            out.append({"name": meta.get("name"),
-                        "deleting": meta.get("deletionTimestamp") is not None,
-                        "uid": meta.get("uid"),
-                        # 어느 잡의 vcjob 인가·끝났나(2026-12-12 -- jobs_still_in_cluster). 상태가 없으면 None(아직 시작 전)이다.
-                        "labels": dict(meta.get("labels") or {}),
-                        "phase": ((item.get("status") or {}).get("state") or {}).get("phase")})
-        return out
+        out, page = [], {}
+        while True:
+            resp = self._custom.list_namespaced_custom_object(
+                self._VC["group"], self._VC["version"], namespace, self._VC["plural"],
+                label_selector=label_selector, limit=_VCJOB_PAGE, **page,
+                _request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS) or {}
+            for item in resp.get("items") or []:
+                meta = item.get("metadata") or {}
+                out.append({"name": meta.get("name"),
+                            "deleting": meta.get("deletionTimestamp") is not None,
+                            "uid": meta.get("uid"),
+                            # 어느 잡의 vcjob 인가·끝났나(2026-12-12 -- jobs_still_in_cluster). 상태가 없으면 None(아직 시작 전)이다.
+                            "labels": dict(meta.get("labels") or {}),
+                            "phase": ((item.get("status") or {}).get("state") or {}).get("phase")})
+            token = (resp.get("metadata") or {}).get("continue")
+            if not token:
+                return out
+            page = {"_continue": token}
 
     # 슬라이스 17(큐 가시성): scheduling.volcano.sh 는 잡 제출용 _VC(batch.volcano.sh)
     # 와 다른 그룹이다. queues 는 cluster-scoped, podgroups 는 namespaced.

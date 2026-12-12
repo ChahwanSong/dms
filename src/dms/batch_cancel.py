@@ -29,7 +29,8 @@ launcher/worker pod 들이 보여」).
   - Paused 는 **끈 자식의 파드·vcjob 이 클러스터에서 사라진 뒤**에만 된다(finish_pause): 지우기 요청은 파드가 사라지기 전에 돌아오므로,
     바로 재시작하면 옛 sync 파드와 새 sync 파드가 같은 목적지를 함께 쓴다. 조회하지 못하면 모름이라 Pausing 에 머물고, 유예 뒤에도 남았으면
     그물이 다시 지운다(reterminate_jobs). Paused 가 된 **뒤에** 나타나는 객체도 있다(중단과 겹친 stepper 의 제출이 늦게 닿고 그 한 번의 삭제가
-    실패했거나 제출 결과를 모른다) -- 그래서 재시작과 취소가 클러스터를 한 번 더 본다(leftovers).
+    실패했거나 제출 결과를 모른다) -- 그래서 Paused 를 벗어나는 셋(재시작·취소·마지막 항목
+    삭제)이 클러스터를 한 번 더 본다(leftovers).
 """
 import logging
 import random

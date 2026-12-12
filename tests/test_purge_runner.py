@@ -385,7 +385,7 @@ def test_kubernetes_client_pod_briefs_report_deleting_and_vcjob_briefs():
             return SimpleNamespace(items=[pod("a", False), pod("b", True)])
 
     class Custom:
-        def list_namespaced_custom_object(self, group, version, ns, plural, label_selector, _request_timeout):
+        def list_namespaced_custom_object(self, group, version, ns, plural, label_selector, limit, _request_timeout):
             seen["vcjobs"] = (group, version, ns, plural, label_selector)
             return {"items": [{"metadata": {"name": "v1", "uid": "u-1", "labels": {"dms.io/job-id": "j1"}},
                                "status": {"state": {"phase": "Running"}}},

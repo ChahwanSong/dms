@@ -920,6 +920,11 @@ def delete_batch_item(batch_id: str, seq: int, request: Request,
         raise HTTPException(status_code=409, detail="batch_pausing")        # 읽은 뒤 일시중단이 시작됐다(원자 가드)
     if not done:
         raise HTTPException(status_code=409, detail="batch_item_not_editable")
+    if only_queued and (repo.get(batch_id) or {}).get("status") == "Completed":
+        # 마지막 남은 항목을 지워 일시중단이 끝났다(Paused → Completed) -- 이 뒤로는 재시작도 취소도 그물도 끈 잡을 다시 보지 않는다(cancel_batch
+        # 와 같은 한 번 더 보기). 일시중단한 적이 없는 배치는 끈 잡이 없어 클러스터에 묻지 않고, 조회 실패는 이벤트만 남긴다.
+        repos, adapter = request.app.state.repos, request.app.state.execution_adapter
+        reterminate_jobs(repos, adapter, leftovers(repos, adapter, batch_id, component="api") or (), component="api")
     return {"deleted": seq}
 
 
