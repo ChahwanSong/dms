@@ -1,10 +1,10 @@
 // 단계·상태 설명 문구 규칙(2026-10-12). 키가 서버 상태 목록과 같은지는 백엔드 tests/test_state_help_contract.py 가 고정한다.
 import { expect, test } from "vitest";
-import { STATE_HELP, batchStateHelp, jobStateHelp, requestStateHelp, stageHelp } from "./stateHelp";
+import { STATE_HELP, batchStateHelp, jobStateHelp, requestStateHelp, stageHelp, stoppedChildHelp } from "./stateHelp";
 
 const STATE_NAMES = ["Pending", "Planned", "Running", "Succeeded", "Failed", "Rejected", "Cancelled", "Conflict",
   "Preflight", "PreviewRunning", "ConfirmPending", "Executing", "TimedOut", "PreviewExpired", "Previewing",
-  "PreviewReady", "Completed", "Queued", "Materialized"];
+  "PreviewReady", "Completed", "Queued", "Materialized", "Cancelling", "Deleting", "Pausing", "Paused", "Stopped"];
 
 const allTexts = (): string[] => Object.values(STATE_HELP).flatMap((t) => Object.values(t as Record<string, string>));
 
@@ -24,6 +24,16 @@ test("모르는 상태는 null(설명을 지어내지 않는다), 배치 자식�
   expect(jobStateHelp("ConfirmPending")).toMatch(/「컨펌하기」/);
   expect(jobStateHelp("ConfirmPending", { batchChild: true })).toMatch(/「배치 확인」/);
   expect(jobStateHelp("Executing", { batchChild: true })).toBe(jobStateHelp("Executing"));   // 나머지는 같다
+});
+
+test("일시중단(2026-12-12): 배치 두 상태의 설명이 있고, 꺼진 자식은 취소와 다른 말을 한다", () => {
+  expect(batchStateHelp("Pausing")).toMatch(/진행 중이던 항목의 작업을 종료/);
+  expect(batchStateHelp("Paused")).toMatch(/「재시작」하기 전에는/);
+  for (const k of ["request", "job"] as const) {
+    expect(stoppedChildHelp(k)).toMatch(/배치를 일시중단해/);
+    expect(stoppedChildHelp(k)).not.toMatch(/취소/);
+    expect(stoppedChildHelp(k)).toMatch(/일부 변경이 이미 반영됐을 수 있/);
+  }
 });
 
 test("단계 설명은 흐름을 따른다(scan 은 미리보기 언급 없음)", () => {

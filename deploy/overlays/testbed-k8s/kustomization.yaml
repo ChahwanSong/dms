@@ -7,7 +7,8 @@
 #     sh deploy/overlays/guard-images.sh deploy/overlays/testbed-k8s --context dmsk8s
 #     kubectl --context dmsk8s apply -k deploy/overlays/testbed-k8s
 #   가드는 이 디렉터리의 kube-context 파일(dmsk8s)과 다른 컨텍스트를 겨누면 거부한다(exit 4) — testbed-k8s 를
-#   dms 에 apply 하는 사고를 막는다. 설치기로는 sh deploy/install.sh --context dmsk8s --site testbed-k8s --only S11(위 셋 +
+#   dms 에 apply 하는 사고를 막는다. 포탈 릴리스가 digest 로 고정한 이미지가 라이브면(2026-12-12) 이 손 apply 는 exit 3 이다 —
+#   태그만 아는 이 오버레이가 고정을 풀기 때문이라 설치기 S11 을 쓴다(라이브 digest 유지). 설치기로는 sh deploy/install.sh --context dmsk8s --site testbed-k8s --only S11(위 셋 +
 #   migrate·rollout·설정 rev 재시작). 운영(설치 순서·태그 bump·되돌림)은 deploy/testbed/README.md — 이 오버레이의 계약은 그 §3,
 #   적용은 §6-2.
 #

@@ -232,6 +232,24 @@ describe("BuildForm — 빌드하기(기본 하위 페이지)", () => {
     expect(screen.getByLabelText("태그")).toHaveValue("d75");
   });
 
+  it("라이브가 digest 로 고정돼도 태그를 읽어 다음 태그를 제안한다 (2026-12-12)", async () => {
+    // 예전 파서는 마지막 콜론 뒤(digest)를 태그로 읽어 라이브 번호를 잃었다 -- 레지스트리·이력이 비면 쓰던 사이트에 d1 을 제안했다.
+    server.use(
+      http.get("/api/admin/metrics/infra", () => HttpResponse.json({
+        components: [{ component: "dms-api", kind: "Deployment", workload: "dms-api",
+                       image: `reg.example:5000/dms:d74@sha256:${"ab".repeat(32)}`, ready: 1, desired: 1,
+                       verdict: "applied", detail: null, manifest_image: null }],
+        job_image: { live: null, manifest: null },
+      })),
+      http.get("/api/admin/registry/images", () => HttpResponse.json({ registry: "reg.example:5000", repositories: [] })),
+      http.get("/api/admin/builds", () => HttpResponse.json([])),
+    );
+    wrap();
+    await ready();
+    expect(await screen.findByText("d74")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "다음 → d75" })).toBeInTheDocument();
+  });
+
   it("신규 사이트(라이브 관례 태그·레지스트리·이력 없음)는 d1 을 제안한다", async () => {
     // 부트스트랩 이미지가 임의 태그(v1)라 라이브에서 dNN 을 못 읽고, 레지스트리에도
     // dNN 이 없고, 포탈 빌드 이력도 없다 -- 다른 사이트 번호를 잇지 않고 d1.

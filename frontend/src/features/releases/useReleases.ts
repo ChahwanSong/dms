@@ -74,7 +74,8 @@ export const useRefreshTargetsOnSettle = (active: boolean, ready: boolean) => {
 export interface SubmitReleasesBody { items: { component: string; tag: string }[] }
 // tag_verified 는 옵셔널이다 -- 구 서버(d38 이전)와 겹치는 배포 순간에 필드가
 // 없어도 배너 로직(false 일 때만 표시)이 조용히 꺼질 뿐 깨지지 않는다.
-export interface SubmitReleasesResult { items: Release[]; tag_verified?: boolean }
+// unpinned(2026-12-12): digest 를 못 읽어 태그만으로 낸 컴포넌트 이름. 빈 목록 = 모두 고정, 부재 = 옛 서버(말하지 않는다).
+export interface SubmitReleasesResult { items: Release[]; tag_verified?: boolean; unpinned?: string[] }
 
 export const useSubmitReleases = () => {
   const qc = useQueryClient();

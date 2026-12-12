@@ -9,6 +9,7 @@ import { StatusPill } from "../../components/ui/StatusPill";
 import type { PillVariant } from "../../lib/jobState";
 import type { InfraArtifactBase, InfraComponent, StateCount } from "../../lib/types";
 import { reasonText } from "../../lib/api";
+import { sameRepoTag, withoutDigest } from "../../lib/imageRef";
 
 // KPI는 잡 상태의 집합 합산이다. 옛 스텁의 요청 목록 즉석 계산은 페이지네이션
 // 상한(50건)에 걸려 총계가 거짓이 됐다 -- 백엔드 GROUP BY 집계로 바꾼다(설계 §4.1).
@@ -85,8 +86,10 @@ export function Dashboard() {
   const artifactBase = infraQ.data?.artifact_base;
   // 드리프트 = live(워크로드 파드템플릿)와 동봉 매니페스트가 "둘 다 있고" 다르다.
   // 어느 한쪽이 null 이면 비교하지 않는다 -- 추측 금지(설계 §4).
+  // 비교는 repo:tag 로 한다(2026-12-12): 릴리스가 digest 로 고정되는데 동봉 매니페스트엔 digest 가 없어, 글자 그대로 비교하면
+  // 같은 태그로 배포해도 늘 드리프트다.
   const drifted = (c: InfraComponent) =>
-    c.image != null && c.manifest_image != null && c.image !== c.manifest_image;
+    c.image != null && c.manifest_image != null && !sameRepoTag(c.image, c.manifest_image);
   return (
     <section className="space-y-5">
       <h1 className="text-2xl font-bold">대시보드</h1>
@@ -121,8 +124,8 @@ export function Dashboard() {
             <li key={c.component} className="space-y-1">
               <div className="flex items-center gap-2">
                 <span className="shrink-0">{c.component}</span>
-                <span className="text-muted text-xs truncate grow">
-                  {c.image ?? "—"}
+                <span className="text-muted text-xs truncate grow" title={c.image ?? undefined}>
+                  {c.image != null ? withoutDigest(c.image) : "—"}
                 </span>
                 {/* neutral 이다: 드리프트는 포탈 롤아웃 직후 반드시 생기는 정상
                     상태이고, 같은 행의 bad 는 이미 verdict=failed 를 뜻한다.
@@ -153,13 +156,13 @@ export function Dashboard() {
             </li>
           ))}
         </ul>
-        {jobImage?.live && jobImage?.manifest && jobImage.live !== jobImage.manifest && (
+        {jobImage?.live && jobImage?.manifest && !sameRepoTag(jobImage.live, jobImage.manifest) && (
           <p className="mt-3 text-xs text-bad">
             {/* source=db(릴리스의 job-image 오버라이드)면 apply 는 되돌리지 못한다
                 -- 같은 문구를 쓰면 거짓 경고가 된다(슬라이스 35). */}
             {jobImage.source === "db"
-              ? `잡 이미지 ${jobImage.live} · 매니페스트 ${jobImage.manifest} — 릴리스 오버라이드가 우선이라 kubectl apply 로 되돌아가지 않습니다`
-              : `잡 이미지 ${jobImage.live} · 매니페스트 ${jobImage.manifest} — 다음 kubectl apply가 매니페스트 값으로 되돌립니다`}
+              ? `잡 이미지 ${withoutDigest(jobImage.live)} · 매니페스트 ${jobImage.manifest} — 릴리스 오버라이드가 우선이라 kubectl apply 로 되돌아가지 않습니다`
+              : `잡 이미지 ${withoutDigest(jobImage.live)} · 매니페스트 ${jobImage.manifest} — 다음 kubectl apply가 매니페스트 값으로 되돌립니다`}
           </p>
         )}
       </Card>

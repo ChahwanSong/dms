@@ -156,7 +156,9 @@ def metrics_infra(request: Request):
                  "workload": spec["workload"], "image": None, "ready": None,
                  "desired": None, "verdict": None, "detail": None,
                  # 비교는 프론트가 한다 -- 서버는 "이 이미지를 만든 소스 트리의
-                 # 매니페스트" 값을 정직하게 실어줄 뿐이다(설계 §2.1/§3). 단 다른
+                 # 매니페스트" 값을 정직하게 실어줄 뿐이다(설계 §2.1/§3). 라이브 글자도
+                 # 그대로다 -- 포탈 릴리스 뒤에는 digest 로 고정돼 있어(2026-12-12) 프론트가
+                 # `@sha256:…` 을 떼고 비교한다(lib/imageRef.ts, 잡 이미지도 같다). 단 다른
                  # 사이트의 레지스트리를 가리키는 동봉값(포탈 밖 부트스트랩 빌드가
                  # 실어 온 테스트베드 태그)은 이 사이트의 기준이 아니라 None 으로
                  # 접는다(manifest_tags.site_image).

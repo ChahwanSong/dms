@@ -19,7 +19,14 @@ def test_request_and_job_help_cover_every_server_state():
 def test_batch_help_covers_every_batch_state():
     # Cancelling(2026-10-16): 취소 라우트가 쓰는 비종단 상태 -- orchestrator 가 굴리지 않고 종단도 아니라 위 두 목록 밖이다.
     # Deleting(2026-11-19): 배치 단위 백그라운드 삭제의 묘비 -- 비종단, 되돌리기 없음(repositories/batches.DELETING).
-    assert set(HELP["batch"]) == set(_BATCH_DRIVEN) | set(_TERMINAL_BATCH) | {"Cancelling", "Deleting"}
+    # Pausing·Paused(2026-12-12): 배치 일시중단 -- 끄는 중·재시작을 기다림(repositories/batches.PAUSE_STATES), 둘 다 비종단이고 굴리지 않는다.
+    assert set(HELP["batch"]) == (set(_BATCH_DRIVEN) | set(_TERMINAL_BATCH)
+                                  | {"Cancelling", "Deleting", "Pausing", "Paused"})
+
+
+def test_stopped_child_help_keys():
+    # 배치 일시중단으로 꺼진 자식(2026-12-12): DB 상태는 Cancelled 라 위 request·job 표(= 서버 열거)에 넣지 않고 따로 둔다.
+    assert set(HELP["stopped_child"]) == {"request", "job"}
 
 
 def test_stage_help_keys():

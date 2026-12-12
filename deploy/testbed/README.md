@@ -405,13 +405,17 @@ API `https://10.10.10.1:6444` — **testbed IaC 밖**, 2026-10-26 d3 멀티 클�
 
   ```bash
   kubectl --context dmsk8s -n dms delete job dms-migrate --ignore-not-found
-  sh deploy/overlays/guard-images.sh deploy/overlays/testbed-k8s --context dmsk8s   # 0 통과 · 3 이미지 · 4 컨텍스트 · 5 hostPath
+  sh deploy/overlays/guard-images.sh deploy/overlays/testbed-k8s --context dmsk8s   # 0 통과 · 2 라이브 못 읽음 · 3 이미지 · 4 컨텍스트 · 5 hostPath
   kubectl --context dmsk8s apply -k deploy/overlays/testbed-k8s
   kubectl --context dmsk8s -n dms wait --for=condition=complete job/dms-migrate --timeout=180s
   kubectl --context dmsk8s -n dms rollout status deployment/dms-api
   kubectl --context dmsk8s -n dms rollout status deployment/dms-controller
   kubectl --context dmsk8s -n dms rollout status daemonset/dms-agent
   ```
+
+  포탈 릴리스가 이미지를 digest 로 고정해 두면(2026-12-12 — 포탈로 낸 뒤에는 늘 그렇다) 커밋된 오버레이는 태그만 알아서 이 가드가 **exit 3 「태그는 같고 라이브만 digest
+  로 고정」** 으로 멈춘다 — 손 apply 가 그 고정을 풀기 때문이다. 위 「권장」의 설치기 S11 을 쓴다(라이브 digest 를 유지해 `app-pinned` 로 적용 — deploy/README §2h).
+  `ALLOW_IMAGE_CHANGE=1` 로는 열리지 않고, 일부러 풀 때만 `ALLOW_UNPIN=1` 이다(deploy/README §3-3).
 
 - **base(`deploy/k8s`)를 raw 로 apply 하지 않는다**(`00-namespace.yaml` 만 예외 — deploy/README §3-1): `20-config.yaml` 을 raw 로 올리면
   오버레이의 사이트 값(`DMS_USER_ALLOWED_OPERATIONS`·`DMS_JOB_IMAGE` 등)이 base 값으로 돌아가고, 워크로드는 자리표시자 이미지라 pull 에서 실패한다.

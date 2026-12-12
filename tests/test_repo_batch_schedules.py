@@ -355,6 +355,8 @@ def test_lost_fire_rolls_back_the_round_boundary_too(repos):
     ("Previewing", "batch_schedule_batch_running"),
     ("PreviewReady", "batch_schedule_awaiting_confirm"),
     ("Cancelling", "batch_schedule_batch_cancelling"),
+    ("Pausing", "batch_schedule_batch_paused"),
+    ("Paused", "batch_schedule_batch_paused"),
     ("Weird", "batch_not_rescannable"),
 ])
 def test_non_terminal_batch_skips_that_slot_only(repos, status, reason):

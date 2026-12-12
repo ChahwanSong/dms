@@ -18,6 +18,8 @@
 #   env ADDON_INSTALL=never  서드파티 애드온이 없으면(A) 설치하지 않고 FAIL + 「클러스터 운영자에게 요청」(기본 auto).
 #   env ALLOW_IMAGE_CHANGE=1 / ALLOW_HOSTPATH_CHANGE=1  guard-images.sh 의 exit 3·5 를 연다(의도한 앱 이미지·hostPath 변경 — 전역이라 모든 층의
 #                    가드를 연다. 애드온·플랫폼 층의 이미지 교체는 --upgrade-addon <x> 로 그 층만, ⑦ 리뷰 2).
+#   env ALLOW_UNPIN=1  S11 이 라이브의 digest 고정을 유지하지 않고 태그만으로 적용한다(2026-12-12 — 고정한 digest 가 레지스트리에서 사라졌고
+#                    포탈도 쓸 수 없을 때의 탈출구. 같은 태그의 옛 이미지를 캐시한 노드는 옛 이미지로 돈다 — 새 태그가 더 안전하다).
 #   env PORTAL_DOMAIN·PORTAL_VIP·CACERT  S8 ingress-probe(Traefik 이 도는 노드 :443 — SNI·Host = PORTAL_DOMAIN)와 S12 의 `curl --resolve` 대상
 #                    (없으면 render.env 의 값 — values.env 의 PORTAL_DOMAIN·PORTAL_VIP). CACERT 를 주면 curl 이 인증서 체인까지 검증한다.
 #   env VERIFY_NO_PROBES=1  S12 에서 파드를 띄우는 검사(PG 경로 대조)를 건너뛴다(라이브 사이트를 순수 읽기로 다시 볼 때 — ingress-probe 는
@@ -49,7 +51,9 @@
 #   S9b Volcano(감지대로 — C 면 건드리지 않는다) → DMS 모양 vcjob server dry-run(install-detect.py vcjob).
 #   S10 pv-check → db-volumes → precheck → db-cluster → 900초 폴링(readyInstances ≥ 1·dms-pg-rw Endpoints·currentPrimary Ready — 전부 Ready 를
 #       기다리되 시간 초과에 ≥ 1 이면 WARN, 0 이면 FAIL) → 경로 대조(contrast) → db-backup → 첫 덤프(Complete·Failed 를 함께 본다).
-#   S11 시크릿 게이트 → 앱 이미지 확인 → guard-images(3·4·5) → migrate Job 지움 → `apply -k`(client-side — 포탈 릴리스가 strategic-merge 로
+#   S11 시크릿 게이트 → 앱 이미지 확인 → 라이브의 digest 고정 읽기(2026-12-12: 포탈 릴리스가 <reg>/<repo>:<tag>@sha256:… 로 고정한 워크로드는
+#       repo:tag 가 렌더와 같으면 그 digest 를 유지하는 래퍼 app-pinned 로 적용한다 — 고정이 없으면 app 그대로. 읽기 실패 = 모름 = 멈춤, 고정한
+#       digest 가 레지스트리에 없으면 FAIL) → guard-images(3·4·5) → migrate Job 지움 → `apply -k`(client-side — 포탈 릴리스가 strategic-merge 로
 #       image 를 바꾼다) → 설정(dms-config·dms-secrets 의 resourceVersion)이 바뀌었는데 파드가 그대로인 워크로드를 고르고 나머지는 설정 표지를
 #       바로 쓴다 → migrate 완료·롤아웃 대기(ds/dms-agent 는 노드 수 비례 상한 — 계산을 [INFO] 로 보인다) → 고른 워크로드 rollout restart(성공 즉시
 #       표지, 같은 대기) → 마스터 `dms` 이미지 사전 pull(pull-probe.py --nodes <마스터>, 실패는 WARN).
@@ -201,7 +205,7 @@ envfail() { printf '  [FAIL] %s\n' "$1" >&2; finish FAIL 2; }
 # VERIFY_NO_PROBES 도 싣는다 — 빠진 재개 줄을 붙이면 CACERT 없는 VIP readyz 가 TLS 실패(000)로 WARN 이 되어 입구 문제를 「Avi 미개통」으로
 # 읽게 했다(2026-11-03 ⑦ 리뷰 2).
 _envp() {
-  for _v in ADDON_INSTALL ALLOW_IMAGE_CHANGE ALLOW_HOSTPATH_CHANGE SELINUX_PROBE_IMAGE VALUES_ENV CACERT PORTAL_DOMAIN PORTAL_VIP VERIFY_NO_PROBES; do
+  for _v in ADDON_INSTALL ALLOW_IMAGE_CHANGE ALLOW_HOSTPATH_CHANGE ALLOW_UNPIN SELINUX_PROBE_IMAGE VALUES_ENV CACERT PORTAL_DOMAIN PORTAL_VIP VERIFY_NO_PROBES; do
     eval "_x=\${$_v:-}"
     [ -n "$_x" ] || continue
     case "$_x" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/:@=,+-]*) printf "%s='%s' " "$_v" "$_x" ;; *) printf '%s=%s ' "$_v" "$_x" ;; esac
@@ -320,6 +324,14 @@ app_images() {
     | tr -d "\"'" | grep "^$REGISTRY/" | sort -u
 }
 dms_image() { app_images | grep "^$REGISTRY/dms:" | head -n 1; }
+app_image_of() {   # $1 = Deployment|DaemonSet, $2 = 이름 → 앱 렌더의 그 워크로드 본 컨테이너 이미지(kustomize 출력 모양은 guard-images.sh 의 추출과 같다)
+  kc kustomize "$RDIR/app" 2>/dev/null | awk -v k="$1" -v n="$2" '
+    /^kind: / { hit = ($2 == k); name = ""; inc = 0; next }
+    hit && /^  name: / && name == "" { name = $2 }
+    hit && /^      containers:$/ { inc = (name == n); next }
+    inc && /^      [^ -]/ { inc = 0 }
+    inc && /^      (- |  )image: / { print $NF; exit }' | tr -d "\"'"
+}
 
 # --- 감지(install-detect.py — 읽기 전용) ----------------------------------------------------------------------------------------
 DETECTED=0
@@ -462,7 +474,7 @@ guard() {   # $1 = 렌더 층(Deployment 가 있는 층) — 이미지(3)·컨�
     # 애드온·플랫폼 층에 전역 ALLOW_IMAGE_CHANGE=1 을 권하면 _envp 가 그 값을 이후 모든 재개 줄에 실어 S11 의 앱 가드(포탈 릴리스 되돌림 방지)까지
     # 열린 채 남는다 — 층별로 안내한다(2026-11-03 ⑦ 리뷰 2, prod README 「업그레이드」·deploy/README §2e-5 와 같은 규칙).
     3) case "$1" in
-         app) die "가드 거부(이미지 변경) — app: values.env 의 DMS_TAG·DMS_AGENT_TAG·MFU_TAG 를 라이브에 맞추거나 'live'(포탈 릴리스를 되돌리지 않게). 의도한 앱 이미지 변경이면 ALLOW_IMAGE_CHANGE=1 $(again)" ;;
+         app|app-pinned) die "가드 거부(이미지 변경) — app: values.env 의 DMS_TAG·DMS_AGENT_TAG·MFU_TAG 를 라이브에 맞추거나 'live'(포탈 릴리스를 되돌리지 않게). 의도한 앱 이미지 변경이면 ALLOW_IMAGE_CHANGE=1 $(again)$([ "$1" = app ] || printf '. 위 live 가 태그는 같고 digest 만 다르면 방금 포탈이 다시 릴리스한 것이다 — 그대로 다시: %s' "$(again)")" ;;
          *) _x=$(guard_addon "$1")
             die "가드 거부(이미지 변경) — $1: 라이브 이미지가 렌더(lock digest·버전)와 다르다. 의도한 교체면 그 층에서만 연다: $(base_cmd) --only $CUR$DETECT_ARGS --upgrade-addon $_x$([ "$_x" = registry ] && printf '(마스터 전부 crictl pull 먼저 — deploy/README §2e-5)'). 전역 ALLOW_IMAGE_CHANGE=1 은 S11 의 앱 가드까지 열므로 쓰지 않는다" ;;
        esac ;;
@@ -524,6 +536,87 @@ check_app_images() {   # DMS 3종(상류가 없다 — lock 밖)이 REGISTRY 에
     _code=$(http_code -I -H "Accept: $ACCEPT" "$_url/v2/${_ref%%:*}/manifests/${_ref##*:}")
     if [ "$_code" = 200 ]; then ok "레지스트리에 ${_ref} 있음"; else APP_MISSING="$APP_MISSING ${_ref}(HTTP ${_code:-?})"; fi
   done
+}
+# --- digest 고정 유지(S11, 2026-12-12) ------------------------------------------------------------------------------------------
+# 포탈 릴리스는 이미지를 <reg>/<repo>:<tag>@sha256:… 로 고정한다 — 같은 태그를 다시 빌드해 재배포해도 노드의 옛 캐시(IfNotPresent)로 돌지 않게.
+# 렌더는 태그만 알므로 그대로 apply 하면 설정만 바꾼 S11 이 그 고정을 조용히 푼다(뜻하지 않은 롤아웃 + 옛 이미지). 그래서 repo:tag 가 렌더와 같고
+# 라이브가 고정돼 있으면 그 digest 를 얹는 래퍼 kustomization(app-pinned, resources ../app)으로 적용한다. kustomize 의 images 변환기는 이미지 이름
+# 단위라 api 와 controller 의 digest 가 다를 때(한쪽만 재배포) 나눌 수 없어 워크로드별 patch 로 쓴다.
+is_digest() {   # sha256:<소문자 hex 64> 전체 일치만 — 라이브 이미지·레지스트리 헤더는 외부 값이고 이 값은 YAML 에 들어간다
+  case "$1" in sha256:*) _hex=${1#sha256:} ;; *) return 1 ;; esac
+  [ "${#_hex}" = 64 ] || return 1
+  case "$_hex" in *[!0123456789abcdef]*) return 1 ;; esac
+}
+manifest_head() {   # $1 = 레지스트리 URL, $2 = 리포, $3 = 태그|digest → MH_CODE(HTTP 코드) MH_DIGEST(모르면 빈 값) MH_V2(1 = v2 레지스트리의 응답)
+  # shellcheck disable=SC2046 # 낱말 셋으로 나눈다
+  set -- $(curl --noproxy '*' -s -m 10 -I -H "Accept: $ACCEPT" -w 'http_code: %{http_code}\n' "$1/v2/$2/manifests/$3" 2>/dev/null | tr -d '\r' | awk '
+    { k = tolower($1) }
+    k == "docker-content-digest:" && $2 ~ /^sha256:[0-9a-f]+$/ { d = $2 }
+    k == "docker-distribution-api-version:" { v = 1 }
+    k == "http_code:" && $2 ~ /^[0-9]+$/ { c = $2 }
+    END { print (c == "" ? "000" : c), (v ? 1 : 0), d }')
+  MH_CODE=${1:-000} MH_V2=${2:-0} MH_DIGEST=${3:-}
+  is_digest "$MH_DIGEST" || MH_DIGEST=""
+}
+short_digest() { printf '%.19s…' "$1"; }   # sha256:<앞 12자> — 사람용
+pin_patch() {   # $1 = apiVersion, $2 = kind, $3 = 이름, $4 = 이미지, $5… = <containers|initContainers>/<컨테이너 이름> → patches 항목 하나(strategic merge — name 으로 합친다)
+  printf '  - patch: |-\n      apiVersion: %s\n      kind: %s\n      metadata:\n        name: %s\n        namespace: %s\n' "$1" "$2" "$3" "$NS"
+  printf '      spec:\n        template:\n          spec:\n'
+  _pi=$4; shift 4
+  for _c in "$@"; do printf '            %s:\n              - name: %s\n                image: "%s"\n' "${_c%%/*}" "${_c#*/}" "$_pi"; done
+}
+pin_app() {   # → APP_LAYER(app | app-pinned). 클러스터는 읽기만 한다.
+  APP_LAYER=app
+  _pdir="$RDIR/app-pinned"
+  rm -rf "$_pdir"                  # 매 실행 새로 — 렌더러가 $RDIR 를 통째로 바꾸지만 낡은 래퍼가 쓰일 길을 여기서도 끊는다
+  if [ "${ALLOW_UNPIN:-0}" = 1 ]; then info "ALLOW_UNPIN=1 — 라이브의 digest 고정을 유지하지 않는다(태그만으로 적용)"; return; fi
+  : > "$WORK/pins"; _gone=""
+  for _w in "deploy dms-api Deployment api" "deploy dms-controller Deployment controller" "ds dms-agent DaemonSet agent"; do
+    # shellcheck disable=SC2086 # 낱말 넷으로 나눈다
+    set -- $_w
+    _name=$2 _kind=$3 _ctr=$4
+    # 없음(첫 설치)은 --ignore-not-found 의 성공 + 빈 값, 읽기 실패는 모름이다 — 모름을 「고정 없음」으로 보면 순간 장애가 고정을 푼다.
+    if ! _live=$(kcn get "$1" "$_name" --ignore-not-found -o "jsonpath={.spec.template.spec.containers[?(@.name==\"$_ctr\")].image}" 2> "$WORK/pin.err"); then
+      sed 's/^/    /' "$WORK/pin.err" | tail -n 3 >&2
+      unknown "라이브 $_name 의 이미지를 읽지 못했다 — digest 로 고정돼 있는지 모른 채 적용하지 않는다(모름 ≠ 고정 없음). 확인한 뒤: $(again)"
+    fi
+    case "$_live" in *@*) ;; *) continue ;; esac
+    _img=$(app_image_of "$_kind" "$_name")
+    [ -n "$_img" ] || die "앱 렌더에서 $_name 의 이미지를 찾지 못했다 — 라이브의 digest 고정을 유지할 수 있는지 모른다(kubectl --context $CTX kustomize $RDIR/app)"
+    [ "${_live%%@*}" = "$_img" ] || continue          # 태그가 다르다 — 의도한 변경인지는 가드(3)가 가른다
+    _dig=${_live#*@}
+    is_digest "$_dig" || die "라이브 $_name 의 digest 고정이 sha256:<64 hex> 모양이 아니다 — 설치기가 유지할 수 없다. 포탈에서 그 태그를 다시 릴리스한 뒤: $(again)"
+    reg_url "${_img%%/*}"
+    _repo=${_img#*/}; _tag=${_repo##*:}; _repo=${_repo%:*}
+    # 「없다」는 v2 레지스트리 자신의 404 뿐이다(프록시·엉뚱한 서버의 404 는 모름 — 서버 쪽 registry.manifest_digest 와 같은 규칙).
+    manifest_head "$REG_URL" "$_repo" "$_dig"
+    case "$MH_CODE/$MH_V2" in
+      200/*) ;;
+      404/1) _gone="$_gone $_name($_repo@$(short_digest "$_dig"))"; continue ;;
+      *) warn "$_name: 고정한 digest $(short_digest "$_dig") 가 레지스트리에 있는지 모른다(HTTP $MH_CODE) — 고정은 유지한다" ;;
+    esac
+    manifest_head "$REG_URL" "$_repo" "$_tag"
+    _now=$MH_DIGEST; [ "$MH_CODE" = 200 ] || _now=""
+    if [ -z "$_now" ]; then _note=" (레지스트리의 $_tag 가 지금 가리키는 digest 는 모름)"
+    elif [ "$_now" = "$_dig" ]; then _note=""
+    else _note=" — 레지스트리의 $_tag 는 지금 $(short_digest "$_now")(다시 빌드됨): 새 빌드를 쓰려면 포탈에서 재배포(관리 → 릴리스)"; fi
+    info "$_name: $_tag 을(를) 라이브 digest $(short_digest "$_dig") 로 고정 유지$_note"
+    case "$_name" in
+      dms-agent) pin_patch apps/v1 "$_kind" "$_name" "$_img@$_dig" "containers/$_ctr" ;;
+      # api·controller 는 initContainer migrate 도 같은 이미지다(포탈도 둘을 함께 patch 한다) — 하나만 고정하면 옛 이미지가 migrate 를 돌린다.
+      *) pin_patch apps/v1 "$_kind" "$_name" "$_img@$_dig" "containers/$_ctr" initContainers/migrate ;;
+    esac >> "$WORK/pins"
+    # migrate Job 은 라이브가 없다(S11 이 지우고 다시 만든다) — 같은 dms 이미지인 dms-api 의 digest 를 쓴다.
+    [ "$_name" != dms-api ] || pin_patch batch/v1 Job dms-migrate "$_img@$_dig" containers/migrate >> "$WORK/pins"
+  done
+  [ -z "$_gone" ] || die "라이브가 고정한 digest 가 레지스트리에 없다(HTTP 404):$_gone — 파드가 다른 노드에 다시 뜨면 pull 하지 못한다(같은 태그를 다시 빌드한 뒤 GC 했거나 이미지를 지웠다, deploy/README §2e-5). 포탈이 떠 있으면 관리 → 릴리스에서 같은 태그를 재배포한 뒤 $(again). 포탈도 쓸 수 없으면 레지스트리에 있는 다른 태그를 values 에 넣고 ALLOW_IMAGE_CHANGE=1 로, 그 태그뿐이면 ALLOW_UNPIN=1 $(again)"
+  [ -s "$WORK/pins" ] || return 0
+  mkdir -p "$_pdir" || envfail "$_pdir 를 만들지 못했다"
+  [ ! -f "$RDIR/app/kube-context" ] || cp "$RDIR/app/kube-context" "$_pdir/"      # 가드가 같은 컨텍스트 고정을 본다
+  { echo "# deploy/install.sh S11 이 만든 래퍼 — 앱 렌더(../app) + 라이브의 digest 고정. 매 실행 새로 만든다(손으로 고치지 않는다)."
+    printf 'apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - ../app\npatches:\n'
+    cat "$WORK/pins"; } > "$_pdir/kustomization.yaml"
+  APP_LAYER=app-pinned
 }
 _lock_has() { grep -v '^#' "$HERE/images.lock" | awk '{print $1}' | grep -q "^$1:"; }
 lock_skips() {   # lock 줄 가운데 이 사이트가 받지 않는 것(남의 애드온·레지스트리 없음) → push·대조에서 뺀다
@@ -983,16 +1076,17 @@ stage_S11() {
   secrets_gate
   if [ -n "$RCIP" ] && [ "$REGISTRY" = "$RCIP:$RPORT" ]; then
     check_app_images
-    pf_close
     [ -z "$APP_MISSING" ] || die "S5 미완: 클러스터 내 레지스트리에 없는 DMS 이미지 —$APP_MISSING($(again S5))"
   fi
-  guard app
+  pin_app
+  pf_close
+  guard "$APP_LAYER"
   _cfg_before=$(config_rev)
   _tmpls="deploy/dms-api=$(tmpl_sum deploy/dms-api) deploy/dms-controller=$(tmpl_sum deploy/dms-controller) ds/dms-agent=$(tmpl_sum ds/dms-agent)"
   # migrate Job 은 spec 불변이라 이미지가 바뀌면 apply 가 못 고친다 — 다시 돌도록 먼저 지운다(멱등, 없으면 무시).
   kcn delete job dms-migrate --ignore-not-found >/dev/null 2>&1
-  kc apply -k "$RDIR/app" > "$WORK/app.out" 2>&1 || { tail -n 15 "$WORK/app.out" >&2; die "앱 apply -k 실패(위 오류)"; }
-  ok "앱 apply -k $RDIR/app(client-side)"
+  kc apply -k "$RDIR/$APP_LAYER" > "$WORK/app.out" 2>&1 || { tail -n 15 "$WORK/app.out" >&2; die "앱 apply -k 실패(위 오류)"; }
+  ok "앱 apply -k $RDIR/$APP_LAYER(client-side)"
   # 설정 해시(설계 S11): dms-config·dms-secrets 는 envFrom·KeyRef 라 바뀌어도 파드가 그대로다. 그 둘의 resourceVersion(값이 아니다 — 비밀을 다루지
   # 않는다)을 워크로드 어노테이션(설정 표지)에 남겨 두고, 바뀌었는데 이번 apply 가 파드를 바꾸지 않았으면(파드 템플릿 그대로) rollout restart.
   # 「파드를 바꿨나」는 apply 전후 .spec.template 지문(tmpl_sum)으로 본다 — 지문이 바뀜 ⇔ 새 ReplicaSet·ControllerRevision ⇔ 파드 교체.

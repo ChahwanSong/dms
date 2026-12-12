@@ -377,7 +377,8 @@ def batch_hold(repos, settings, batch, items, *, ack_fingerprint) -> "Verdict | 
           sync 에 delete 를 켬)도 「다름」이다 -- 지문이 있을 때만 비교하면 동의 없는 root 미러 삭제가 주기적으로 돈다
           (설계 비판 #5).
       11') 쏠 수 있는 종단 배치인데 스토리지가 준비 상태(Ready·Degraded)가 아니다 → skipped storage_not_ready(일시적이라
-          멈추지 않는다 -- 쏘면 자식이 전부 같은 사유로 거부된다)."""
+          멈추지 않는다 -- 쏘면 자식이 전부 같은 사유로 거부된다).
+    비종단 배치(진행·확인 대기·취소·**일시중단**(2026-12-12) 중)는 그 회차만 건너뛴다 -- 스케줄이 사람이 멈춘 배치를 다시 켜지 않는다."""
     if batch is None:
         # 정상 경로에선 배치 삭제(두 경로 모두)가 스케줄도 지운다 -- 여기 오는 것은 경합·변조의 잔재다.
         return _pause(reason_code="batch_not_found")
@@ -401,6 +402,10 @@ def batch_hold(repos, settings, batch, items, *, ack_fingerprint) -> "Verdict | 
             return _skip(reason_code="batch_schedule_awaiting_confirm")
         if status == "Cancelling":
             return _skip(reason_code="batch_schedule_batch_cancelling")
+        # 일시중단(2026-12-12): 재시작할 때까지 회차를 건너뛴다. 위의 지문 대조가 먼저다 -- 중단 중에 파괴적 배치의 항목을 고치면
+        # 동의한 내용이 바뀐 것이라 건너뜀이 아니라 일시정지(batch_schedule_batch_changed)가 맞다.
+        if status in ("Pausing", "Paused"):
+            return _skip(reason_code="batch_schedule_batch_paused")
         # 묘비(Deleting, 2026-11-19 -- 백그라운드 배치 단위 삭제 중)는 명시적으로 쏘지 않는다. 묘비 트랜잭션이 스케줄 행을 지우므로
         # 보통은 여기 오지 않는다(이미 판정 중이던 회차의 그물).
         if status == "Deleting":

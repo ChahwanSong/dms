@@ -31,6 +31,8 @@ import time
 
 import httpx
 
+from .image_ref import is_digest
+
 logger = logging.getLogger(__name__)
 
 # 페이지 상한 -- 폴링 화면(targets)이 부르므로 끝없이 따라가지 않는다. 레지스트리 기본
@@ -242,7 +244,10 @@ def manifest_digest_lookup(registry: str, repository: str, tag: str) -> "tuple[s
     _is_registry_not_found -- 태그 목록의 「리포 없음」과 같은 규칙)뿐이고, 연결 실패·5xx·인증 실패·레지스트리가 아닌
     서버의 404 는 (None, False) = 모름이다. 삭제 라우트가 「이미 없음」(404)과 「레지스트리 오류」(502)를 이것으로
     가른다(2026-11-11): 둘을 None 하나로 접던 때는 레지스트리가 응답하지 않아 아무것도 지우지 못했는데 화면이 「이미
-    없음」으로 성공 쪽에 셌다."""
+    없음」으로 성공 쪽에 셌다.
+
+    헤더 값은 `sha256:<64hex>` 전체 일치가 아니면(헤더 없음·이상한 값) 모름이다(2026-12-12): 릴리스가 이 값을 이미지
+    참조에 그대로 박으므로, 레지스트리가 아닌 서버의 200 이나 손상된 헤더가 파드 spec 으로 들어가면 안 된다."""
     url = f"http://{registry}/v2/{repository}/manifests/{tag}"
     try:
         response = _head_manifest(url)
@@ -253,7 +258,11 @@ def manifest_digest_lookup(registry: str, repository: str, tag: str) -> "tuple[s
         logger.warning("registry digest fetch failed repo=%s tag=%s: %s",
                        repository, tag, exc)
         return None, False
-    return response.headers.get("Docker-Content-Digest"), False
+    digest = response.headers.get("Docker-Content-Digest")
+    if not is_digest(digest):
+        logger.warning("registry digest header missing or malformed repo=%s tag=%s", repository, tag)
+        return None, False
+    return digest, False
 
 
 def _head_manifest(url: str):

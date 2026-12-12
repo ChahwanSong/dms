@@ -17,6 +17,13 @@ def _num(mapping, snake, camel, default=0):
     return default if value is None else int(value)
 
 
+def _template_annotations(obj):
+    """파드 템플릿의 어노테이션(없으면 {}). 같은 태그 재배포가 파드를 새로 만들게 했는지 확인하는 유일한 흔적이다
+    (rollout_watcher.REDEPLOY_ANNOTATION, 2026-12-12) -- 이미지 글자는 재배포 전후가 같을 수 있다."""
+    template = (obj.get("spec") or {}).get("template") or {}
+    return dict((template.get("metadata") or {}).get("annotations") or {})
+
+
 def _images(obj):
     spec = obj.get("spec") or {}
     template = spec.get("template") or {}
@@ -181,6 +188,7 @@ def normalize_deployment(obj: dict) -> dict:
         "conditions": _conditions(status),
         "images": _images(obj),
         "security_contexts": _security_contexts(obj),
+        "template_annotations": _template_annotations(obj),
     }
 
 
@@ -202,6 +210,7 @@ def normalize_daemonset(obj: dict) -> dict:
                                     "numberMisscheduled"),
         "images": _images(obj),
         "security_contexts": _security_contexts(obj),
+        "template_annotations": _template_annotations(obj),
     }
 
 

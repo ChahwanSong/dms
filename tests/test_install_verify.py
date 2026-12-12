@@ -25,6 +25,7 @@ FAKE_CURL = r'''#!/bin/sh
 echo "$*" >> "$FAKE_CURL_LOG"
 for a; do url=$a; done
 case "$url" in
+  http://127.0.0.1:41234/v2/*) case " ${FAKE_DIGEST_404:-} " in *" ${url##*/manifests/} "*) printf 404 ;; *) printf '%s' "${FAKE_DIGEST_CODE:-200}" ;; esac ;;
   https://*) printf '%s' "${FAKE_CURL_443:-200}" ;;
   http://*) printf '%s' "${FAKE_CURL_80:-000}" ;;
 esac
@@ -175,6 +176,68 @@ def test_verify_verdicts(vrig, over, scenario, env, rc, needle, tag):
     assert any(needle in ln for ln in _lines(r, tag)), (needle, tag, r.stdout)
     want_fail = 1 if rc else 0
     assert (len(_lines(r, "FAIL")) >= 1) == bool(want_fail), r.stdout
+
+
+# --- digest 로 고정한 이미지(2026-12-12 — 포탈 릴리스가 <태그>@sha256:… 로 고정한다) ------------------------------------------------
+
+DIG_A, DIG_B = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+
+
+def _pinned_world(**over):
+    w = good_world(**over)
+    w["workloads"]["dms-api"]["image"] += "@" + DIG_A
+    w["workloads"]["dms-controller"]["image"] += "@" + DIG_A
+    w["workloads"]["dms-agent"]["image"] += "@" + DIG_B
+    return w
+
+
+def _pf(vrig):
+    return [c for c in vrig.kube() if "port-forward" in c]
+
+
+def test_verify_reads_the_tag_under_a_pin_and_heads_each_pinned_digest(vrig):
+    r = vrig.run(_pinned_world())
+    assert r.returncode == 0 and _lines(r, "WARN") == [], r.stdout
+    assert "레지스트리에 dms:d7 있음" in r.stdout                                   # '@' 뒤를 떼지 않으면 hex 를 태그로 읽어 늘 FAIL 이었다
+    assert "고정 digest 있음 — dms:d7@sha256:aaaaaaaaaaaa…" in r.stdout and "고정 digest 있음 — dms-agent:d7@sha256:bbbbbbbbbbbb…" in r.stdout
+    assert _pf(vrig) == ["--context known -n dms port-forward svc/dms-registry :5000"]
+    heads = [c for c in vrig.paths["curl"].read_text().splitlines() if "/manifests/" in c]
+    assert [c.rsplit("/v2/", 1)[1] for c in heads] == [f"dms/manifests/{DIG_A}", f"dms-agent/manifests/{DIG_B}"]   # api·controller 는 한 번
+    assert all(" -I " in c and "application/vnd.oci.image.manifest.v1+json" in c and "--noproxy" in c for c in heads), heads
+    pids = [int(x) for x in Path(str(vrig.world_path) + ".pf-pids").read_text().split()]
+    assert pids and not any(Path(f"/proc/{p}").exists() for p in pids)             # port-forward 를 남기지 않는다
+
+
+def test_verify_without_pins_opens_no_port_forward(vrig):
+    r = vrig.run(good_world())
+    assert r.returncode == 0 and _pf(vrig) == [] and "digest" not in r.stdout, r.stdout
+
+
+def test_verify_a_missing_pinned_digest_is_fail_and_an_unanswered_one_is_unknown(vrig):
+    r = vrig.run(_pinned_world(), None, FAKE_DIGEST_404=DIG_B)
+    fails = _lines(r, "FAIL")
+    assert r.returncode == 1 and len(fails) == 1 and "라이브 dms-agent:d7 가 고정한 digest sha256:bbbbbbbbbbbb…" in fails[0], r.stdout
+    assert "같은 태그를 재배포" in fails[0]
+    r = vrig.run(_pinned_world(), None, FAKE_DIGEST_CODE="503")
+    assert r.returncode == 0 and len([x for x in _lines(r, "WARN") if "있는지 모른다(HTTP 503" in x]) == 2, r.stdout
+    r = vrig.run(_pinned_world(pf_fail=True))                                     # port-forward 가 안 열린다 — 모름이지 실패가 아니다
+    assert r.returncode == 0 and len([x for x in _lines(r, "WARN") if "있는지 모른다(HTTP 000" in x]) == 2, r.stdout
+
+
+def test_verify_a_deleted_tag_under_a_live_pin_is_a_warning(vrig):
+    # pull 은 digest 로 가므로 태그가 없다고 「pull 하지 못한다」는 거짓이다 — 받을 수 있는지는 digest 판정이 말한다.
+    r = vrig.run(_pinned_world(tags='{"name":"dms","tags":["d6"]}'))
+    assert r.returncode == 0 and any("라이브 태그 d7 가 없다 — 라이브는 digest 로 고정돼 있다" in x for x in _lines(r, "WARN")), r.stdout
+
+
+def test_verify_skips_pins_of_another_registry_and_odd_image_text(vrig, tmp_path):
+    mark = tmp_path / "pwned"
+    w = _pinned_world()
+    w["workloads"]["dms-api"]["image"] = f"reg.example:5000/dms:d7@{DIG_A}"         # 클러스터 내 레지스트리가 아니다 — 물을 곳이 아니다
+    w["workloads"]["dms-controller"]["image"] = f"10.96.0.50:5000/d$(touch {mark})*:d7@{DIG_A}"
+    r = vrig.run(w)
+    heads = [c for c in vrig.paths["curl"].read_text().splitlines() if "/manifests/" in c]
+    assert [c.rsplit("/v2/", 1)[1] for c in heads] == [f"dms-agent/manifests/{DIG_B}"] and not mark.exists(), (r.stdout, heads)
 
 
 def test_verify_passes_the_ca_to_the_ingress_probe_and_skips_it_without_a_domain(vrig):

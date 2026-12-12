@@ -747,6 +747,8 @@ def _apply_migrations(db: Database) -> None:
             component TEXT NOT NULL,
             image TEXT NOT NULL,
             tag TEXT NOT NULL,
+            -- digest: 제출 때 레지스트리에서(무응답이면 이력의 마지막 Applied 행에서) 읽어 image 에 고정한 값(2026-12-12). NULL = 고정
+            -- 안 됨 또는 옛 행.
             digest TEXT,
             state TEXT NOT NULL,
             reason_code TEXT,
@@ -758,6 +760,11 @@ def _apply_migrations(db: Database) -> None:
             -- 람다) "지난 틱에 몇 노드까지 갔나"를 인스턴스에 담아 둘 수 없다 --
             -- 회수 시계를 정체 기준으로 재려면 이 값이 행에 남아야 한다.
             progress INTEGER,
+            -- redeploy(2026-12-12): 값 있음 = 라이브와 리포·태그가 같거나 라이브를 못 읽었다 -> 이미지 글자가 같아도 파드를
+            -- 새로 만들어야 한다(rollout_watcher 가 파드 템플릿 어노테이션으로 강제·확인). 값은 제출 때 만든 난수다 -- 행 id 만
+            -- 쓰면 DB 를 복원해 id 가 되풀이될 때 템플릿에 남은 옛 값과 같아 아무것도 재시작하지 않고 Applied 로 닫힌다.
+            -- NULL(보통 릴리스·옛 API 가 만든 행) = 이미지 글자 비교만.
+            redeploy TEXT,
             actor TEXT NOT NULL,
             applied_at TEXT NOT NULL)""",
         "CREATE INDEX IF NOT EXISTS idx_releases_component ON releases (component, id)",
@@ -1054,6 +1061,8 @@ def _ensure_columns(db):
         ("releases", "reason_code", "TEXT"),
         ("releases", "seq", "INTEGER"),
         ("releases", "progress", "INTEGER"),
+        # 2026-12-12 같은 태그 재배포 표지 -- 이중 경로 규약. 기배포 행은 NULL = 종전 동작.
+        ("releases", "redeploy", "TEXT"),
         # 슬라이스 32 배치 실행 제어 -- 기배포 DB 는 CREATE 를 다시 안 탄다(슬라이스
         # 14 의 실 500 교훈: 양쪽에 넣지 않으면 라이브에서만 컬럼이 없다).
         ("batches", "priority", "TEXT"),

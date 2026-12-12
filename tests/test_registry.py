@@ -5,6 +5,7 @@ from dms import registry
 from dms.registry import delete_manifest, fetch_repo_tags, manifest_digest, manifest_digest_lookup
 
 V2 = {"Docker-Distribution-Api-Version": "registry/2.0"}
+DIGEST = "sha256:" + "ab" * 32
 
 
 def _resp(status, *, json=None, headers=None, text=None, method="GET", url="http://pkg-01:5000/"):
@@ -190,11 +191,11 @@ def test_manifest_calls_also_use_the_anonymous_token(monkeypatch, fn):
         if h.get("Authorization") != "Bearer t2":
             return _resp(401, headers={"WWW-Authenticate": 'Bearer realm="https://registry.example:8443/auth/t"'}, method=m)
         if m == "HEAD":
-            return _resp(200, headers={"Docker-Content-Digest": "sha256:abc"}, method=m)
+            return _resp(200, headers={"Docker-Content-Digest": DIGEST}, method=m)
         return _resp(202, method=m)
     _serve(monkeypatch, handler)
     if fn == "digest":
-        assert manifest_digest("registry.example", "dms", "d1") == "sha256:abc"
+        assert manifest_digest("registry.example", "dms", "d1") == DIGEST
     else:
         assert delete_manifest("registry.example", "dms", "sha256:abc") == "ok"
 
@@ -317,8 +318,8 @@ def test_token_realm_on_another_host_is_refused(monkeypatch, caplog):
 def test_digest_lookup_separates_registry_not_found_from_unknown(monkeypatch):
     # 삭제 라우트는 이 구분으로 404(이미 없음)와 502(레지스트리 오류)를 낸다 -- 무응답을 「없음」으로 접으면 아무것도 못 지운
     # 삭제가 화면에서 성공 쪽(「이미 없음」)으로 세진다.
-    _serve(monkeypatch, lambda m, u, h: _resp(200, headers={"Docker-Content-Digest": "sha256:abc"}, method=m))
-    assert manifest_digest_lookup("reg:5000", "dms", "d1") == ("sha256:abc", False)
+    _serve(monkeypatch, lambda m, u, h: _resp(200, headers={"Docker-Content-Digest": DIGEST}, method=m))
+    assert manifest_digest_lookup("reg:5000", "dms", "d1") == (DIGEST, False)
     _serve(monkeypatch, lambda m, u, h: _resp(404, headers=V2, method=m))       # 레지스트리 자신의 404
     assert manifest_digest_lookup("reg:5000", "dms", "d1") == (None, True)
     _serve(monkeypatch, lambda m, u, h: _resp(404, method=m))                   # 레지스트리가 아닌 서버의 404
@@ -331,3 +332,14 @@ def test_digest_lookup_separates_registry_not_found_from_unknown(monkeypatch):
     _serve(monkeypatch, boom)                                                    # 무응답
     assert manifest_digest_lookup("reg:5000", "dms", "d1") == (None, False)
     assert manifest_digest("reg:5000", "dms", "d1") is None                     # 옛 호출자 계약(None) 그대로
+
+
+@pytest.mark.parametrize("header", [
+    None, "", "sha256:abc", "sha256:" + "AB" * 32, "sha256:" + "ab" * 33, "sha512:" + "ab" * 64,
+    DIGEST + " ", DIGEST + ",x", "ab" * 32])
+def test_malformed_digest_header_is_unknown_not_a_value(monkeypatch, header):
+    # 2026-12-12: 릴리스가 이 값을 이미지 참조에 그대로 박는다 -- 레지스트리가 아닌 서버의 200(헤더 없음)이나 손상된 헤더가
+    # 파드 spec 으로 들어가면 안 된다. 「없음」도 아니다(모름 -- 삭제 라우트는 502).
+    headers = {} if header is None else {"Docker-Content-Digest": header}
+    _serve(monkeypatch, lambda m, u, h: _resp(200, headers=headers, method=m))
+    assert manifest_digest_lookup("reg:5000", "dms", "d1") == (None, False)

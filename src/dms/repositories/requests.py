@@ -330,6 +330,17 @@ class RequestsRepository:
             if storage_name in (p.get("storage"), p.get("source_storage"),
                                 p.get("destination_storage")):
                 return True
+        # 일시중단된 배치(2026-12-12)는 살아 있는 자식이 없어 위 조회에 안 보이지만 재시작하면 같은 상대 경로를 다시 돈다 -- 그 사이
+        # 경로를 바꾸면 자동 실행 배치가 사람이 본 적 없는 뿌리에서 돈다(rm 이면 삭제다). 한 배치의 항목은 모두 같은 스토리지(쌍)라
+        # (domain.validate_batch) 남은 첫 항목만 본다.
+        for r in self._db.query(
+                """SELECT i.payload FROM batch_items i
+                     JOIN (SELECT x.batch_id, MIN(x.seq) AS seq FROM batch_items x JOIN batches b ON b.batch_id = x.batch_id
+                            WHERE b.status IN ('Pausing', 'Paused') AND x.status IN ('Queued', 'Stopped', 'Materialized')
+                            GROUP BY x.batch_id) f ON f.batch_id = i.batch_id AND f.seq = i.seq"""):
+            p = load_json(r["payload"])
+            if storage_name in (p.get("storage"), p.get("source_storage"), p.get("destination_storage")):
+                return True
         return False
 
     def record_result(self, request_id, terminal_state, *, reason_code=None,
@@ -442,4 +453,27 @@ class RequestsRepository:
             f"""SELECT 1 AS x FROM requests
                 WHERE requester_id = :req AND state NOT IN ({placeholders})
                 LIMIT 1""", params)
+        if row is None:
+            # 일시중단된 배치(2026-12-12)는 재시작하면 이 요청자의 새 자식을 만든다 -- 소유자를 지우면 전부 거부된다.
+            row = self._db.query_one(
+                "SELECT 1 AS x FROM batches WHERE requester_id = :req AND status IN ('Pausing', 'Paused') LIMIT 1",
+                {"req": requester_id})
         return row is not None
+
+    def stopped_by_pause_ids(self, request_ids) -> "set[str]":
+        """이 요청들 가운데 배치 일시중단이 끈 자식(화면 표기 「Stopped」): Cancelled + 결과 사유 stopped_by_batch_pause 이고 그 배치가 아직
+        있고 취소되지 않았다. 중단 뒤 배치를 취소했거나 배치가 지워졌으면(지우는 중 포함) 빠진다 -- 재시작할 수 없으니 「Cancelled」로 보여야
+        한다(취소된 배치의 기록을 지운다고 자식이 「Stopped」로 돌아가지 않게). DB 의 사유는 고쳐 쓰지 않고 여기서 파생한다."""
+        out = set()
+        ids = list(dict.fromkeys(request_ids))
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            names = ", ".join(f":r{n}" for n in range(len(chunk)))
+            out.update(r["request_id"] for r in self._db.query(
+                f"""SELECT r.request_id FROM requests r JOIN results x ON x.request_id = r.request_id
+                      JOIN batches b ON b.batch_id = r.batch_id
+                     WHERE r.request_id IN ({names}) AND r.state = 'Cancelled'
+                       AND x.reason_code = 'stopped_by_batch_pause'
+                       AND b.status NOT IN ('Cancelling', 'Cancelled', 'Deleting')""",
+                {f"r{n}": v for n, v in enumerate(chunk)}))
+        return out

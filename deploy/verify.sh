@@ -11,7 +11,8 @@
 #   띄우지 않는 HTTPS GET(설치 호스트 → 노드 :443)이라 그대로 돈다.
 #   PORTAL_DOMAIN 이 없으면 Traefik·VIP 경유 HTTPS 검사는 건너뛴다(앱·DB 의 readyz 는 apiserver 서비스 프록시로 늘 본다).
 # 검사(S12): 마이그레이션·워크로드 · 이미지 · CNPG(readyInstances·dms-pg-rw) · Available 여분 PV · PG 경로 대조 · CronJob 마지막 성공 ·
-#   레지스트리 Ready·태그 · 입구(2026-11-16 — 클러스터의 Traefik: Ingress dms/dms-portal-traefik 존재·class, ingress-probe.sh = Traefik 이 도는
+#   레지스트리 Ready·태그·고정한 digest(2026-12-12 — 포탈 릴리스가 digest 로 고정한 워크로드가 있을 때만, port-forward 로 HEAD) ·
+#   입구(2026-11-16 — 클러스터의 Traefik: Ingress dms/dms-portal-traefik 존재·class, ingress-probe.sh = Traefik 이 도는
 #   노드마다 :443 readyz·인증서 — UNKNOWN(설치 호스트가 노드 :443 에 못 닿음)은 WARN) · 애드온 요약 ·
 #   readyz(apiserver 서비스 프록시 = 앱·DB 판정 · `--resolve <FQDN>:443:<VIP>` = 입구 — 응답 없음(000)은 Avi VS-443 미개통일 수 있어 WARN, 다른 코드는
 #   FAIL — 2026-11-03 ⑦ 리뷰 1) · http 80(404 = Traefik web 진입점에 DMS 라우터 없음 — 정상 INFO, 200 = 평문 노출 WARN — router.entrypoints 어노테이션).
@@ -53,6 +54,7 @@ W(){ printf '  [WARN] %s\n' "$1"; w=$((w+1)); }
 F(){ printf '  [FAIL] %s\n' "$1"; f=$((f+1)); }
 I(){ printf '  [INFO] %s\n' "$1"; }
 H(){ printf '\n== %s ==\n' "$1"; }
+ACCEPT='application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
 py_ok() { command -v python3 >/dev/null 2>&1 && [ -n "$RDIR" ]; }
 
 H "1. 마이그레이션 / 워크로드"
@@ -70,9 +72,14 @@ aw=$(kubectl -n "$NS" get ds dms-agent -o jsonpath='{.status.desiredNumberSchedu
   && P "dms-agent ${ar}/${aw}" || F "dms-agent ${ar:-0}/${aw:-0}"
 
 H "2. 이미지 (live)"
+PINNED=""            # 포탈 릴리스가 digest 로 고정한 이미지(<reg>/<repo>:<tag>@sha256:…) — 4절이 레지스트리에 남아 있는지 본다
 for kind_name in "deploy/dms-api" "deploy/dms-controller" "daemonset/dms-agent"; do
   img=$(kubectl -n "$NS" get "$kind_name" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || echo "?")
   I "$kind_name → ${img:-?}"
+  case "$img" in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/:@-]*) ;;       # 이미지 참조 문법 밖 — 아래에서 낱말로 나누고 URL 에 넣지 않는다
+    *@sha256:*) case " $PINNED " in *" $img "*) ;; *) PINNED="$PINNED $img" ;; esac ;;
+  esac
 done
 API_IMG=$(kubectl -n "$NS" get deploy dms-api -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
 
@@ -120,12 +127,45 @@ if kubectl -n "$NS" get svc dms-registry >/dev/null 2>&1 || [ -n "$RCIP" ]; then
   if [ -n "$RCIP" ]; then [ "$svcip" = "$RCIP" ] && P "Service clusterIP $svcip == REGISTRY_CLUSTER_IP" || F "Service clusterIP ${svcip:-없음} != REGISTRY_CLUSTER_IP $RCIP"; fi
   # 태그 — apiserver 서비스 프록시(읽기 GET, port-forward 없이). 라이브 dms 이미지 태그가 레지스트리에 있어야 새 노드·재스케줄이 받는다.
   tags=$(kubectl get --raw "/api/v1/namespaces/$NS/services/http:dms-registry:http/proxy/v2/dms/tags/list" 2>/dev/null)
-  live_tag=${API_IMG##*:}
+  _i=${API_IMG%%@*}; live_tag=${_i##*:}          # digest 고정(@sha256:…)이면 떼고 태그를 본다 — 떼지 않으면 hex 를 태그로 읽어 늘 FAIL 이다
   case "$tags" in
     *"\"$live_tag\""*) P "레지스트리에 dms:$live_tag 있음(라이브 dms-api 태그)" ;;
-    *'"tags"'*) F "레지스트리 dms 태그 목록에 라이브 태그 $live_tag 가 없다 — 새 노드·재스케줄이 pull 하지 못한다" ;;
+    *'"tags"'*)
+      if [ "$_i" = "$API_IMG" ]; then F "레지스트리 dms 태그 목록에 라이브 태그 $live_tag 가 없다 — 새 노드·재스케줄이 pull 하지 못한다"
+      # digest 로 고정한 이미지는 pull 이 digest 로 간다 — 태그가 없어도 받는지는 아래 digest 판정이 본다.
+      else W "레지스트리 dms 태그 목록에 라이브 태그 $live_tag 가 없다 — 라이브는 digest 로 고정돼 있다(받을 수 있는지는 아래 digest 줄, install.sh S5·S11 은 이 태그에서 멈춘다)"; fi ;;
     *) W "레지스트리 태그를 읽지 못했다(apiserver 서비스 프록시) — install.sh --only S5 로 대조" ;;
   esac
+  # 고정한 digest(2026-12-12): 같은 태그를 다시 빌드하면 태그는 새 digest 를 가리키므로 위 태그 판정이 PASS 여도 라이브가 고정한 옛 digest 는 GC 로
+  # 사라졌을 수 있다 — 그러면 새 노드·재스케줄이 pull 하지 못한다. 서비스 프록시(--raw)는 Accept 헤더를 못 실어 OCI 매니페스트에 404 를 내므로
+  # port-forward 로 HEAD 한다. 고정한 워크로드가 없으면 아무것도 하지 않는다.
+  _pins="" _port=""
+  for _im in $PINNED; do
+    case "$_im" in "${svcip:-?}":*/*) _pins="$_pins $_im"; _port=${_im#*:}; _port=${_port%%/*} ;; esac
+  done
+  if [ -n "$_pins" ]; then
+    _pflog=$(mktemp); _pfpid=""
+    trap '[ -z "$_pfpid" ] || kill "$_pfpid" 2>/dev/null; rm -f "$_pflog"' EXIT
+    trap 'exit 130' INT TERM
+    ( exec kubectl --context "$CTX" -n "$NS" port-forward svc/dms-registry ":$_port" ) > "$_pflog" 2>&1 &
+    _pfpid=$!; _lp=""; _n=0
+    while [ "$_n" -lt 15 ]; do
+      _lp=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9][0-9]*\) .*/\1/p' "$_pflog" | head -n 1)
+      [ -z "$_lp" ] && kill -0 "$_pfpid" 2>/dev/null || break
+      sleep 1; _n=$((_n+1))
+    done
+    for _im in $_pins; do
+      _d=${_im#*@}; _r=${_im%%@*}; _t=${_r##*/}; _r=${_r#*/}; _r=${_r%:*}
+      code=000
+      [ -z "$_lp" ] || code=$(curl --noproxy '*' -s -m 10 -I -o /dev/null -w '%{http_code}' -H "Accept: $ACCEPT" "http://127.0.0.1:$_lp/v2/$_r/manifests/$_d" 2>/dev/null || true)
+      case "$code" in
+        200) P "레지스트리에 고정 digest 있음 — $_t@$(printf '%.19s' "$_d")…" ;;
+        404) F "라이브 $_t 가 고정한 digest $(printf '%.19s' "$_d")… 가 레지스트리에 없다 — 새 노드·재스케줄이 pull 하지 못한다: 포탈 관리 → 릴리스에서 같은 태그를 재배포(deploy/README §9-3)" ;;
+        *) W "라이브 $_t 가 고정한 digest $(printf '%.19s' "$_d")… 가 레지스트리에 있는지 모른다(HTTP ${code:-000} — port-forward·레지스트리 확인)" ;;
+      esac
+    done
+    kill "$_pfpid" 2>/dev/null; wait "$_pfpid" 2>/dev/null; _pfpid=""; rm -f "$_pflog"
+  fi
 else
   I "클러스터 내 레지스트리 없음(external 사이트)"
 fi

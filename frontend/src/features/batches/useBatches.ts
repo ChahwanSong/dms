@@ -12,6 +12,16 @@ import { BATCH_ITEMS_PAGE_SIZE, headerOf, pageOf, payloadsOf, reasonsOf, type Ba
 // 있는 척한다(진짜 차단은 서버 409 batch_not_deletable).
 const BATCH_TERMINAL = new Set(["Completed", "Cancelled"]);
 export const isBatchTerminal = (status: string) => BATCH_TERMINAL.has(status);
+// 상세 폴링 간격(2026-12-12). 일시중단된 배치(Paused)는 종단이 아니지만 사람이 재시작·취소를 누를 때까지 변하지 않는다 -- 2.5초마다
+// 다시 읽지 않고 15초로 늦춘다(다른 탭·운영자의 재시작은 그 안에 보인다; 이 화면의 재시작·취소는 _refresh 가 바로 다시 읽는다).
+// 끄는 중(Pausing)은 곧 바뀌므로 그대로다.
+export const BATCH_PAUSED_POLL_MS = 15_000;
+const pollMs = (status: string | undefined, base: number): number | false =>
+  BATCH_TERMINAL.has(status ?? "") ? false : status === "Paused" ? BATCH_PAUSED_POLL_MS : base;
+// 머리가 멈추거나 느려지는 상태로 **넘어가는** 순간인가 -- 항목·사유를 한 번 더 받을 때(아래 useBatchItems 주석의 이유). 일시중단도
+// 같다: 마지막 자식들이 멈춘 항목(Stopped)으로 적히는 것과 Paused 가 되는 것이 거의 동시라, 항목의 앞선 조회가 15초 동안 남는다.
+const settledNow = (was: string | undefined, status: string | undefined): boolean =>
+  was !== undefined && was !== status && (BATCH_TERMINAL.has(status ?? "") || status === "Paused");
 // 배치 연산(2026-10-21 rm 추가). 「미리보기 → 「배치 확인」」을 거치는 연산 = 서버 domain.confirm_gated(scan 밖 전부)의
 // 화면 쪽 거울. 화면은 **명시 집합**으로 본다: 모르는 연산 문자열(DB 신뢰 경계)을 확인 흐름이라고 추정해 「확인하면
 // 삭제됩니다」 같은 문장을 지어내지 않는다(서버는 그런 행을 fail-closed 로 게이트에 묶는다 — 화면은 말을 아낀다).
@@ -75,7 +85,7 @@ export const useBatch = (id: string) =>
       if (batchGone(q.state.error)) return false;
       const d = q.state.data as BatchHeader | undefined;
       if (d === undefined) return q.state.status === "error" ? false : 2500;
-      return BATCH_TERMINAL.has(d.status) ? false : 2500;
+      return pollMs(d.status, 2500);
     },
     refetchOnWindowFocus: (q) => !batchGone(q.state.error),
     refetchOnReconnect: (q) => !batchGone(q.state.error) });
@@ -94,7 +104,7 @@ export const useBatchItems = (id: string, params: BatchItemsParams, batchStatus:
   useEffect(() => {
     const was = seen.current;
     seen.current = batchStatus;
-    if (was !== undefined && was !== batchStatus && BATCH_TERMINAL.has(batchStatus ?? "")) {
+    if (settledNow(was, batchStatus)) {
       void qc.invalidateQueries({ queryKey: ["batch", id, "items"] });
     }
   }, [qc, id, batchStatus]);
@@ -108,7 +118,7 @@ export const useBatchItems = (id: string, params: BatchItemsParams, batchStatus:
       return pageOf(await apiGet<unknown>(`/api/admin/batches/${id}?${p}`), params);
     },
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === id ? prev : undefined),
-    refetchInterval: (q) => (batchGone(q.state.error) || BATCH_TERMINAL.has(batchStatus ?? "") ? false : 2500),
+    refetchInterval: (q) => (batchGone(q.state.error) ? false : pollMs(batchStatus, 2500)),
     refetchOnWindowFocus: (q) => !batchGone(q.state.error) });
 };
 // 사유 요약(?view=reasons, 2026-12-09 -- BatchReasonSummary). 키는 ["batch", id, "reasons"] -- 접두 ["batch", id] 유지(위 useBatch
@@ -123,14 +133,13 @@ export const useBatchReasons = (id: string, batchStatus: string | undefined) => 
   useEffect(() => {
     const was = seen.current;
     seen.current = batchStatus;
-    if (was !== undefined && was !== batchStatus && BATCH_TERMINAL.has(batchStatus ?? "")) {
+    if (settledNow(was, batchStatus)) {
       void qc.invalidateQueries({ queryKey: ["batch", id, "reasons"] });
     }
   }, [qc, id, batchStatus]);
   return useQuery({ queryKey: ["batch", id, "reasons"],
     queryFn: async () => reasonsOf(await apiGet<unknown>(`/api/admin/batches/${id}?view=reasons`)),
-    refetchInterval: (q) => (batchGone(q.state.error) || BATCH_TERMINAL.has(batchStatus ?? "")
-      ? false : BATCH_REASONS_POLL_MS),
+    refetchInterval: (q) => (batchGone(q.state.error) ? false : pollMs(batchStatus, BATCH_REASONS_POLL_MS)),
     refetchOnWindowFocus: (q) => !batchGone(q.state.error) });
 };
 // 가벼운 전 항목(?view=payloads -- seq·payload·status): 현재 항목 CSV·rm 항목 추가의 겹침 즉답이 **창을 열었을 때만** 한 번
@@ -385,6 +394,10 @@ export const useRerunFailed = (id: string) => _action(id, "rerun-failed");
 // 취소 본문은 선택: 「이 배치의 스케줄도 끄기」를 켰을 때만 disable_schedule: true 를 싣는다(2026-11-16 -- 서버가 취소와 같은
 // 트랜잭션에서 끈다. 취소 뒤 :disable 을 따로 부르면 그 사이 Cancelled(종단)를 본 회차가 다시 돌 수 있다). 그 밖엔 본문 없음.
 export const useCancelBatch = (id: string) => _action<{ disable_schedule: true } | void>(id, "cancel");
+// 일시중단·재시작(2026-12-12, 본문 없음). 일시중단 = 새 항목을 막고 진행 중 자식을 끝낸다(Previewing·PreviewReady·Running 만 -- 응답은
+// Pausing 이거나, 멈출 것이 없었으면 Completed 일 수 있다: 결과는 다시 읽은 머리가 말한다). 재시작 = 멈춘 항목을 처음부터(Paused 만).
+export const usePauseBatch = (id: string) => _action(id, "pause");
+export const useResumeBatch = (id: string) => _action(id, "resume");
 // 자동 확인(sync·rm) 끄기(어느 상태에서나 -- 진행 중 브레이크). 켜기는 생성·실행 설정 변경(특권 게이트)뿐이다.
 // 서버는 생략(skip_preview_by)까지 같은 UPDATE 로 지운다(2026-12-08) -- 결과는 「직접 확인」.
 export const useDisableAutoConfirm = (id: string) => _action(id, "auto-confirm-off");

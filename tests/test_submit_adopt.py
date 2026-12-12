@@ -1241,7 +1241,7 @@ def test_batch_cancel_stop_reclaims_the_object_a_lost_ref_left_behind(db, monkey
     k8s = _StrictK8s()
     vcjob = _to_execution_lost(repos, k8s, monkeypatch, rid, jid)
     stepper = JobStepper(repos, _volcano(repos, k8s), settings=_Settings())
-    monkeypatch.setattr(stepper, "_batch_cancelling", lambda job: True)
+    monkeypatch.setattr(stepper, "_batch_stop_reason", lambda job: "cancelled_by_batch")
     assert stepper.run_once()[jid] == "Cancelled"
     assert ("Job", vcjob) in k8s.deleted and ("Pod", k8s.created[0]) not in k8s.deleted   # 기록된 preflight 는 대상 아님
     assert len(_events(repos, rid, "unrecorded_reclaimed")) == 1

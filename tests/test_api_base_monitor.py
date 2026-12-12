@@ -389,7 +389,7 @@ def test_healthz_runs_on_the_event_loop(db, tmp_path):
 
 def _pod(name, conditions):
     return SimpleNamespace(
-        metadata=SimpleNamespace(name=name, deletion_timestamp=None),
+        metadata=SimpleNamespace(name=name, deletion_timestamp=None, labels={"app": "x"}),
         spec=SimpleNamespace(node_name="w1", containers=[SimpleNamespace(name="api", image="i")]),
         status=SimpleNamespace(phase="Running", container_statuses=[], conditions=conditions))
 
@@ -398,7 +398,7 @@ def test_list_pod_briefs_reports_the_ready_condition():
     cond = lambda t, s: SimpleNamespace(type=t, status=s)    # noqa: E731
     pods = [_pod("a", [cond("PodScheduled", "True"), cond("Ready", "True")]),
             _pod("b", [cond("Ready", "False")]), _pod("c", None),
-            SimpleNamespace(metadata=SimpleNamespace(name="d", deletion_timestamp=None),
+            SimpleNamespace(metadata=SimpleNamespace(name="d", deletion_timestamp=None, labels=None),
                             spec=SimpleNamespace(node_name="w1", containers=[]),
                             status=SimpleNamespace(phase="Pending", container_statuses=[]))]   # conditions 속성 없음
     c = KubernetesClient("dms")

@@ -4,7 +4,7 @@ import {
 } from "lucide-react";
 import { Card } from "../../components/ui/Card";
 import { StatusPill } from "../../components/ui/StatusPill";
-import { requestStateHelp } from "../../lib/stateHelp";
+import { requestPill, stoppedByPause } from "../../lib/jobState";
 import { Button } from "../../components/ui/Button";
 import { CancelButton } from "../../components/ui/CancelButton";
 import { ApiError, reasonText } from "../../lib/api";
@@ -80,8 +80,10 @@ function ExpiryLine({ job }: { job: DataJob }) {
   );
 }
 
-export function OutcomeCard({ req, jobs, models, cancelRequest, cancelJob, jobsLoading = false }: {
+export function OutcomeCard({ req, jobs, models, cancelRequest, cancelJob, jobsLoading = false, isAdmin = false }: {
   req: RequestDetail; jobs: DataJob[] | null; models: JobStagesModel[];
+  // 「배치로 가기」(배치 일시중단으로 멈춘 자식)의 갈 곳 -- 배치 상세는 관리자 화면이다(BatchRefLink 와 같은 규칙).
+  isAdmin?: boolean;
   cancelRequest: ReturnType<typeof useCancelRequest>;
   // 배너 전용 잡 취소 훅(잡 카드의 훅과 나눈다 -- 실패 문구가 누른 쪽에만 뜨게, JobCard 와 같은 원칙).
   cancelJob: ReturnType<typeof useCancelJob>;
@@ -95,6 +97,8 @@ export function OutcomeCard({ req, jobs, models, cancelRequest, cancelJob, jobsL
   const n = outcome.next;
   const actions = n?.actions ?? [];
   const primary = actions[0];
+  // 배치 일시중단으로 꺼진 작업(2026-12-12)의 사유는 실패가 아니다 -- 적색 대신 중립 글자.
+  const stopped = stoppedByPause(req);
   return (
     <Card className={`border-l-4 ${TONE_BORDER[outcome.tone]}`}>
       <div className="flex flex-wrap items-start gap-3">
@@ -104,7 +108,7 @@ export function OutcomeCard({ req, jobs, models, cancelRequest, cancelJob, jobsL
           {outcome.subtitle && <p className="mt-0.5 text-sm text-ink/70 break-keep">{outcome.subtitle}</p>}
         </div>
         {/* 요청 pill 은 페이지에서 여기 한 번만(e2e E6: Succeeded 배지 = 요청 1 + 잡 N). */}
-        <span className="ml-auto shrink-0"><StatusPill state={req.state} help={requestStateHelp(req.state)} /></span>
+        <span className="ml-auto shrink-0"><StatusPill {...requestPill(req.state, stopped)} /></span>
       </div>
       {req.reason_code && (
       <dl className="mt-3 grid grid-cols-1 gap-x-4 gap-y-1 text-sm sm:grid-cols-[max-content_minmax(0,1fr)]">
@@ -117,7 +121,7 @@ export function OutcomeCard({ req, jobs, models, cancelRequest, cancelJob, jobsL
             "—" 도 거짓 표시다. 「사유」 dt 는 페이지에서 여기 하나뿐이다(단계 행의 실패
             문장엔 라벨을 달지 않는다). 대상·절대경로는 「요청 내용」 카드로 옮겼다(한 사실은 한 곳에만). */}
         <dt className="text-ink/70">사유</dt>
-        <dd className="text-bad break-keep">{reasonText(req.reason_code)}</dd>
+        <dd className={`break-keep ${stopped ? "text-ink/70" : "text-bad"}`}>{reasonText(req.reason_code)}</dd>
       </dl>
       )}
       {n && (
@@ -164,6 +168,11 @@ export function OutcomeCard({ req, jobs, models, cancelRequest, cancelJob, jobsL
                     ) : null;
                   case "newJob":
                     return <Link key={a} to="/jobs/new" className={LINK_BTN}>새 작업 제출</Link>;
+                  case "openBatch":
+                    if (typeof req.batch_id !== "string" || req.batch_id === "") return null;
+                    return isAdmin && req.batch_exists !== false
+                      ? <Link key={a} to={`/admin/batches/${req.batch_id}`} className={LINK_BTN}>배치로 가기</Link>
+                      : <Link key={a} to={batchJobsPath(req.batch_id)} className={LINK_BTN}>이 배치의 작업 보기</Link>;
                   case "cancelJob":
                     // 초점 잡 취소(2026-10-12). 파괴적 동작이라 첫 행동이어도 primary 로 칠하지 않는다(cancelRequest 와 같다) --
                     // 빨강 아웃라인(CancelButton)으로 눈에 띄게만 한다.

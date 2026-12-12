@@ -51,7 +51,8 @@ spec:
 """
 
 # 가짜 kubectl: 모든 호출을 FAKE_LOG 에 한 줄씩 남긴다. get 은 워크로드 이름별 FAKE_LIVE_<이름(-→_)> 를 라이브
-# 이미지로 돌려주고, 없으면 NotFound(= 첫 설치).
+# 이미지로 돌려주고, 없으면 NotFound(= 첫 설치 — --ignore-not-found 면 진짜처럼 성공 + 빈 값). initContainer 조회는 FAKE_INIT_<이름>
+# (없으면 본 컨테이너와 같은 이미지), FAKE_GET_FAIL=1 이면 모든 get 이 연결 실패다.
 FAKE_KUBECTL = r"""#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_LOG"
 if [ "$1" = "kustomize" ]; then cat "$FAKE_RENDER"; exit 0; fi
@@ -67,6 +68,7 @@ if [ "$1" = "config" ]; then
   esac
   exit 1
 fi
+if [ -n "${FAKE_GET_FAIL:-}" ]; then echo 'Unable to connect to the server: dial tcp: i/o timeout' >&2; exit 1; fi
 name=$(printf '%s\n' "$*" | sed -n 's/.* get [a-z]* \([a-z-]*\) .*/\1/p' | tr '-' '_')
 eval "live=\${FAKE_LIVE_$name:-}"
 case "$*" in
@@ -75,7 +77,9 @@ case "$*" in
     if [ -n "$live" ]; then eval "hp=\${FAKE_HP_$name:-}"; printf '%b' "$hp"; exit 0; fi
     echo 'Error from server (NotFound)' >&2; exit 1 ;;
 esac
+case "$*" in *initContainers*) eval "live=\${FAKE_INIT_$name-$live}" ;; esac
 if [ -n "$live" ]; then printf '%s' "$live"; exit 0; fi
+case "$*" in *--ignore-not-found*) exit 0 ;; esac
 echo 'Error from server (NotFound)' >&2; exit 1
 """
 
@@ -192,6 +196,104 @@ def test_image_change_is_still_refused_on_the_right_context(tmp_path):
     assert "Deployment/dms-api: live=reg/dms:k0 -> overlay=reg/dms:k1" in r.stderr
     r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", live=live, extra_env={"ALLOW_IMAGE_CHANGE": "1"})
     assert r.returncode == 0, (r.stdout, r.stderr)
+
+
+# --- digest 고정(2026-12-12 — 포탈 릴리스가 <태그>@sha256:… 로 고정한다) ------------------------------------------------
+
+DIG_A, DIG_B = "sha256:" + "a1" * 32, "sha256:" + "b2" * 32
+
+# api 만 — 본 컨테이너 + initContainer migrate(kustomize 출력 모양: 키 정렬, containers 다음 initContainers).
+RENDERED_INIT = """\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dms-api
+  namespace: dms
+spec:
+  template:
+    spec:
+      containers:
+      - env:
+        - name: image
+          value: "x"
+        image: reg/dms:k1
+        name: api
+      initContainers:
+      - args:
+        - migrate
+        image: reg/dms:k1
+        name: migrate
+      volumes: []
+"""
+
+
+def test_unpinning_the_same_tag_is_refused_even_with_allow_image_change(tmp_path):
+    # 태그는 같아 되돌림처럼 보이지 않지만, 손 apply 는 포탈 릴리스의 digest 고정을 푼다 — 옛 같은 태그를 캐시한 노드가 옛 이미지로 돈다.
+    ovl = _overlay(tmp_path, "dmsk8s\n", name="testbed-k8s")
+    live = {**LIVE_SAME, "FAKE_LIVE_dms_api": f"reg/dms:k1@{DIG_A}"}
+    for extra in (None, {"ALLOW_IMAGE_CHANGE": "1"}):
+        r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", live=live, extra_env=extra)
+        assert r.returncode == 3, (extra, r.stdout, r.stderr)
+        assert f"Deployment/dms-api: live=reg/dms:k1@{DIG_A} -> overlay=reg/dms:k1" in r.stderr
+        assert "sh deploy/install.sh --context dmsk8s --site testbed-k8s --only S11" in r.stderr and "ALLOW_UNPIN=1" in r.stderr
+        assert "포탈 릴리스를 되돌릴 수 있음" not in r.stderr                       # 태그 되돌림 안내와 섞지 않는다
+    r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", live=live, extra_env={"ALLOW_UNPIN": "1"})
+    assert r.returncode == 0 and "digest 고정 풀기 허용" in r.stdout and "변경 없음" not in r.stdout, (r.stdout, r.stderr)
+
+
+def test_unpin_advice_names_the_site_of_a_rendered_layer(tmp_path):
+    for layer in ("app", "app-pinned"):
+        d = tmp_path / ".rendered" / "prod" / layer
+        d.mkdir(parents=True)
+        (d / "kustomization.yaml").write_text("resources: []\n")
+        r, _ = _run(tmp_path, d, "--context", "dms", live={**LIVE_SAME, "FAKE_LIVE_dms_agent": f"reg/dms-agent:k1@{DIG_A}"})
+        assert r.returncode == 3 and "--context dms --site prod --only S11" in r.stderr, (layer, r.stderr)
+
+
+def test_a_different_tag_under_a_pin_is_an_image_change_not_an_unpin(tmp_path):
+    ovl = _overlay(tmp_path, "dmsk8s\n")
+    live = {**LIVE_SAME, "FAKE_LIVE_dms_api": f"reg/dms:k0@{DIG_A}"}
+    r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", live=live, extra_env={"ALLOW_UNPIN": "1"})
+    assert r.returncode == 3 and "ALLOW_IMAGE_CHANGE=1" in r.stderr, (r.stdout, r.stderr)
+    r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", live=live, extra_env={"ALLOW_IMAGE_CHANGE": "1"})
+    assert r.returncode == 0, (r.stdout, r.stderr)
+
+
+def test_the_pinned_wrapper_render_matches_the_live_pin_and_another_digest_is_a_change(tmp_path):
+    # 설치기의 app-pinned 렌더: 이미지가 digest 까지 같으면 통과, 그 사이 포탈이 다른 digest 로 릴리스했으면(경합) 되돌림이라 거부.
+    ovl = _overlay(tmp_path, "dmsk8s\n")
+    rendered = RENDERED.replace("reg/dms:k1", f"reg/dms:k1@{DIG_A}")
+    r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", rendered=rendered, live={**LIVE_SAME, "FAKE_LIVE_dms_api": f"reg/dms:k1@{DIG_A}"})
+    assert r.returncode == 0 and "변경 없음" in r.stdout, (r.stdout, r.stderr)
+    for now in (f"reg/dms:k1@{DIG_B}", "reg/dms:k1"):
+        r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", rendered=rendered, live={**LIVE_SAME, "FAKE_LIVE_dms_api": now},
+                    extra_env={"ALLOW_UNPIN": "1"})
+        assert r.returncode == 3 and "ALLOW_IMAGE_CHANGE=1" in r.stderr, (now, r.stdout, r.stderr)
+
+
+def test_init_container_images_are_compared_by_name(tmp_path):
+    ovl = _overlay(tmp_path, "dmsk8s\n")
+    base = {"FAKE_LIVE_dms_api": "reg/dms:k1"}
+    r, calls = _run(tmp_path, ovl, "--context", "dmsk8s", rendered=RENDERED_INIT, live=base)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert [c for c in _gets(calls) if "initContainers" in c] == [
+        '--context dmsk8s -n dms get deploy dms-api --ignore-not-found -o jsonpath={.spec.template.spec.initContainers[?(@.name=="migrate")].image}']
+    # 본 컨테이너는 같고 migrate 만 다르다 — 전에는 보지 않아 조용히 통과했다.
+    r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", rendered=RENDERED_INIT, live={**base, "FAKE_INIT_dms_api": "reg/dms:k0"})
+    assert r.returncode == 3 and "Deployment/dms-api(initContainer migrate): live=reg/dms:k0 -> overlay=reg/dms:k1" in r.stderr, r.stderr
+    # 둘이 같은 이미지에서 같은 이미지로 바뀌면 줄 하나(보통의 태그 변경 — 출력은 종전 그대로).
+    r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", rendered=RENDERED_INIT, live={"FAKE_LIVE_dms_api": "reg/dms:k0"})
+    assert r.returncode == 3 and r.stderr.count("live=reg/dms:k0") == 1 and "initContainer" not in r.stderr, r.stderr
+    # 라이브에 그 initContainer 가 없으면(옛 매니페스트) 비교할 것이 없다 — 이미지 되돌림이 아니다.
+    r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", rendered=RENDERED_INIT, live={**base, "FAKE_INIT_dms_api": ""})
+    assert r.returncode == 0, (r.stdout, r.stderr)
+
+
+def test_a_failed_live_read_is_unknown_not_a_first_install(tmp_path):
+    # 전에는 get 실패(권한·연결)를 모두 「첫 설치」로 읽어 통과시켰다 — 되돌림과 digest 고정 풀기가 순간 장애에 조용히 지나간다.
+    ovl = _overlay(tmp_path, "dmsk8s\n")
+    r, _ = _run(tmp_path, ovl, "--context", "dmsk8s", live=LIVE_SAME, extra_env={"FAKE_GET_FAIL": "1"})
+    assert r.returncode == 2 and "읽지 못했다" in r.stderr and "apply -k" not in r.stdout, (r.stdout, r.stderr)
 
 
 # --- hostPath 변경(2026-11-03 ③ 리뷰 — 공용 디렉터리 전환) -------------------------------

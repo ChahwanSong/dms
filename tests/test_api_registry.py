@@ -184,3 +184,58 @@ def test_delete_refuses_unused_tag_sharing_a_digest_with_an_in_use_tag(reg_clien
     digests[("dms", "b99d97238")] = "sha256:other"
     r = reg_client.delete("/api/admin/registry/images/dms/b99d97238")
     assert r.status_code == 200 and deleted == ["sha256:other"]
+
+
+# --- digest 로 고정된 이미지(2026-12-12) ---
+
+PINNED = "sha256:" + "d" * 64
+
+
+def test_pinned_live_and_job_images_mark_their_tag_not_the_digest_hex(reg_client):
+    # 「마지막 콜론 뒤」로 읽으면 고정 이미지의 태그가 64자리 hex 로 나와, 라이브가 쓰는 태그가 「안 쓰는 태그」로 보인다.
+    reg_client.app.state.rollout_runner._images[("Deployment", "dms-api")] = {"api": f"pkg-01:5000/dms:b99d97238@{PINNED}"}
+    reg_client.app.state.repos.control.set_job_image(f"pkg-01:5000/dms-mpifileutils:b99d97238@{PINNED}", actor="t")
+    body = reg_client.get("/api/admin/registry/images", headers=ADMIN).json()
+    by = {r["repository"]: {t["tag"]: t["in_use"] for t in r["tags"]} for r in body["repositories"]}
+    assert by["dms"]["b99d97238"] is True and by["dms-mpifileutils"]["b99d97238"] is True
+    for repo in ("dms", "dms-mpifileutils"):
+        r = reg_client.delete(f"/api/admin/registry/images/{repo}/b99d97238")
+        assert r.status_code == 409 and r.json()["detail"] == "registry_tag_in_use"
+
+
+@pytest.mark.parametrize("repo,where", [("dms", "live"), ("dms-mpifileutils", "job")])
+def test_delete_refuses_a_tag_whose_digest_is_pinned(reg_client, monkeypatch, repo, where):
+    # 같은 태그로 다시 빌드한 뒤: 라이브는 옛 digest 에 고정돼 있고 그 태그(d74)는 새 digest 로 옮겨 갔다. 옛 digest 를
+    # 가리키는 다른 태그를 지우면 라이브 이미지가 사라진다 -- 사용 중 태그의 지금 digest 만 대조해서는 안 잡힌다.
+    if where == "live":
+        reg_client.app.state.rollout_runner._images[("Deployment", "dms-api")] = {"api": f"pkg-01:5000/dms:d74@{PINNED}"}
+    else:
+        reg_client.app.state.repos.control.set_job_image(f"pkg-01:5000/{repo}:d53@{PINNED}", actor="t")
+    digests = {"b99d97238": PINNED}
+    deleted = []
+    _patch_digests(monkeypatch, lambda registry, r, tag: digests.get(tag, "sha256:" + "e" * 64))
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
+                        lambda registry, r, digest: deleted.append(digest) or "ok")
+    r = reg_client.delete(f"/api/admin/registry/images/{repo}/b99d97238")
+    assert r.status_code == 409 and r.json()["detail"] == "registry_digest_in_use" and deleted == []
+    digests["b99d97238"] = "sha256:" + "f" * 64
+    assert reg_client.delete(f"/api/admin/registry/images/{repo}/b99d97238").status_code == 200
+
+
+def test_rolling_release_protects_its_target_tag_and_digest(reg_client, monkeypatch):
+    # 진행 중 릴리스의 목표는 아직 라이브에 안 보인다 -- 지우면 롤아웃 도중 pull 이 실패한다. 끝나면(여기선 실패) 풀린다.
+    repos = reg_client.app.state.repos
+    row = repos.releases.create_batch(
+        items=[{"component": "dms-agent", "image": f"pkg-01:5000/dms-agent:b99d97238@{PINNED}",
+                "tag": "b99d97238", "digest": PINNED, "redeploy": False}], actor="t")[0]
+    body = reg_client.get("/api/admin/registry/images", headers=ADMIN).json()
+    agent = next(r for r in body["repositories"] if r["repository"] == "dms-agent")
+    assert {t["tag"]: t["in_use"] for t in agent["tags"]}["b99d97238"] is True
+    r = reg_client.delete("/api/admin/registry/images/dms-agent/b99d97238")
+    assert r.status_code == 409 and r.json()["detail"] == "registry_tag_in_use"
+    _patch_digests(monkeypatch, lambda registry, repo, tag: PINNED if tag == "alias" else "sha256:" + "e" * 64)
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest", lambda *a: "ok")
+    r = reg_client.delete("/api/admin/registry/images/dms-agent/alias")          # 같은 digest 의 별칭
+    assert r.status_code == 409 and r.json()["detail"] == "registry_digest_in_use"
+    repos.releases.finish(row["id"], state="Failed", reason_code="rollout_timeout")
+    assert reg_client.delete("/api/admin/registry/images/dms-agent/alias").status_code == 200

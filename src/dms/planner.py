@@ -121,6 +121,11 @@ class Planner:
                 if self._repos.requests.cancel_if_pending(rid, reason_code="cancelled_by_batch", actor="planner"):
                     return "cancelled:cancelled_by_batch"
                 return "gone"
+            # 일시중단(2026-12-12)도 같다 -- 사유만 다르다(재시작이 새 자식을 만든다). 리터럴로 쓰는 이유는 batch_cancel._STOP_REASONS.
+            if batch is not None and batch["status"] in ("Pausing", "Paused"):
+                if self._repos.requests.cancel_if_pending(rid, reason_code="stopped_by_batch_pause", actor="planner"):
+                    return "cancelled:stopped_by_batch_pause"
+                return "gone"
         # 멱등: 이미 emit된 잡이 있으면(옛 비원자 emit 의 크래시 잔재) 상태만 정리 -- 조건부(Pending 일 때만)라 그 사이
         # 취소된 요청을 Planned 로 되살리지 않는다.
         if self._repos.data_jobs.list_jobs(request_id=rid):

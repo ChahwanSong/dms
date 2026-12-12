@@ -35,12 +35,20 @@
 # 입구(2026-11-16 — 클러스터의 Traefik): 입구 층 platform/ingress 는 Ingress 하나라 워크로드가 없어 가드 대상이 아니다(exit 2 — install.sh S8 은
 # 가드 없이 SSA 한다). Traefik 은 사이트 것이라 DMS 가 이미지를 고정·교체하지 않는다(옛 Envoy Gateway 컨트롤러 교체 안내는 그 층과 함께 없앴다).
 #
+# digest 고정(2026-12-12): 포탈 릴리스는 이미지를 <reg>/<repo>:<tag>@sha256:… 로 고정한다(같은 태그를 다시 빌드해 재배포할 수 있게). 앱
+# 오버레이는 태그만 알아서 손 apply 는 그 고정을 푼다 -- 태그가 같으니 되돌림이 아닌 것처럼 보이지만, 옛 같은 태그를 캐시한 노드
+# (imagePullPolicy IfNotPresent)가 옛 이미지로 돌아간다. 그래서 「repo:tag 는 같고 라이브만 고정」도 exit 3 이고, 안내는 고정을 유지해 적용하는
+# 설치기 S11 이다(install.sh 가 렌더 옆에 app-pinned 래퍼를 만들어 이 가드에 넘긴다). ALLOW_IMAGE_CHANGE=1 로는 열리지 않는다(태그를 바꾸는 뜻이지
+# 고정을 푸는 뜻이 아니다) -- 일부러 풀 때만 env ALLOW_UNPIN=1. DMS 소유 층(managed-by dms-install)은 이 구분 없이 이미지 변경으로 본다.
+# 본 컨테이너뿐 아니라 initContainers(api·controller 의 migrate)도 이름으로 견준다 -- 포탈은 둘을 함께 바꾸므로 하나만 다르면 어긋난 것이다.
+#
 # 사용: sh deploy/overlays/guard-images.sh <오버레이 디렉터리> [--allow-image-change] [--allow-hostpath-change] [--context <ctx>]
 #       KUBE_CONTEXT=<ctx> 환경변수도 같다(인자가 이긴다).
 #       (install.sh 가 각 층(S4 registry·S9 cnpg·S9b volcano·S11 app)의 apply 직전에 --context 로 부른다 — 손으로
 #        부를 때도 --context 를 준다(deploy/README §3-2·§3-3). 테스트베드 절차는 deploy/testbed/README.md — 브랜치마다 싣는 테스트베드
 #        오버레이가 다르다: main·dms-ssc = testbed(dms), dms-k8s = testbed-k8s(dmsk8s))
-# 종료: 0 통과 / 2 사용법·렌더 실패·없는 컨텍스트 / 3 이미지 변경 거부 / 4 컨텍스트 불일치 거부 / 5 hostPath 변경 거부
+# 종료: 0 통과 / 2 사용법·렌더 실패·없는 컨텍스트·라이브 읽기 실패(2026-12-12 -- 「없음」(첫 설치)이 아니라 모름이다)
+#       / 3 이미지 변경(digest 고정 풀기 포함) 거부 / 4 컨텍스트 불일치 거부 / 5 hostPath 변경 거부
 #       (이미지·hostPath 가 둘 다 바뀌면 3 이 먼저다 -- 각각의 플래그를 다 줘야 통과)
 set -eu
 usage() { echo "usage: $0 <overlay-dir> [--allow-image-change] [--allow-hostpath-change] [--context <ctx>]" >&2; exit 2; }
@@ -49,6 +57,7 @@ case "$DIR" in -*) usage;; esac
 shift
 ALLOW="${ALLOW_IMAGE_CHANGE:-0}"
 ALLOW_HP="${ALLOW_HOSTPATH_CHANGE:-0}"
+ALLOW_UP="${ALLOW_UNPIN:-0}"
 CTX="${KUBE_CONTEXT:-}"; CTX_FROM="KUBE_CONTEXT"; [ -n "$CTX" ] || CTX_FROM=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -104,26 +113,48 @@ fi
 
 # 렌더는 로컬(클러스터를 보지 않는다)이지만 컨텍스트가 있으면 같은 --context 를 단다 — 「모든 kubectl 에 --context」 불변식(설계 8-1, 2026-11-03 테스트베드 T9).
 rendered=$(kubectl "$@" kustomize "$DIR") || { echo "[guard] kustomize 실패: $DIR" >&2; exit 2; }
-# 렌더 산출물에서 워크로드별 컨테이너 이미지(첫 컨테이너 = 본 컨테이너)를 뽑는다.
+# 렌더 산출물에서 워크로드별 컨테이너 이미지(첫 컨테이너 = 본 컨테이너, 그다음 줄들 = initContainers)를 뽑는다. 줄마다
+# "<종류>/<이름> <이미지> <- = 본 컨테이너 | initContainer 이름> <네임스페이스>". kustomize 출력은 키를 정렬해 컨테이너의 image 가 name 앞이다.
 # 네임스페이스(2026-11-03 ⑤): 워크로드의 metadata.namespace 를 같이 뽑아 그 네임스페이스에서 라이브를 읽는다 — CNPG 오퍼레이터
 # (addons/cnpg — cnpg-system)를 DMS_NS(dms)에서 찾으면 「첫 설치」로 보여 이미지 교체(= CNPG 업그레이드)가 조용히 통과한다. 없으면 DMS_NS.
 want=$(printf '%s\n' "$rendered" | awk '
-  /^kind: (Deployment|DaemonSet)$/ {kind=$2; name=""; ns=""; img=""}
-  /^  name: / && kind!="" && name=="" {name=$2}
-  /^  namespace: / && kind!="" && ns=="" {ns=$2}
-  /^      containers:$/ && kind!="" {inc=1; next}
-  inc==1 && /image: / {sub(/^.*image: */,""); img=$0; print kind"/"name" "img" "ns; kind=""; inc=0}
+  /^kind: / {kind=($2 == "Deployment" || $2 == "DaemonSet") ? $2 : ""; name=""; ns=""; sec=""; img=""; next}
+  kind=="" {next}
+  /^  name: / && name=="" {name=$2}
+  /^  namespace: / && ns=="" {ns=$2}
+  /^      (containers|initContainers):$/ {sec=$1; img=""; next}
+  /^      [^ -]/ {sec=""}
+  sec=="containers:" && /image: / {sub(/^.*image: */,""); print kind"/"name" "$0" - "ns; sec=""; next}
+  sec=="initContainers:" && /^      (- |  )image: / {img=$NF}
+  sec=="initContainers:" && /^      (- |  )name: / && img!="" {print kind"/"name" "img" "$NF" "ns; img=""}
 ')
 [ -n "$want" ] || { echo "[guard] 렌더 산출물에 워크로드가 없다" >&2; exit 2; }
+# DMS 소유 층(platform·addons — 라벨 managed-by dms-install)인가. 앱 오버레이에는 이 라벨이 없다.
+APP_LAYER=1
+case "$rendered" in *"app.kubernetes.io/managed-by: dms-install"*) APP_LAYER=0 ;; esac
 
-changes=""
-while read -r ref img wns; do
+changes="" unpins="" main=""
+while read -r ref img ctr wns; do
   kind=${ref%%/*}; name=${ref#*/}
   case "$kind" in Deployment) k=deploy;; DaemonSet) k=ds;; *) continue;; esac
-  live=$(kubectl "$@" -n "${wns:-$NS}" get "$k" "$name" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+  if [ "$ctr" = - ]; then what="$ref"; jp='{.spec.template.spec.containers[0].image}'
+  else what="$ref(initContainer $ctr)"; jp="{.spec.template.spec.initContainers[?(@.name==\"$ctr\")].image}"; fi
+  # 없음(첫 설치)은 --ignore-not-found 의 성공 + 빈 값이고, 읽기 실패(연결·권한)는 모름이다 -- 모름을 「첫 설치」로 읽으면 되돌림·고정 풀기가 조용히
+  # 통과한다(2026-12-12).
+  live=$(kubectl "$@" -n "${wns:-$NS}" get "$k" "$name" --ignore-not-found -o jsonpath="$jp" 2>/dev/null) || {
+    echo "[guard] 라이브 $ref 를 읽지 못했다(연결·권한) -- 이미지가 바뀌는지 모르면 통과시키지 않는다. 확인: kubectl${CTX:+ --context $CTX} -n ${wns:-$NS} get $k $name" >&2
+    exit 2
+  }
+  # initContainer 가 본 컨테이너와 같은 이미지에서 같은 이미지로 바뀌면(보통 -- 한 이미지를 함께 쓴다) 본 컨테이너 줄 하나로 충분하다.
+  [ "$ctr" = - ] && main="$live $img"
+  [ "$ctr" != - ] && [ "$main" = "$live $img" ] && continue
   [ -z "$live" ] && continue                      # 첫 설치: 라이브 없음 -> 통과
-  if [ "$live" != "$img" ]; then changes="$changes
-  $ref: live=$live -> overlay=$img"; fi
+  if [ "$live" != "$img" ]; then
+    if [ "$APP_LAYER" = 1 ] && [ "${live%%@*}" = "$img" ]; then unpins="$unpins
+  $what: live=$live -> overlay=$img"
+    else changes="$changes
+  $what: live=$live -> overlay=$img"; fi
+  fi
 done <<EOF
 $want
 EOF
@@ -149,9 +180,9 @@ for name in $(printf '%s\n' "$want_hp" | awk 'NF {print $1}' | sort -u); do
   Deployment/$name hostPath: live=[ ${live_paths}] -> overlay=[ ${want_paths}]"; fi
 done
 
-# DMS 소유 층(platform·addons — 라벨 managed-by dms-install)은 SSA 로 적용한다(설계 8-2). 앱 오버레이에는 이 라벨이 없다.
+# DMS 소유 층은 SSA 로 적용한다(설계 8-2).
 apply="apply"
-case "$rendered" in *"app.kubernetes.io/managed-by: dms-install"*) apply="apply --server-side --field-manager=dms-install" ;; esac
+[ "$APP_LAYER" = 1 ] || apply="apply --server-side --field-manager=dms-install"
 where=""; next="kubectl $apply -k $DIR"
 if [ -n "$CTX" ]; then where=" (context $CTX)"; next="kubectl --context $CTX $apply -k $DIR"; fi
 if [ -n "$changes" ]; then
@@ -170,6 +201,18 @@ if [ -n "$changes" ]; then
     exit 3
   fi
   echo "[guard] 이미지 변경 허용(ALLOW_IMAGE_CHANGE)$where:$changes"
+fi
+if [ -n "$unpins" ]; then
+  if [ "$ALLOW_UP" != 1 ]; then
+    # 사이트 이름 = 오버레이 디렉터리(deploy/overlays/<site>) 또는 렌더(deploy/.rendered/<site>/app)의 <site>.
+    _site=$(basename "$DIR"); case "$_site" in app|app-pinned) _site=$(basename "$(dirname "$DIR")") ;; esac
+    echo "[guard] 거부: 태그는 같고 라이브만 digest 로 고정돼 있다 -- 이 apply 는 포탈 릴리스의 고정을 푼다$where:$unpins" >&2
+    echo "[guard] 옛 같은 태그를 캐시한 노드가 옛 이미지로 돌아간다. 설치기가 라이브 digest 를 유지해 적용한다:" >&2
+    echo "[guard]   sh deploy/install.sh --context ${CTX:-<ctx>} --site $_site --only S11" >&2
+    echo "[guard] ALLOW_IMAGE_CHANGE=1 로는 열리지 않는다. 일부러 고정을 풀 때만 ALLOW_UNPIN=1 (deploy/README §3-3)." >&2
+    exit 3
+  fi
+  echo "[guard] digest 고정 풀기 허용(ALLOW_UNPIN)$where:$unpins"
 fi
 if [ -n "$hp_changes" ]; then
   if [ "$ALLOW_HP" != 1 ]; then
@@ -190,6 +233,6 @@ if [ -n "$hp_changes" ]; then
   fi
   echo "[guard] hostPath 변경 허용(ALLOW_HOSTPATH_CHANGE)$where:$hp_changes"
 fi
-[ -n "$changes$hp_changes" ] || echo "[guard] 이미지·hostPath 변경 없음 -- apply 안전$where"
+[ -n "$changes$unpins$hp_changes" ] || echo "[guard] 이미지·hostPath 변경 없음 -- apply 안전$where"
 echo "[guard] 다음: $next"
 exit 0

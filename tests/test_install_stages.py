@@ -11,7 +11,8 @@ platform/ingress SSA → ingress-probe.sh(앱 전이면 --tls-only). verify.sh·
   - deploy/ 의 도우미(install-detect.py·pg-secrets.py·…·push-images.sh·verify.sh·ingress-probe.sh·guard-images.sh)는 같은 가짜
     (fixtures/install_stages/fake_helper.py)로 바꿔 놓고 인자·모드를 기록한다 — 판정 로직 자체는 각 도우미의 테스트가 본다.
   - render.sh 도 가짜(층 디렉터리와 render.env 만) — 렌더 계약은 test_platform_registry_contract·test_addons_render 가 본다.
-  - curl 심(레지스트리 HEAD — FAKE_CURL_404 의 repo:tag 만 404, `/v2/` 는 FAKE_CURL_V2(기본 200)).
+  - curl 심(레지스트리 HEAD — FAKE_CURL_404 의 repo:tag|digest 만 404, FAKE_CURL_000 은 연결 실패, 태그 digest 는 FAKE_DIGESTS, `/v2/` 는
+    FAKE_CURL_V2(기본 200)).
 이 호스트의 진짜 kubectl(실 테스트베드)은 절대 부르지 않는다.
 """
 import json
@@ -22,6 +23,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
+from overlay_render import KUBECTL, doc, images, needs_kubectl
 
 REPO = Path(__file__).resolve().parent.parent
 DEPLOY = REPO / "deploy"
@@ -55,7 +58,20 @@ echo "$*" >> "$FAKE_CURL_LOG"
 for a; do url=$a; done
 case "$url" in */v2/) printf "${FAKE_CURL_V2:-200}"; exit 0 ;; esac
 p=${url#*/v2/}; repo=${p%%/manifests/*}; tag=${p##*/manifests/}
-case " ${FAKE_CURL_404:-} " in *" $repo:$tag "*) printf 404 ;; *) printf 200 ;; esac
+code=200
+case " ${FAKE_CURL_404:-} " in *" $repo:$tag "*) code=404 ;; esac
+case " ${FAKE_CURL_000:-} " in *" $repo:$tag "*) code=000 ;; esac
+case " $* " in *" -o /dev/null "*) printf '%s' "$code"; exit 0 ;; esac
+# 헤더를 읽는 호출(install.sh manifest_head — 2026-12-12): 진짜 레지스트리처럼 CRLF 헤더 + -w 줄. FAKE_DIGESTS 의 "<repo:tag>=<digest>".
+[ "$code" != 000 ] || { printf 'http_code: 000\n'; exit 7; }
+printf 'HTTP/1.1 %s X\r\n' "$code"
+[ -n "${FAKE_CURL_NOT_V2:-}" ] || printf 'Docker-Distribution-Api-Version: registry/2.0\r\n'
+if [ "$code" = 200 ]; then
+  d=""; for kv in ${FAKE_DIGESTS:-}; do [ "${kv%%=*}" = "$repo:$tag" ] && d=${kv#*=}; done
+  case "$tag" in sha256:*) d=$tag ;; esac
+  [ -z "$d" ] || printf 'Docker-Content-Digest: %s\r\n' "$d"
+fi
+printf '\r\nhttp_code: %s\n' "$code"
 '''
 
 APP = ["10.96.0.50:5000/dms:d7", "10.96.0.50:5000/dms-agent:d7", "10.96.0.50:5000/dms-mpifileutils:d7"]
@@ -1192,7 +1208,7 @@ def test_app_guard_refusal_keeps_the_app_advice(rig):
     rig.scenario({"guard-images.sh": {"rc": 3}})
     r = rig.run("--context", "known", "--site", "testbed-k8s", "--only", "S11")
     assert r.returncode == 1 and "DMS_TAG·DMS_AGENT_TAG·MFU_TAG" in r.all and "'live'" in r.all, r.all
-    assert "--upgrade-addon" not in r.all
+    assert "--upgrade-addon" not in r.all and "다시 릴리스한" not in r.all
 
 
 @pytest.mark.parametrize("stage, item, layer, det_key", [
@@ -1345,6 +1361,264 @@ def test_real_testbed_render_is_pinned_to_dmsk8s(tmp_path):
     pf = rig.helper_calls("preflight-cluster.sh")[0]
     assert pf[:2] == ["--context", "dmsk8s"] and pf[pf.index("--render-env") + 1].endswith("/.rendered/testbed-k8s/render.env")
     assert_context(rig, "dmsk8s")
+
+
+# --- S11 digest 고정 유지(2026-12-12) --------------------------------------------------------------------------------------------
+# 포탈 릴리스는 이미지를 <태그>@sha256:… 로 고정한다. 렌더는 태그만 알므로 그대로 적용하면 설정만 바꾼 S11 이 고정을 조용히 푼다(뜻하지 않은
+# 롤아웃 + 옛 같은 태그를 캐시한 노드는 옛 이미지) — 설치기가 라이브 digest 를 얹는 래퍼(app-pinned)로 적용한다.
+
+DIG_A, DIG_B, DIG_C = ("sha256:" + c * 64 for c in "abc")
+S11 = ("--context", "known", "--site", "testbed-k8s", "--only", "S11")
+
+
+def pinned_world(api=DIG_A, controller=DIG_A, agent=None, **over):
+    live = {"dms-api": APP[0], "dms-controller": APP[0], "dms-agent": APP[1]}
+    for name, dig in (("dms-api", api), ("dms-controller", controller), ("dms-agent", agent)):
+        if dig:
+            live[name] += "@" + dig
+    return installed_world(**{"live_images": live, "api_image": live["dms-api"], **over})
+
+
+def wrapper(rig, site="testbed-k8s"):
+    return rig.deploy / ".rendered" / site / "app-pinned"
+
+
+def wrapper_pins(rig):
+    """app-pinned 의 patch 를 {(kind, 이름, containers|initContainers, 컨테이너): 이미지} 로."""
+    got, kind, name, sec, ctr = {}, None, None, None, None
+    for ln in (wrapper(rig) / "kustomization.yaml").read_text().splitlines():
+        s = ln.strip()
+        if s.startswith("- patch:"):
+            kind = name = sec = ctr = None
+        elif s.startswith("kind: ") and ln.startswith("      "):
+            kind = s[6:]
+        elif s.startswith("name: ") and name is None:
+            name = s[6:]
+        elif s in ("containers:", "initContainers:"):
+            sec = s[:-1]
+        elif s.startswith("- name: "):
+            ctr = s[8:]
+        elif s.startswith("image: "):
+            got[(kind, name, sec, ctr)] = s[7:].strip('"')
+    return got
+
+
+def test_s11_without_pins_applies_the_plain_render_and_asks_no_digest(rig):
+    rig.world(pinned_world(api=None, controller=None))
+    r = rig.run(*S11)
+    assert r.returncode == 0 and "app-pinned" not in r.all and "digest" not in r.all, r.all
+    assert not wrapper(rig).exists()
+    assert "sha256:" not in rig.logs["curl"].read_text()
+    assert len(rig.logs["curl"].read_text().splitlines()) == 3                     # check_app_images 의 태그 셋뿐 — 종전과 같다
+
+
+def test_s11_keeps_each_workloads_live_digest(rig):
+    # api 와 controller 가 다른 digest(한쪽만 재배포)여도 워크로드마다 자기 라이브 값을 쓴다. migrate Job 은 dms-api 의 digest.
+    rig.world(pinned_world(api=DIG_A, controller=DIG_B, agent=DIG_C))
+    r = rig.run(*S11, FAKE_DIGESTS=f"dms:d7={DIG_B} dms-agent:d7={DIG_C}")
+    assert r.returncode == 0, r.all
+    assert wrapper_pins(rig) == {
+        ("Deployment", "dms-api", "containers", "api"): f"{APP[0]}@{DIG_A}",
+        ("Deployment", "dms-api", "initContainers", "migrate"): f"{APP[0]}@{DIG_A}",
+        ("Job", "dms-migrate", "containers", "migrate"): f"{APP[0]}@{DIG_A}",
+        ("Deployment", "dms-controller", "containers", "controller"): f"{APP[0]}@{DIG_B}",
+        ("Deployment", "dms-controller", "initContainers", "migrate"): f"{APP[0]}@{DIG_B}",
+        ("DaemonSet", "dms-agent", "containers", "agent"): f"{APP[1]}@{DIG_C}",
+    }
+    applies = [c for c in mutations(rig) if " apply " in f" {c} "]
+    assert len(applies) == 1 and applies[0].endswith("/app-pinned"), applies
+    guard = rig.helper_calls("guard-images.sh")
+    assert guard and guard[0][0].endswith("/app-pinned") and guard[0][1:] == ["--context", "known"]
+    assert "앱 apply -k" in r.stdout and "app-pinned(client-side)" in r.stdout
+    info = [ln for ln in r.stdout.splitlines() if "고정 유지" in ln]
+    assert len(info) == 3, r.stdout
+    assert "새 빌드를 쓰려면 포탈에서 재배포" in info[0] and info[0].lstrip().startswith("[INFO] dms-api: d7")   # 태그가 다른 digest 로 다시 빌드됨
+    assert "재배포" not in info[1] and "재배포" not in info[2], info                  # 레지스트리의 태그 = 고정 digest
+    assert rig.world()["jobs"]["dms-migrate"] == "Complete"
+    assert_context(rig)
+    pids = [int(x) for x in Path(str(rig.world_path) + ".pf-pids").read_text().split()]
+    assert pids and not any(Path(f"/proc/{p}").exists() for p in pids)             # port-forward 를 남기지 않는다
+
+
+def test_s11_pins_only_the_workloads_whose_tag_still_matches(rig):
+    # api·controller 의 태그를 올리면서(d7 → d8, ALLOW_IMAGE_CHANGE) 에이전트는 그대로 — 올린 쪽은 렌더 태그로, 에이전트는 고정 유지.
+    w = pinned_world(agent=DIG_C)
+    w["live_images"].update({"dms-api": f"{APP[0][:-1]}6@{DIG_A}", "dms-controller": f"{APP[0][:-1]}6@{DIG_A}"})
+    rig.world(w)
+    r = rig.run(*S11, ALLOW_IMAGE_CHANGE="1")
+    assert r.returncode == 0, r.all
+    assert wrapper_pins(rig) == {("DaemonSet", "dms-agent", "containers", "agent"): f"{APP[1]}@{DIG_C}"}
+
+
+@pytest.mark.parametrize("workload", ["deploy dms-api", "deploy dms-controller", "ds dms-agent"])
+def test_s11_stops_when_a_live_image_cannot_be_read(rig, workload):
+    # 모름 ≠ 고정 없음: 순간 장애를 「고정 없음」으로 읽으면 이 apply 가 고정을 푼다.
+    rig.world(pinned_world(fail={"get %s --ignore-not-found" % workload: [1, "Unable to connect to the server: i/o timeout"]}))
+    r = rig.run(*S11)
+    assert r.returncode == 4 and stages(r) == [("S11", "UNKNOWN")], r.all
+    assert "라이브 %s 의 이미지를 읽지 못했다" % workload.split()[1] in r.all and "i/o timeout" in r.all
+    assert mutations(rig) == []
+
+
+def test_s11_stops_when_a_pinned_digest_is_gone_and_offers_the_way_out(rig):
+    rig.world(pinned_world(agent=DIG_C))
+    r = rig.run(*S11, FAKE_CURL_404=f"dms:{DIG_A} dms-agent:{DIG_C}")
+    assert r.returncode == 1 and stages(r) == [("S11", "FAIL")], r.all
+    for needle in ("dms-api(dms@sha256:aaaaaaaaaaaa…)", "dms-controller(dms@sha256:aaaaaaaaaaaa…)", "dms-agent(dms-agent@sha256:cccccccccccc…)",
+                   "같은 태그를 재배포", "ALLOW_UNPIN=1 sh deploy/install.sh --context known --site testbed-k8s --stage S11"):
+        assert needle in r.all, (needle, r.all)
+    assert mutations(rig) == []
+    r = rig.run(*S11, FAKE_CURL_404=f"dms:{DIG_A}", ALLOW_UNPIN="1")             # 탈출구: 고정을 풀고 태그로
+    assert r.returncode == 0 and "ALLOW_UNPIN=1 — " in r.stdout and not wrapper(rig).exists(), r.all
+    assert [c for c in mutations(rig) if c.endswith("/app") and " apply " in f" {c} "]
+
+
+@pytest.mark.parametrize("env", [{"FAKE_CURL_000": f"dms:{DIG_A}"}, {"FAKE_CURL_404": f"dms:{DIG_A}", "FAKE_CURL_NOT_V2": "1"}])
+def test_s11_warns_and_keeps_the_pin_when_the_registry_gives_no_answer(rig, env):
+    # 연결 실패, 또는 레지스트리가 아닌 서버의 404 — 「없다」가 아니라 모름이다. 고정은 유지한다(풀 근거가 아니다).
+    rig.world(pinned_world())
+    r = rig.run(*S11, **env)
+    assert r.returncode == 0 and "RESULT: WARN" in r.stdout, r.all
+    assert r.stdout.count("가 레지스트리에 있는지 모른다") == 2, r.all
+    assert wrapper_pins(rig)[("Deployment", "dms-api", "containers", "api")] == f"{APP[0]}@{DIG_A}"
+
+
+def test_s11_says_it_does_not_know_the_tags_current_digest(rig):
+    rig.world(pinned_world())
+    r = rig.run(*S11, FAKE_DIGESTS="dms:d7=not-a-digest")
+    assert r.returncode == 0 and "d7 가 지금 가리키는 digest 는 모름" in r.stdout and "재배포" not in r.stdout, r.all
+
+
+@pytest.mark.parametrize("bad", ["sha256:" + "a" * 63, "sha256:" + "A" * 64, "sha256:" + "a" * 65, "sha512:" + "a" * 64, "",
+                                 "sha256:" + "a" * 63 + '"', "sha256:" + "a" * 60 + "$(x)"])
+def test_s11_refuses_a_malformed_live_digest_instead_of_writing_it(rig, bad):
+    # 라이브 이미지 글자는 외부 값이다 — sha256:<64 hex> 가 아니면 YAML·URL 에 넣지 않고 멈춘다(고정이 있다는 것은 아니까 풀지도 않는다).
+    w = pinned_world()
+    w["live_images"]["dms-api"] = APP[0] + "@" + bad
+    rig.world(w)
+    r = rig.run(*S11)
+    assert r.returncode == 1 and "digest 고정이 sha256:<64 hex> 모양이 아니다" in r.all, r.all
+    assert mutations(rig) == [] and not wrapper(rig).exists()
+
+
+def test_s11_live_image_text_is_never_run_by_the_shell(rig, tmp_path):
+    mark = tmp_path / "pwned"
+    w = pinned_world()
+    w["live_images"]["dms-api"] = f"x$(touch {mark})`touch {mark}`;touch {mark}@{DIG_A}"
+    rig.world(w)
+    r = rig.run(*S11)
+    assert r.returncode == 0 and not mark.exists(), r.all                          # repo:tag 가 달라 고정 대상이 아니다 — 가드(가짜)가 가른다
+    assert ("Deployment", "dms-api", "containers", "api") not in wrapper_pins(rig)
+
+
+def test_s11_first_install_reads_not_found_as_no_pin(rig):
+    rig.world(installed_world(live_images={"dms-api": "", "dms-controller": "", "dms-agent": ""}, gen={}, tmpl={}, annotations={}))
+    r = rig.run(*S11)
+    assert r.returncode == 0 and not wrapper(rig).exists(), r.all
+    assert [c for c in cluster_calls(rig) if "get deploy dms-api --ignore-not-found" in c]
+
+
+def test_s11_removes_a_stale_wrapper_before_deciding(rig):
+    stale = wrapper(rig)
+    stale.mkdir(parents=True)
+    (stale / "kustomization.yaml").write_text("resources: [../app]\n# 낡은 고정\n")     # 가짜 render.sh 는 $OUT 을 지우지 않는다(진짜는 통째로 바꾼다)
+    rig.world(pinned_world(api=None, controller=None))
+    r = rig.run(*S11)
+    assert r.returncode == 0 and not stale.exists(), r.all
+    assert [c for c in mutations(rig) if " apply " in f" {c} "][0].endswith("/app")
+
+
+def test_s11_wrapper_carries_the_context_pin_of_the_overlay(rig):
+    rig.world(pinned_world())
+    r = rig.run(*S11, FAKE_PIN="known")
+    assert r.returncode == 0 and (wrapper(rig) / "kube-context").read_text().strip() == "known", r.all
+
+
+def test_s11_guard_refusal_on_the_wrapper_keeps_the_app_advice(rig):
+    rig.world(pinned_world())
+    rig.scenario({"guard-images.sh": {"rc": 3}})                                  # 고정을 읽은 뒤 포탈이 다른 digest 로 릴리스했다(경합)
+    r = rig.run(*S11)
+    assert r.returncode == 1 and "DMS_TAG·DMS_AGENT_TAG·MFU_TAG" in r.all and "--upgrade-addon" not in r.all, r.all
+    assert "방금 포탈이 다시 릴리스한 것이다 — 그대로 다시: sh deploy/install.sh" in r.all, r.all
+
+
+def test_s11_stops_when_the_render_has_no_image_for_a_pinned_workload(rig):
+    w = pinned_world(api=None, controller=None, agent=DIG_C)
+    w["app_images"] = [APP[0], APP[2]]                                            # 렌더를 읽지 못한 것과 같다 — 고정을 조용히 버리지 않는다
+    rig.world(w)
+    r = rig.run(*S11)
+    assert r.returncode == 1 and "앱 렌더에서 dms-agent 의 이미지를 찾지 못했다" in r.all and mutations(rig) == [], r.all
+
+
+def test_allow_unpin_is_carried_into_the_resume_command(rig):
+    rig.world(pinned_world(fail={"apply -k": [1, "boom"]}))
+    r = rig.run("--context", "known", "--site", "testbed-k8s", "--only", "S5,S11", ALLOW_UNPIN="1", FAKE_CURL_404="dms:d7")
+    assert "ALLOW_UNPIN=1 sh deploy/install.sh" in r.all, r.all
+
+
+def test_external_registry_pins_are_checked_at_the_site_registry(rig):
+    ext = ["reg.example:5000/dms:d7", "reg.example:5000/dms-agent:d7", "reg.example:5000/dms-mpifileutils:d7"]
+    w = installed_world(app_images=ext, live_images={"dms-api": f"{ext[0]}@{DIG_A}", "dms-controller": ext[0], "dms-agent": ext[1]},
+                        api_image=ext[0])
+    del w["secrets"]["dms/dms-registry-http"]
+    rig.world(w)
+    env = {"FAKE_RMODE": "external", "FAKE_RCIP": "", "FAKE_REGISTRY": "reg.example:5000", "FAKE_ADDON_REGISTRY": "reg.example:5000"}
+    r = rig.run(*S11, FAKE_TLS="true", **env)
+    assert r.returncode == 0, r.all
+    assert f"https://reg.example:5000/v2/dms/manifests/{DIG_A}" in rig.logs["curl"].read_text()
+    assert not [c for c in cluster_calls(rig) if "port-forward" in c]
+    assert set(k[1] for k in wrapper_pins(rig)) == {"dms-api", "dms-migrate"}
+
+
+@needs_kubectl
+@pytest.mark.parametrize("site", ["testbed-k8s", "prod"])
+def test_real_render_the_pinned_wrapper_changes_only_the_image_lines(tmp_path, site):
+    # 진짜 렌더러 + 진짜 kustomize + 진짜 가드: app 과 app-pinned 의 차이가 워크로드 이미지 줄뿐이고(strategic merge 가 컨테이너를 덮지
+    # 않는다), 그 렌더가 라이브와 같다고 가드가 통과시킨다. 고정을 유지하지 않는 app 은 같은 가드가 거부한다.
+    rig = Rig(tmp_path, real_render=True)
+    shutil.copy(DEPLOY / "overlays" / "guard-images.sh", rig.deploy / "overlays" / "guard-images.sh")
+    ctx = "dmsk8s" if site == "testbed-k8s" else "known"
+    env = {"FAKE_REAL_KUBECTL": KUBECTL}
+    if site == "prod":
+        env["VALUES_ENV"] = _prod_values(tmp_path)
+    args = ("--context", ctx, "--site", site, "--only", "S11")
+    rendered_app = rig.deploy / ".rendered" / site / "app"
+
+    def kustomize(path):
+        r = subprocess.run([KUBECTL, "kustomize", str(path)], capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "KUBECONFIG": os.devnull})
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
+    rig.world(installed_world(contexts=["known", "dmsk8s"], live_images={"dms-api": "", "dms-controller": "", "dms-agent": ""}))
+    r = rig.run(*args, **env)                                                      # 첫 설치 — 렌더만 얻는다
+    assert r.returncode == 0, r.all
+    plain = kustomize(rendered_app)
+    dms = re.search(r"image: (\S+/dms:\S+)", plain).group(1)
+    agent = re.search(r"image: (\S+/dms-agent:\S+)", plain).group(1)
+    hp = re.search(r"- hostPath:\n +path: (\S+)", plain).group(1) + "\n"
+    live = {"dms-api": f"{dms}@{DIG_A}", "dms-controller": f"{dms}@{DIG_B}", "dms-agent": f"{agent}@{DIG_C}"}
+    rig.world(installed_world(contexts=["known", "dmsk8s"], live_images=live, live_hostpaths={"dms-api": hp, "dms-controller": hp}))
+    r = rig.run(*args, **env)
+    assert r.returncode == 0 and "이미지·hostPath 변경 없음" in r.stdout and "가드 통과: app-pinned" in r.stdout, r.all
+    assert kustomize(rendered_app) == plain                                        # 앱 렌더 자체는 건드리지 않는다
+    pinned = kustomize(rendered_app.parent / "app-pinned")
+    a, b = plain.splitlines(), pinned.splitlines()
+    assert len(a) == len(b)
+    diff = [(x, y) for x, y in zip(a, b) if x != y]
+    assert [x.strip() for x, _ in diff] == [f"image: {dms}"] * 2 + [f"image: {dms}"] * 2 + [f"image: {agent}"] + [f"image: {dms}"], diff
+    assert [y.split("image: ")[1] for _, y in diff] == [
+        live["dms-api"], live["dms-api"], live["dms-controller"], live["dms-controller"], live["dms-agent"], live["dms-api"]], diff
+    for name, want in live.items():
+        kind = "DaemonSet" if name == "dms-agent" else "Deployment"
+        assert set(images(doc(pinned, kind, name))) == {want}, name
+    assert images(doc(pinned, "Job", "dms-migrate")) == [live["dms-api"]]
+    # 같은 라이브에 고정 없는 app 을 대면 진짜 가드가 거부한다 — 손 apply 의 자리.
+    g = subprocess.run(["sh", str(rig.deploy / "overlays" / "guard-images.sh"), str(rendered_app), "--context", ctx],
+                       capture_output=True, text=True, timeout=60,
+                       env={"PATH": f"{rig.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}", "HOME": str(rig.tmp), "ALLOW_IMAGE_CHANGE": "1",
+                            "FAKE_WORLD": str(rig.world_path), "FAKE_KUBE_LOG": str(rig.logs["kube"]), **env})
+    assert g.returncode == 3 and f"--context {ctx} --site {site} --only S11" in g.stderr, (g.stdout, g.stderr)
 
 
 # --- preflight-cluster.sh(S1) — 새 점검 항목 ---------------------------------------------------------------------------------------

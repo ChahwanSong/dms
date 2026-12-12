@@ -5,7 +5,8 @@ import { http, HttpResponse } from "msw";
 import { beforeAll, afterAll, afterEach, test, expect, vi } from "vitest";
 import { useBatch, useBatchItems, useBatchReasons, useBatches, useUpdateBatch, useUpdateBatchItem,
          useReplaceBatchItems, useRerunBatchItems, needsBatchConfirm, isSkipPreview, skipPreviewable,
-         skipHoldHoldsAutoConfirm, skipPreviewLive, useDisableSkipPreview, BATCH_REASONS_POLL_MS } from "./useBatches";
+         skipHoldHoldsAutoConfirm, skipPreviewLive, useDisableSkipPreview, usePauseBatch, useResumeBatch,
+         BATCH_PAUSED_POLL_MS, BATCH_REASONS_POLL_MS } from "./useBatches";
 import type { Query } from "@tanstack/react-query";
 const server = setupServer();
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
@@ -252,4 +253,54 @@ test("useDisableSkipPreview POSTs :skip-preview-off and invalidates batch querie
   expect(hit).toBe(1);
   expect(spy).toHaveBeenCalledWith({ queryKey: ["batch", "b1"] });
   expect(spy).toHaveBeenCalledWith({ queryKey: ["batches"] });
+});
+
+// --- 배치 일시중단·재시작(2026-12-12) ---
+test("usePauseBatch·useResumeBatch: 본문 없이 :pause·:resume 을 POST 하고 상세·목록을 무효화한다", async () => {
+  const sent: string[] = [];
+  const capture = async ({ request }: { request: Request }) => {
+    sent.push(`${new URL(request.url).pathname} ${await request.text()}`.trim());
+    return HttpResponse.json({ status: "Pausing", stopped: 1, pending: 1 });
+  };
+  server.use(http.post(/\/api\/admin\/batches\/b1:(pause|resume)$/, capture));
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const spy = vi.spyOn(qc, "invalidateQueries");
+  const { result } = renderHook(() => ({ pause: usePauseBatch("b1"), resume: useResumeBatch("b1") }), wrap(qc));
+  result.current.pause.mutate();
+  await waitFor(() => expect(result.current.pause.isSuccess).toBe(true));
+  expect(spy.mock.calls.map((c) => c[0]?.queryKey)).toEqual([["batch", "b1"], ["batches"]]);
+  result.current.resume.mutate();
+  await waitFor(() => expect(result.current.resume.isSuccess).toBe(true));
+  expect(sent).toEqual(["/api/admin/batches/b1:pause", "/api/admin/batches/b1:resume"]);
+});
+
+test("폴링: 일시중단된 배치(Paused)는 머리·항목·사유 모두 15초, 끄는 중(Pausing)은 그대로 -- 멈춘 순간 항목·사유를 한 번 더 받는다", async () => {
+  const hits: Record<string, number> = { summary: 0, items: 0, reasons: 0 };
+  let status = "Pausing";
+  server.use(http.get("/api/admin/batches/b1", ({ request }) => {
+    const view = new URL(request.url).searchParams.get("view")!;
+    hits[view] += 1;
+    if (view === "reasons") return HttpResponse.json(reasonsBody);
+    if (view === "items") return HttpResponse.json({ total: 0, offset: 0, limit: 100, items: [], filters: { q: null, status: null, reason: null } });
+    return HttpResponse.json({ ...fullBatch, items: undefined, batch_id: "b1", status, item_total: 3 });
+  }));
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const params = { page: 1, q: "", status: null };
+  const { rerender } = renderHook(({ st }: { st: string }) => {
+    useBatch("b1"); useBatchItems("b1", params, st); useBatchReasons("b1", st);
+  }, { ...wrap(qc), initialProps: { st: "Pausing" } });
+  await waitFor(() => expect(hits).toEqual({ summary: 1, items: 1, reasons: 1 }));
+  const every = (key: unknown[]) => {
+    const query = qc.getQueryCache().find({ queryKey: key }) as Query;
+    return (query.options as unknown as { refetchInterval: (q: Query) => number | false }).refetchInterval(query);
+  };
+  const all = () => [every(["batch", "b1"]), every(["batch", "b1", "items", params]), every(["batch", "b1", "reasons"])];
+  await waitFor(() => expect(all()).toEqual([2500, 2500, BATCH_REASONS_POLL_MS]));
+  // 머리가 Paused 를 본 순간: 항목·사유의 앞선 조회가 15초 동안 낡은 채 남지 않게 한 번 더
+  status = "Paused";
+  await qc.refetchQueries({ queryKey: ["batch", "b1"], exact: true });
+  rerender({ st: "Paused" });
+  await waitFor(() => expect([hits.items, hits.reasons]).toEqual([2, 2]));
+  expect(all()).toEqual([BATCH_PAUSED_POLL_MS, BATCH_PAUSED_POLL_MS, BATCH_PAUSED_POLL_MS]);
+  expect(BATCH_PAUSED_POLL_MS).toBe(15_000);
 });

@@ -1,3 +1,5 @@
+import secrets
+
 from ..db import Database, dump_json, utc_now_iso
 from ..domain import DomainValidationError
 
@@ -49,6 +51,11 @@ COMPONENTS = {
 _ORDER = "ORDER BY seq IS NULL ASC, seq ASC, id ASC"
 
 
+def _redeploy_mark(redeploy) -> "str | None":
+    # 재배포 행에만 난수 표지를 남긴다(왜 난수인가는 migrations 의 releases.redeploy). 행에 저장하므로 크래시 복구의 다시 patch 도 같은 값이다.
+    return secrets.token_hex(4) if redeploy else None
+
+
 class ReleasesRepository:
     def __init__(self, db: Database):
         self._db = db
@@ -82,10 +89,12 @@ class ReleasesRepository:
                 seq += 1
                 self._db.execute(
                     """INSERT INTO releases (component, image, tag, digest, state,
-                           reason_code, seq, actor, applied_at)
-                       VALUES (:c, :img, :tag, NULL, 'Pending', NULL, :seq, :actor, :now)""",
+                           reason_code, seq, redeploy, actor, applied_at)
+                       VALUES (:c, :img, :tag, :digest, 'Pending', NULL, :seq, :redeploy,
+                               :actor, :now)""",
                     {"c": item["component"], "img": item["image"],
-                     "tag": item["tag"], "seq": seq, "actor": actor, "now": now})
+                     "tag": item["tag"], "digest": item.get("digest"), "seq": seq,
+                     "redeploy": _redeploy_mark(item.get("redeploy")), "actor": actor, "now": now})
             self._audit("create", f"seq:{first_seq}-{seq}", None,
                         {"items": ordered}, actor)
             rows = self._db.query(
@@ -93,25 +102,29 @@ class ReleasesRepository:
                 {"s": first_seq})
         return [dict(r) for r in rows]
 
-    def record_applied(self, *, component, image, tag, actor) -> dict:
+    def record_applied(self, *, component, image, tag, actor, digest=None,
+                       redeploy=None) -> dict:
         """즉시 적용 완료된 릴리스 행(슬라이스 35: job-image). 워크로드 패치가 아니라
         DB 오버라이드 한 줄이라 컨트롤러 롤아웃을 거치지 않는다 -- Pending 을 만들면
         rollout_watcher 가 COMPONENTS 에 없는 컴포넌트를 만나 죽으므로, 처음부터
         Applied 로 넣어 이력·current 에만 남긴다. active() 가드 밖인 것도 의도다:
-        진행 중 워크로드 롤아웃과 잡 이미지 변경은 서로를 막을 이유가 없다."""
+        진행 중 워크로드 롤아웃과 잡 이미지 변경은 서로를 막을 이유가 없다.
+        redeploy 는 여기서 이력 표시일 뿐이다(재시작할 파드가 없다)."""
         now = utc_now_iso()
         with self._db.transaction():
             row = self._db.query_one("SELECT COALESCE(MAX(seq), 0) AS m FROM releases")
             seq = row["m"] + 1
             self._db.execute(
                 """INSERT INTO releases (component, image, tag, digest, state,
-                       reason_code, seq, actor, applied_at)
-                   VALUES (:c, :img, :tag, NULL, 'Applied', NULL, :seq, :actor, :now)""",
-                {"c": component, "img": image, "tag": tag, "seq": seq,
-                 "actor": actor, "now": now})
+                       reason_code, seq, redeploy, actor, applied_at)
+                   VALUES (:c, :img, :tag, :digest, 'Applied', NULL, :seq, :redeploy,
+                           :actor, :now)""",
+                {"c": component, "img": image, "tag": tag, "digest": digest, "seq": seq,
+                 "redeploy": _redeploy_mark(redeploy), "actor": actor, "now": now})
             self._audit("create", f"seq:{seq}", None,
                         {"items": [{"component": component, "image": image,
-                                    "tag": tag, "state": "Applied"}]}, actor)
+                                    "tag": tag, "digest": digest, "redeploy": redeploy,
+                                    "state": "Applied"}]}, actor)
             rows = self._db.query(
                 f"SELECT * FROM releases WHERE seq = :s {_ORDER}", {"s": seq})
         return dict(rows[0])
@@ -140,6 +153,14 @@ class ReleasesRepository:
             f"""SELECT * FROM releases WHERE state IN ('Pending', 'Applying')
                 {_ORDER}""")
         return [dict(r) for r in rows]
+
+    def last_applied(self, image) -> "dict | None":
+        """이 이미지(<reg>/<repo>:<tag>)를 digest 로 고정해 적용까지 끝낸 마지막 행. 컴포넌트가 아니라 이미지 글자로 찾는다 -- api·controller 는
+        같은 이미지를 쓰고, 레지스트리 주소가 바뀐 옛 행은 걸러져야 한다."""
+        row = self._db.query_one(
+            """SELECT * FROM releases WHERE state = 'Applied' AND digest IS NOT NULL AND image = CAST(:img AS TEXT) || '@' || digest
+                ORDER BY id DESC LIMIT 1""", {"img": image})
+        return dict(row) if row else None
 
     def mark_applying(self, release_id) -> None:
         # applied_at을 갱신해 "Applying이 된 시각"을 남긴다 -- RolloutWatcher의

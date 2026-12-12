@@ -18,12 +18,13 @@ export const BATCH_ID_RE = /^[0-9a-f]{32}$/;
 /** 배치 묶음의 선택 가능 판정. ok 와 too_large 를 고를 수 있다(2026-11-19 -- 상한 초과는 조용히 잠그지 않는다: 고르면 툴바 상한
  *  줄이 「삭제 불가 — …」 alert 로 바뀌고 확인 창이 제출을 막는다). unknown = 요약이 없거나(비관리자·구형 응답) id 형식 이상 --
  *  모르면 고르지 못한다(fail-closed). awaiting = 확인 대기(PreviewReady) -- active 의 한 갈래지만 **스스로 끝나지 않는다**(관리자가
- *  확인하거나 취소해야 움직인다). deleting = 백그라운드 배치 단위 삭제 중(묘비 -- 2026-11-19). */
-export type BatchBlock = "ok" | "active" | "awaiting" | "live" | "too_large" | "deleting" | "unknown";
+ *  확인하거나 취소해야 움직인다). paused = 일시중단(Pausing·Paused, 2026-12-12) -- 같은 결: 재시작하거나 취소해야 움직인다.
+ *  deleting = 백그라운드 배치 단위 삭제 중(묘비 -- 2026-11-19). */
+export type BatchBlock = "ok" | "active" | "awaiting" | "paused" | "live" | "too_large" | "deleting" | "unknown";
 
 /** 표시용 판정 -- **서버(delete_batch)와 같은 순서**로 본다(화면은 3초 낡은 스냅숏이고 서버가 재판정한다): 백그라운드로 지우는
- *  중이면 deleting(가장 먼저), 배치 행이 있으면 종단(Completed·Cancelled)이어야 하고(아니면 PreviewReady 는 awaiting, 나머지(모르는
- *  상태 포함)는 active), 자식 수·항목 수가 행에 실린 서버 상한 이하여야 하고(**count > limit 하나로** 판정한다 -- 2026-11-19: 목록은
+ *  중이면 deleting(가장 먼저), 배치 행이 있으면 종단(Completed·Cancelled)이어야 하고(아니면 PreviewReady 는 awaiting, Pausing·Paused 는
+ *  paused, 나머지(모르는 상태 포함)는 active), 자식 수·항목 수가 행에 실린 서버 상한 이하여야 하고(**count > limit 하나로** 판정한다 -- 2026-11-19: 목록은
  *  min(5000, 상한)에서 세기를 멈추므로 capped 는 「목록이 센 최대를 넘음 -- 정확한 수 모름」이고, 상한이 5000 보다 크면 상한 초과가
  *  아니다. 정확한 수와 판정은 확인 창의 미리보기가 받는다), 끝나지 않은 자식이 0 이어야 한다(capped 면 모른다 -- 미리보기가
  *  판정한다). 조용한 창(방금 끝난 자식)은 화면이 모른다 -- 서버의 request_recently_finished 가 말한다. */
@@ -33,7 +34,8 @@ export function batchBlock(r: RequestRow): BatchBlock {
   if (r.batch_status === "Deleting") return "deleting";
   if (typeof r.batch_exists !== "boolean" || typeof r.batch_request_count !== "number") return "unknown";
   if (r.batch_exists && !(typeof r.batch_status === "string" && isBatchTerminal(r.batch_status))) {
-    return r.batch_status === "PreviewReady" ? "awaiting" : "active";
+    return r.batch_status === "PreviewReady" ? "awaiting"
+      : r.batch_status === "Pausing" || r.batch_status === "Paused" ? "paused" : "active";
   }
   // 상한은 서버가 행마다 싣는다(2026-11-16) -- 숫자가 아니면(옛 서버·변조) 모른다: 고르지 못한다(fail-closed).
   const childLimit = r.batch_request_count_limit, itemLimit = r.batch_item_count_limit;
@@ -56,6 +58,7 @@ export function batchBlock(r: RequestRow): BatchBlock {
 export const BATCH_BLOCK_LABEL: Record<Exclude<BatchBlock, "ok">, string> = {
   active: "배치 진행 중",
   awaiting: "배치 확인 대기",
+  paused: "배치 일시중단",
   live: "미완료 작업 있음",
   too_large: "삭제 불가·상한",
   deleting: "삭제 중",

@@ -23,6 +23,10 @@ export interface RequestRow {
   // 요청 상태로는 판정할 수 없다(취소 경합으로 「요청 Cancelled · scan 잡 Succeeded」가 생기고 사용량 분석은 잡 상태를
   // 본다). 옵션(?) = 상세 응답·구형 fixture 에는 없다 -- 없으면 요청 상태로 근사한다(isSucceededScan).
   has_succeeded_scan?: boolean;
+  // 배치 일시중단으로 꺼진 작업인가(2026-12-12 -- 목록·상세 둘 다). DB 상태는 Cancelled 라 상태만으로는 사람이 취소한 작업과
+  // 구별되지 않는다 -- 참이면 화면은 「Stopped」(중립)로 그린다(jobState.requestPill). 중단 뒤 배치를 취소하면 서버가 false 를 준다
+  // (취소로 보인다). 부재 = 옛 서버 -- false 로 읽는다.
+  stopped_by_pause?: boolean;
   // 배치 요약(목록 API, 2026-10-10) -- **관리자 응답의 배치 자식 행에만** 실린다(BatchesRepository.list_summaries).
   // 작업 목록의 「배치」 열과 배치 단위 삭제(묶음 선택·확인 창의 수 = 삭제 CAS 의 expected_request_count)가 쓴다.
   // 전부 옵션(?) = 비관리자·단건 행·구형 응답·기존 fixture 에는 없다. batch_exists 가 boolean 이 아니면 「요약 없음」 --
@@ -418,7 +422,8 @@ export interface Batch {
   auto_confirm?: boolean;
   auto_confirm_by?: string | null;
   // 상세 GET 만: 자동 확인이 켜진 진행 중 sync·rm 배치가 지금 확인하면 보류될 사유 코드(null = 곧 자동 실행). 서버가
-  // orchestrator 와 같은 술어로 판정한다(batch_orchestrator.auto_confirm_hold).
+  // orchestrator 와 같은 술어로 판정한다(batch_orchestrator.auto_confirm_hold). 일시중단(Pausing·Paused, 2026-12-12) 중에는 「지금
+  // 재시작하면 보류될 사유」다(null = 재시작하면 그대로 자동 실행). skip_preview_hold 도 같다.
   auto_confirm_hold?: string | null;
   // 미리보기 생략(2026-12-08 -- 「미리보기 후 자동 실행」의 상위 단계, sync·rm 만): 켜져 있으면 자식이 사전 점검 뒤 미리보기·확인 없이
   // 실행으로 간다(서버 stepper 의 원자 승인). skip_preview_by = 켠 관리자(늘 auto_confirm_by 와 같은 사람 -- 서버 불변식).
@@ -434,6 +439,8 @@ export interface Batch {
   storage?: string | null;
   source_storage?: string | null;
   destination_storage?: string | null;
+  // 마지막 일시중단(2026-12-12 -- 상세 GET, Pausing·Paused 에서만 객체): 누가 언제 멈췄나. 부재 = 옛 서버, null = 중단 중 아님·모름.
+  pause?: { by: string; at: string } | null;
   // 배치 스케줄 요약(2026-11-16 -- 목록 GET·상세 요약 GET, 서버 routes_batches._with_schedules). null = 스케줄 없음, 부재 = 모름
   // (옛 서버·view 없음 응답 -- 화면은 아무 말도 하지 않는다).
   schedule?: BatchScheduleSummary | null;
@@ -883,13 +890,20 @@ export interface Release {
   // seq(배치 안 적용 순서)는 서버가 응답에서 뺀다 -- 내부 정렬용 컬럼이고, 화면은
   // 이미 서버가 ROLLOUT_ORDER로 정렬해 준 목록을 그대로 그린다.
   actor: string; applied_at: string;
+  // 같은 태그 재배포(2026-12-12): 라이브와 같은 repo:tag 를 다시 낸 행(파드를 새로 만든다). 부재(옛 서버) = 모름 -- 표시 없음.
+  redeploy?: boolean;
 }
 export interface ReleaseTarget {
   component: string; kind: string; workload: string; container: string;
   repository: string;
   // 워크로드 읽기(observe)가 실패하면 서버가 null을 준다 -- 화면 전체를 죽이지
   // 않는 강등이므로 프론트도 "—"로 살려 보여준다.
+  // 2026-12-12 부터 릴리스가 digest 로 고정돼 `<repo>:<tag>@sha256:…` 로 온다(화면은 lib/imageRef 로 가른다).
   current_image: string | null;
+  // 라이브 이미지에 고정된 digest, 그리고 레지스트리에서 지금 그 라이브 태그가 가리키는 digest(2026-12-12). 둘이 다르면 같은
+  // 태그로 다시 빌드된 이미지가 있다는 뜻이다. null = 모름(고정 안 된 배포본·레지스트리 무응답), 부재 = 옛 서버.
+  live_digest?: string | null;
+  tag_digest?: string | null;
   // 서버가 정한 화면 순서(최근 빌드 → 숫자 고려 내림차순, 2026-10-08) -- 프론트는 다시 정렬하지 않는다.
   tags: string[];
   // 이 리포를 push 한 최근 성공 빌드의 태그 → 빌드 완료 시각(ISO). 옵셔널 = 구 서버 호환.

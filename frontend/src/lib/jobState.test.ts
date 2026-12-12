@@ -1,5 +1,5 @@
-import { batchPillVariant, batchStatusLabel, buildPillVariant, isTerminal, jobPillVariant, pillVariant,
-         storagePillVariant,
+import { batchPillVariant, batchStatusLabel, buildPillVariant, isTerminal, jobPill, jobPillVariant, pillVariant,
+         requestPill, stoppedByPause, storagePillVariant,
          REQUEST_TERMINAL_STATES, TERMINAL_STATES } from "./jobState";
 import { test, expect } from "vitest";
 
@@ -93,6 +93,9 @@ test("M5: batchPillVariant — 배치 상태 전용 매핑, 공유 pillVariant �
   // 취소 처리 중(2026-10-16)은 아직 끝나지 않았다 -- busy.
   expect(batchPillVariant("Cancelling")).toBe("busy");
   expect(batchPillVariant("Deleting")).toBe("busy");          // 2026-11-19 백그라운드 배치 단위 삭제(묘비)
+  // 일시중단(2026-12-12): 끄는 중은 진행(busy), 꺼진 뒤에는 사람이 재시작·취소를 눌러야 해 확인 대기와 같은 주의색이다.
+  expect(batchPillVariant("Pausing")).toBe("busy");
+  expect(batchPillVariant("Paused")).toBe("action");
   expect(batchPillVariant("NotAStatus")).toBe("neutral");
   // 공유 pillVariant 는 불변(잡/요청 배지 회귀 없음) — 겹치는 문자열 재확인.
   expect(pillVariant("Running")).toBe("neutral");
@@ -109,9 +112,36 @@ test("잔여 상태 매핑(슬라이스 1~4 부채): PreviewExpired=bad, Preflig
   expect(pillVariant("PreviewRunning")).toBe("busy");
 });
 
-test("batchStatusLabel — 확인 대기·취소 중만 한글 라벨, 나머지는 서버 상태 그대로", () => {
+test("배치 일시중단으로 꺼진 자식: 요청·잡 배지 모두 Stopped(중립)·원문은 상태 값에 남고, 그 밖은 예전 그대로 (2026-12-12)", () => {
+  expect(requestPill("Cancelled", true)).toMatchObject({ state: "Cancelled", label: "Stopped", variant: "neutral" });
+  expect(jobPill("Cancelled", { stopped: true })).toMatchObject({ state: "Cancelled", label: "Stopped", variant: "neutral" });
+  expect(requestPill("Cancelled", true).help).toMatch(/배치를 일시중단해/);
+  // 사람이 취소한 것은 그대로 「Cancelled」(라벨·색 지정 없음 -- StatusPill 이 bad 로 칠한다)
+  expect(requestPill("Cancelled", false)).toEqual({ state: "Cancelled", help: expect.stringMatching(/취소됐습니다/) });
+  expect(jobPill("Cancelled")).toMatchObject({ state: "Cancelled", variant: "bad" });
+  // 꺼짐 표시는 Cancelled 에만 -- 중단 직전에 끝난 성공·실패를 덮어 그리지 않는다
+  expect(requestPill("Succeeded", true).label).toBeUndefined();
+  expect(jobPill("Failed", { stopped: true })).toMatchObject({ state: "Failed", variant: "bad" });
+  expect(jobPill("Running", { batchChild: true })).toMatchObject({ variant: "busy" });
+  expect(pillVariant("Stopped")).toBe("neutral");                  // 배치 항목 배지는 공유 매핑 그대로
+});
+
+test("stoppedByPause — 서버 불리언이 정본, 요청이 아직 종단 전이면 잡 사유로 먼저 안다, 옛 서버(부재)는 false", () => {
+  const job = { reason_code: "stopped_by_batch_pause" };
+  expect(stoppedByPause({ state: "Cancelled", stopped_by_pause: true })).toBe(true);
+  // 중단 뒤 배치를 취소 -- 잡 사유는 남아 있지만 서버가 false 를 준다 → 취소로 보인다
+  expect(stoppedByPause({ state: "Cancelled", stopped_by_pause: false }, job)).toBe(false);
+  expect(stoppedByPause({ state: "Cancelled" }, job)).toBe(false);
+  expect(stoppedByPause({ state: "Planned", stopped_by_pause: false }, job)).toBe(true);
+  expect(stoppedByPause({ state: "Planned", stopped_by_pause: false }, { reason_code: "cancelled_by_batch" })).toBe(false);
+  expect(stoppedByPause({ state: "Planned", stopped_by_pause: false }, null)).toBe(false);
+});
+
+test("batchStatusLabel — 확인 대기·처리 중·일시중단만 한글 라벨, 나머지는 서버 상태 그대로", () => {
   expect(batchStatusLabel("PreviewReady")).toBe("확인 대기");
   expect(batchStatusLabel("Cancelling")).toBe("취소 중");
   expect(batchStatusLabel("Deleting")).toBe("삭제 중");
+  expect(batchStatusLabel("Pausing")).toBe("일시중단 중");
+  expect(batchStatusLabel("Paused")).toBe("일시중단됨");
   for (const st of ["Previewing", "Running", "Completed", "Cancelled"]) expect(batchStatusLabel(st)).toBe(st);
 });

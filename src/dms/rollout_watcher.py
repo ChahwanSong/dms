@@ -23,6 +23,11 @@ logger = logging.getLogger(__name__)
 # 영원히 rollout_in_progress로 잠기는 것을 푸는 최후 수단이다.
 _DEPLOY_TIMEOUT_FACTOR = 3
 
+# 같은 태그 재배포(2026-12-12): 이미지 글자가 라이브와 같으면(같은 digest, 또는 ConfigMap 반영용 재시작) patch 가 템플릿을
+# 바꾸지 않아 파드가 새로 뜨지 않는다. 릴리스 행의 표지(id-난수)를 파드 템플릿에 실어 템플릿을 늘 바꾸고, 이 값이 관측돼야만 이 행의
+# patch 가 나갔다고 본다.
+REDEPLOY_ANNOTATION = "dms.io/redeploy"
+
 
 class RolloutWatcher:
     def __init__(self, repos, runner, *, timeout_seconds):
@@ -120,6 +125,29 @@ class RolloutWatcher:
             self._fail(head, reason_code="rollout_timeout")
         return True
 
+    def _annotations(self, head) -> "dict | None":
+        # redeploy 는 재배포 행에만 값(난수 표지)이 있다 -- NULL 행은 어노테이션을 요구하지도 붙이지도 않는다(종전 동작). 행 id 는 사람이
+        # 어느 릴리스가 파드를 바꿨는지 보는 용도다.
+        return {REDEPLOY_ANNOTATION: f"{head['id']}-{head['redeploy']}"} if head["redeploy"] else None
+
+    def _patch(self, head, spec) -> None:
+        self._runner.patch_image(kind=spec["kind"], name=spec["workload"],
+                                 container=spec["container"],
+                                 image=head["image"],
+                                 init_container=spec.get("init_container"),
+                                 annotations=self._annotations(head))
+
+    def _is_patched(self, head, spec, obs) -> bool:
+        """관측한 워크로드가 이 행의 patch 를 받은 모습인가. 재배포 행은 이미지만 보면 patch 전의 클러스터도 「목표와
+        같음」이라, 파드가 그대로인데 Applied 로 닫힌다 -- 어노테이션까지 이 행의 것이어야 한다."""
+        if obs["images"].get(spec["container"]) != head["image"]:
+            return False
+        want = self._annotations(head)
+        if want is None:
+            return True
+        seen = obs.get("template_annotations") or {}
+        return seen.get(REDEPLOY_ANNOTATION) == want[REDEPLOY_ANNOTATION]
+
     def run_once(self, *, now_iso=None) -> dict:
         patched = finished = 0
         now = now_iso or utc_now_iso()
@@ -150,10 +178,7 @@ class RolloutWatcher:
                 # 1단계: 기록을 먼저 커밋한다. "방금 patch를 불렀다"는 사실은
                 # 프로세스 죽음(특히 컨트롤러 자기 갱신)을 넘지 못한다(설계 §2).
                 self._repos.releases.mark_applying(head["id"])
-                self._runner.patch_image(kind=spec["kind"], name=spec["workload"],
-                                         container=spec["container"],
-                                         image=head["image"],
-                                         init_container=spec.get("init_container"))
+                self._patch(head, spec)
                 # 패치 직후 반드시 반환한다. dms-controller를 패치했다면 이 프로세스는
                 # 곧 SIGTERM을 받는다 -- 그 뒤의 어떤 관찰/DB 쓰기도 중간에 잘릴 수
                 # 있어 결과를 신뢰할 수 없고, 방금 패치한 워크로드를 같은 틱에 관찰해
@@ -170,14 +195,14 @@ class RolloutWatcher:
                 # 저절로 생기지 않으므로 즉시 종단시킨다.
                 self._fail(head, reason_code="workload_not_found")
                 return {"patched": patched, "finished": finished + 1}
-            if obs["images"].get(spec["container"]) != head["image"]:
-                # 크래시 복구: 행은 Applying인데 spec 이미지가 목표가 아니다 --
-                # record 후 patch 전에 죽었다. 같은 이미지 재패치는 새 ReplicaSet을
-                # 만들지 않으므로 그냥 다시 패치한다(설계 §2 멱등성 요구).
-                self._runner.patch_image(kind=spec["kind"], name=spec["workload"],
-                                         container=spec["container"],
-                                         image=head["image"],
-                                         init_container=spec.get("init_container"))
+            if not self._is_patched(head, spec, obs):
+                # 크래시 복구: 행은 Applying인데 워크로드가 이 행의 patch를 받은 모습이
+                # 아니다 -- record 후 patch 전에 죽었다. 같은 본문 재패치는 새
+                # ReplicaSet을 만들지 않으므로 그냥 다시 패치한다(설계 §2 멱등성 요구 --
+                # 어노테이션 값도 행에 저장된 값이라 다시 보내도 같은 본문이다).
+                # 어노테이션을 모르는 옛 컨트롤러가 patch만 하고 자기 롤아웃으로 죽은 재배포
+                # 행도 여기로 온다: 한 번 더 패치해(재시작 한 번 더) 수렴한다.
+                self._patch(head, spec)
                 return {"patched": patched + 1, "finished": finished}
             if spec["kind"] == "Deployment":
                 # applied_at을 기준 시각으로 넘긴다 -- 이 값보다 오래된

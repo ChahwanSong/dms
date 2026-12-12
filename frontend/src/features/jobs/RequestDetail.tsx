@@ -9,7 +9,7 @@ import type { NavNoticeState } from "./NavNotice";
 import { reasonText } from "../../lib/api";
 import { Card } from "../../components/ui/Card";
 import { Skeleton } from "../../components/ui/Skeleton";
-import { REQUEST_TERMINAL_STATES, isTerminal } from "../../lib/jobState";
+import { REQUEST_TERMINAL_STATES, isTerminal, stoppedByPause } from "../../lib/jobState";
 import { kstStamp } from "../../lib/datetime";
 import { useStorageRoots } from "../storages/useUserStorages";
 import type { DataJob, RequestDetail as RequestDetailData } from "../../lib/types";
@@ -215,7 +215,8 @@ export function RequestDetail() {
       next[j.job_id] = snap;
       if (msg === null && prevSnaps.current !== null) {
         const m = stageAnnouncement(prevSnaps.current[j.job_id], snap, models[i].flow,
-                                    { previewOmitted: isPreviewOmitted(models[i]) });
+                                    { previewOmitted: isPreviewOmitted(models[i]),
+                                      stopped: req.data !== undefined && stoppedByPause(req.data, j) });
         if (m !== null) msg = jobList.length > 1 ? `작업 ${i + 1} ${m}` : m;
       }
     });
@@ -302,7 +303,7 @@ export function RequestDetail() {
           </div>
         )}
         <OutcomeCard req={data} jobs={jobList} models={models} cancelRequest={cancelRequest} cancelJob={cancelFocus}
-                     jobsLoading={jobsLoading} />
+                     jobsLoading={jobsLoading} isAdmin={isAdmin} />
         <RequestSpecCard spec={spec} />
         <section aria-labelledby="jobs-h" className="space-y-3">
           <h2 id="jobs-h" className="flex items-baseline gap-2 text-sm font-semibold">
@@ -344,7 +345,8 @@ export function RequestDetail() {
             jobList.map((j, i) => (
               <JobCard key={j.job_id} job={j} model={models[i]} cancel={cancel}
                        events={data.events} jobCount={jobList.length} refIso={data.created_at}
-                       batchChild={batchChild} confirmOnGate={outcome.confirmOwner === "gate"} />
+                       batchChild={batchChild} confirmOnGate={outcome.confirmOwner === "gate"}
+                       stopped={stoppedByPause(data, j)} />
             ))
           )}
         </section>

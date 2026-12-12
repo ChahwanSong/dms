@@ -635,7 +635,7 @@ def test_item_overview_counts_every_known_status_and_reads_the_first_payload(db)
     o = repos.batches.item_overview(bid)
     assert o["item_total"] == 3
     # 알려진 상태는 0 도 키(칩의 「0개」는 정상값), 첫 항목은 seq 0 을 지운 뒤의 seq 1
-    assert o["status_counts"] == {"Queued": 1, "Materialized": 0, "Succeeded": 1, "Failed": 1, "Rejected": 0,
+    assert o["status_counts"] == {"Queued": 1, "Materialized": 0, "Stopped": 0, "Succeeded": 1, "Failed": 1, "Rejected": 0,
                                   "Cancelled": 0}
     assert o["first_payload"] == {"storage": "s1", "target": "t1"} and o["storage"] == "s1"
     empty = repos.batches.create(operation="scan", requester_id="a", actor="a", max_concurrency=1, options={}, note=None,

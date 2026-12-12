@@ -80,6 +80,10 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
   날의 「rm 은 늘 사람 확인」을 뒤집었다): sync 와 같은 게이트에 켤 때 「되돌릴 수 없음」 동의(`acknowledge_irreversible:
   true`, 없으면 422 `batch_rm_auto_confirm_ack_required`, 감사 행에 남는다)가 더 붙는다. 연산 집합은 `domain.auto_confirmable`
   하나(켜는 라우트·PreviewReady 분기·`auto_confirm_hold` 공용 — scan·미지 연산은 자동 확인 없음)다 — 세 곳에 따로 쓰지 마라.
+  **배치 일시중단**(2026-12-12, `batch_cancel` 모듈 docstring 「일시중단」): 상태는 배치 `Pausing`·`Paused`, 항목 `Stopped` — 셋 다
+  비종단이고 자식이 없다. 배치 상태를 가르는 새 코드는 「비종단 = 굴러간다」로 쓰지 말고 `repositories.batches` 의 `DRIVEN_STATES`·
+  `PAUSE_STATES` 를 쓴다. `:pause` 는 줄이기만 하므로 `require_admin`(유지보수 중에도), `:resume` 은 root 실행을 다시 일으키므로
+  `:rescan` 과 같은 특권 게이트다. 재시작은 새 회차가 아니고(`batch_rounds` 를 쓰지 않는다) sync·rm 은 Previewing 으로만 간다.
   **배치 스케줄러**(2026-11-16, `batch_scheduler`·`repositories/batch_schedules`·`routes_batch_schedules`)의 회차는 사람의
   `:rescan` 과 같은 `BatchesRepository._rescan_locked` **만** 부른다(sync·rm 은 Previewing 으로만 — 그 뒤는 회차마다 기존
   orchestrator 경로: `BatchesRepository.confirm`, 또는 미리보기 생략 배치면 orchestrator 의 넘김 CAS. 지문은 생략이 켜졌을 때만
@@ -127,7 +131,10 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
   이미지로 들어간다). raw `kubectl apply -f deploy/k8s` 는
   pull 에서 실패하도록 돼 있다(base 이미지는 자리표시자다). apply 전
   `deploy/overlays/guard-images.sh <dir> --context <ctx>` 가 "렌더 이미지 != 라이브" 면 거부하고(exit 3 — 포탈 릴리스 뒤
-  오버레이 태그를 안 맞춘 재적용이 되돌리는 사고 방지; 의도한 변경은 `ALLOW_IMAGE_CHANGE=1`), 오버레이의
+  오버레이 태그를 안 맞춘 재적용이 되돌리는 사고 방지; 의도한 변경은 `ALLOW_IMAGE_CHANGE=1`). **포탈 릴리스는 digest 로 고정된다**
+  (2026-12-12 — `<reg>/<repo>:<tag>@sha256:…`): 태그만 같은 렌더도 exit 3 이고(`ALLOW_UNPIN=1` 로만 열림) 설치기 S11 은 라이브
+  고정을 `app-pinned` 래퍼로 유지한다 — 포탈 릴리스 뒤에는 손 apply 가 아니라 S11 을 쓴다. 이미지 글자에서 태그를 읽을 때는
+  `image_ref.split_image_ref`·`lib/imageRef.ts` 만 쓴다. 또 오버레이의
   `kube-context` 파일과 다른 컨텍스트면 거부한다(exit 4 — `--context`·`KUBE_CONTEXT` 가 둘 다 없으면 current-context 를 읽는다). base·testbed-k8s·prod 렌더에 LDAP 이 0건이고 에이전트가
   `dms agent`(root, nslcd 없음)로 뜨는 것을 `tests/test_testbed_k8s_overlay.py`·`test_prod_k8s_overlay.py` 가 고정한다 —
   LDAP 키·env 를 다시 더하지 마라. 포탈 빌드는 이미지에 COPY 되는 사본만 스탬프하므로

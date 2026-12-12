@@ -187,7 +187,7 @@ function StateCounts({ byState }: { byState: StateCount[] }) {
 }
 
 // 분해 표의 결과 열(2026-10-27 d192 -- 서버 metrics 의 뜻별 묶음과 같은 한 벌): 실패 = Failed·TimedOut(도구·시스템이 끝내지
-// 못함), 거부 = Rejected(점검이 막음), 취소·만료 = Cancelled·PreviewExpired(사람이 멈췄거나 확인하지 않음). 예전엔 「실패」가
+// 못함), 거부 = Rejected(점검이 막음), 취소·만료 = Cancelled·PreviewExpired(사람이 멈췄거나 확인하지 않음 -- 배치 일시중단이 끈 잡도 DB 상태가 Cancelled 라 여기 센다). 예전엔 「실패」가
 // 종단 − 성공 전부라 취소·만료까지 실패로 보였다. 대시보드 KPI 「실패(24h)」도 같은 Failed·TimedOut 이다(Dashboard.kpiFromStates).
 // 옛 서버는 rejected·cancelled 를 싣지 않는다 -- 0 으로 지어내지 않고 「—」(null≠0). 총에는 진행 중 잡도 들어 있어 넷의 합이
 // 총보다 작을 수 있다.
@@ -402,7 +402,7 @@ export function JobStatsSection() {
 
       {/* 결과 열이 여섯이라(Breakdown 주석) 세 표를 한 줄에 두면 md 폭에서 표마다 가로 스크롤이 생긴다 -- 넓은 화면(xl)에서만
           셋을 나란히, 그 아래는 쌓는다. */}
-      <Group title="분해" caption="도구·스토리지·사용자별 잡 수 — 실패 = Failed·TimedOut, 거부 = Rejected, 취소·만료 = Cancelled·PreviewExpired(총에는 진행 중 포함)">
+      <Group title="분해" caption="도구·스토리지·사용자별 잡 수 — 실패 = Failed·TimedOut, 거부 = Rejected, 취소·만료 = Cancelled·PreviewExpired(배치 일시중단으로 멈춘 작업 포함, 총에는 진행 중 포함)">
         {/* 여섯 열(d192 거부·취소·만료 열 추가) 표 셋을 xl(1280)부터 나란히 두면 1440 화면에서도 칸 폭이 모자라 마지막 열이
             표 안 가로 스크롤로 잘렸다(d192 실화면) -- 둘씩(lg) 놓고 아주 넓을 때(2xl)만 셋. */}
         <div className="grid lg:grid-cols-2 2xl:grid-cols-3 gap-4">

@@ -39,6 +39,18 @@ def test_patch_body_omits_init_containers_when_component_has_none():
         {"name": "agent", "image": "dms-agent:d26"}]
 
 
+def test_patch_body_carries_template_annotations_in_the_same_patch():
+    # 2026-12-12 같은 태그 재배포: 이미지와 어노테이션이 한 patch 여야 롤아웃이 한 번이다. 파드 템플릿
+    # (spec.template.metadata)에 있어야 새 ReplicaSet 이 생긴다 -- 워크로드 metadata 에 달면 아무 일도 안 일어난다.
+    body = image_patch_body("api", "dms:d26", init_container="migrate",
+                            annotations={"dms.io/redeploy": "7"})
+    assert body == {"spec": {"template": {
+        "metadata": {"annotations": {"dms.io/redeploy": "7"}},
+        "spec": {"containers": [{"name": "api", "image": "dms:d26"}],
+                 "initContainers": [{"name": "migrate", "image": "dms:d26"}]}}}}
+    assert "metadata" not in image_patch_body("api", "dms:d26")["spec"]["template"]
+
+
 def test_components_declare_init_container_only_where_it_exists():
     # 패치 대상은 COMPONENTS 표가 단일 진실이다 -- 매니페스트에 initContainer 가 있는
     # 두 Deployment 만 값을 갖고, DaemonSet 은 키가 없어야 한다(위 테스트의 근거).
@@ -90,6 +102,10 @@ def test_runner_patches_via_client():
     kind, name, ns, body = k8s.patched[0]
     assert (kind, name, ns) == ("Deployment", "dms-api", "dms")
     assert body == image_patch_body("api", "img:t")
+    RolloutRunner(k8s, namespace="dms").patch_image(
+        kind="Deployment", name="dms-api", container="api", image="img:t",
+        annotations={"dms.io/redeploy": "7"})
+    assert k8s.patched[1][3] == image_patch_body("api", "img:t", annotations={"dms.io/redeploy": "7"})
 
 
 def test_patch_failure_becomes_execution_error():
@@ -136,6 +152,17 @@ def test_stub_runner_converges_on_patched_image():
     assert stub.observe(kind="Deployment", name="never-patched") is None
     assert stub.patched == [("Deployment", "dms-api", "api", "i2")]
     assert stub.pod_briefs(selector="x") == []
+
+
+def test_stub_runner_remembers_template_annotations_like_a_strategic_merge():
+    # 잊으면 클러스터 없는 경로(로컬·e2e)에서 재배포 행이 매 틱 다시 patch 되다 rollout_timeout 으로 끝난다.
+    stub = StubRolloutRunner()
+    for kind, name in (("Deployment", "dms-api"), ("DaemonSet", "dms-agent")):
+        stub.patch_image(kind=kind, name=name, container="c", image="i1")
+        assert stub.observe(kind=kind, name=name)["template_annotations"] == {}
+        stub.patch_image(kind=kind, name=name, container="c", image="i1", annotations={"a": "1"})
+        stub.patch_image(kind=kind, name=name, container="c", image="i2")       # 어노테이션 없는 patch 는 지우지 않는다
+        assert stub.observe(kind=kind, name=name)["template_annotations"] == {"a": "1"}
 
 
 def test_stub_observations_are_a_faithful_pair_for_the_real_assessors():
@@ -215,9 +242,10 @@ class _FakeApps:
 
 def _pod(name, node, containers, phase, waiting_reasons):
     """실 클라이언트 파드 객체 흉내 -- list_pod_briefs 는 dict 가 아니라 속성으로 읽는다. 실 V1ObjectMeta 는
-    deletion_timestamp 속성을 늘 가진다(삭제 요청 전이면 None -- list_pod_briefs 의 "deleting", 2026-10-08)."""
+    deletion_timestamp·labels 속성을 늘 가진다(삭제 요청 전이면 None -- list_pod_briefs 의 "deleting", 2026-10-08;
+    라벨 없는 파드도 None -- "labels", 2026-12-12)."""
     return SimpleNamespace(
-        metadata=SimpleNamespace(name=name, deletion_timestamp=None),
+        metadata=SimpleNamespace(name=name, deletion_timestamp=None, labels=None),
         spec=SimpleNamespace(
             node_name=node,
             containers=[SimpleNamespace(name=n, image=i) for n, i in containers]),

@@ -64,6 +64,9 @@ function RequestCell({ e }: { e: QueueWaitEntry }) {
   return <span className="font-mono text-xs text-muted break-all">{e.detail.podgroup ?? "—"}</span>;
 }
 
+// 일시중단한 배치(2026-12-12)의 자식이 아직 남아 보일 때 -- 확인·실행 차례를 기다리는 것이 아니다.
+const PAUSE_HEAD: Record<string, string | undefined> = { Pausing: "배치 일시중단 중", Paused: "배치 일시중단됨" };
+
 function noteFor(e: QueueWaitEntry, control: QueueControl | null): { text: string; sub?: string | null; tone: Tone } {
   const d = e.detail;
   switch (e.stage) {
@@ -89,7 +92,8 @@ function noteFor(e: QueueWaitEntry, control: QueueControl | null): { text: strin
       if (e.request_id) return { text: exp ?? "—", tone: expTone };
       const head = d.batch_status === "PreviewReady" ? "배치 확인 대기"
         : d.batch_status === "Previewing" ? "배치 미리보기 진행 중"
-        : d.batch_status === "Running" ? "배치 실행 차례 대기" : "배치";
+        : d.batch_status === "Running" ? "배치 실행 차례 대기"
+        : PAUSE_HEAD[d.batch_status ?? ""] ?? "배치";
       return { text: [head, `자식 ${d.jobs ?? 0}건`, exp].filter(Boolean).join(" · "), tone: expTone };
     }
     case "batch": {
@@ -103,6 +107,8 @@ function noteFor(e: QueueWaitEntry, control: QueueControl | null): { text: strin
       }
       if (d.max_concurrency != null) parts.push(`동시 실행 상한 ${d.max_concurrency}`);
       if (d.batch_status === "PreviewReady") parts.push("배치 확인 대기 중");
+      const paused = PAUSE_HEAD[d.batch_status ?? ""];
+      if (paused !== undefined) parts.push(paused);
       const exp = expiryText(d.expires_in_seconds);
       if (exp) parts.push(exp);
       return { text: parts.join(" · "), tone: "none" };

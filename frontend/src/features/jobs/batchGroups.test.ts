@@ -23,6 +23,8 @@ test("batchBlock: 종단 배치 + 끝나지 않은 자식 0 + 상한 이하만 o
   // 확인 대기(PreviewReady)는 스스로 끝나지 않는다 -- 따로 말한다(2026-10-11 검증 지적: 「배치 진행 중 · 끝난 뒤에」였다).
   expect(batchBlock(r("1", { batch_status: "PreviewReady" }))).toBe("awaiting");
   expect(batchBlock(r("1", { batch_status: "PreviewReady", batch_request_count: MAX_BATCH_CHILDREN + 1 }))).toBe("awaiting");
+  // 일시중단(2026-12-12)도 스스로 끝나지 않는다 -- 재시작하거나 취소해야 움직인다.
+  for (const s of ["Pausing", "Paused"]) expect(batchBlock(r("1", { batch_status: s }))).toBe("paused");
   expect(batchBlock(r("1", { batch_status: null }))).toBe("active");          // 행은 있다는데 상태 모름
   expect(batchBlock(r("1", { batch_live_request_count: 2 }))).toBe("live");
   expect(batchBlock(r("1", { batch_request_count: MAX_BATCH_CHILDREN }))).toBe("ok");

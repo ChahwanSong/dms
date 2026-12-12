@@ -227,7 +227,12 @@ def test_failed_cas_loses_when_the_item_was_rebound_between_evidence_read_and_up
         return text
 
     monkeypatch.setattr(batches_module.BatchesRepository, "_failure_evidence_text", rebinding)
-    assert record_item_terminal(repos, bid, 0, r1, RequestState.FAILED.value, reason_code="destination_full") is False
+    if bound:
+        assert record_item_terminal(repos, bid, 0, r1, RequestState.FAILED.value, reason_code="destination_full") is False
+    else:
+        # 자식을 가리키지 않는 항목은 record_item_terminal 이 근거를 읽기 전에 거부한다(request_id 가드, 2026-12-12) -- 자식을 말하지 않는
+        # 호출(그물의 「요청 행 없음」)이 쓰는 IS NULL 가드는 저장소 함수로 본다.
+        assert repos.batches.finish_item_if_materialized(bid, 0, "Failed", reason_code="destination_full") is False
     item = repos.db.query_one(
         "SELECT status, request_id, reason_code, failure_evidence FROM batch_items WHERE batch_id = :b AND seq = 0",
         {"b": bid})

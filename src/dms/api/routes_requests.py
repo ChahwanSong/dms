@@ -334,8 +334,12 @@ def list_requests(request: Request, identity: Identity = Depends(require_user),
     # 비 scan 은 false(모름이 아니라 「지점 없음」이 확정값이다).
     hits = repos.data_jobs.usage_scan_request_ids(
         [r["request_id"] for r in rows if r["operation"] == "scan"])
+    # 배치 일시중단이 끈 자식(2026-12-12) -- 화면이 「Cancelled」가 아니라 「Stopped」로 그린다(stopped_by_pause_ids docstring).
+    stopped = repos.requests.stopped_by_pause_ids(
+        [r["request_id"] for r in rows if r["batch_id"] is not None and r["state"] == RequestState.CANCELLED.value])
     for row in rows:
         row["has_succeeded_scan"] = row["request_id"] in hits
+        row["stopped_by_pause"] = row["request_id"] in stopped
     # 배치 자식 행의 배치 요약(2026-10-10, **관리자 응답만**) -- 작업 목록의 「배치」 열과 배치 단위 삭제(선택·확인 창의
     # 자식 수 = 삭제 CAS 의 expected_request_count)가 쓴다. 서버가 세는 이유는 BatchesRepository.list_summaries.
     # 단건 행(batch_id NULL)과 비관리자 응답엔 키가 없다. batch_id "" 도 열쇠다(is not None -- truthy 검사 금지).
@@ -415,6 +419,7 @@ def get_request(request_id: str, request: Request,
         raise HTTPException(status_code=404, detail="request_not_found")
     row["transitions"] = repo.transitions(request_id)
     _attach_terminal_result(repo, row)
+    row["stopped_by_pause"] = bool(repo.stopped_by_pause_ids([request_id]))        # 목록과 같은 판정
     # 배치 자식의 배치 요약(2026-11-11, **관리자 응답만** -- 목록 list_requests 와 같은 키·같은 규칙). 예전엔 상세 응답에
     # 배치 존재 여부가 없어 화면이 배치 기록만 지워진 묶음에도 /admin/batches/<id>(404) 링크를 달았다(BACKLOG 「요청
     # 상세·결과 카드의 배치 링크」). 화면은 작업 목록 BatchCell 과 같은 규칙으로 그린다. 상세는 배치 하나라 PK 조회 하나다
@@ -545,9 +550,11 @@ def cancel_request(request_id: str, request: Request,
     # 화해시키고 409를 돌려준다.
     if jobs and all(DataJobState(j["state"]) in TERMINAL_DATA_JOB_STATES for j in jobs):
         for job in jobs:
+            # 취소된 잡은 잡의 사유를 물려준다(controller 의 고아 스윕과 같은 규칙, 2026-12-12)
+            own = job.get("reason_code") if job["state"] == DataJobState.CANCELLED.value else None
             repos.requests.finalize_from_job(
                 request_id, DataJobState(job["state"]),
-                reason_code="orphan_recovery", actor=identity.actor)  # 멱등 — 첫 잡이 이긴다
+                reason_code=own if own is not None else "orphan_recovery", actor=identity.actor)  # 멱등 — 첫 잡이 이긴다
         raise HTTPException(status_code=409, detail="already_terminal")
     try:
         for job in jobs:

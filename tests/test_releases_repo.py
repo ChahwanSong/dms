@@ -1,4 +1,5 @@
 import pytest
+import re
 from dms.db import Database
 from dms.domain import DomainValidationError
 from dms.migrations import migrate
@@ -156,3 +157,29 @@ def test_list_is_newest_first(repos):
     b = repos.releases.create_batch(items=_items("dms-agent"), actor="ops")[0]
     ids = [r["id"] for r in repos.releases.list(limit=10)]
     assert ids.index(b["id"]) < ids.index(a["id"])
+
+
+# --- digest 고정·재배포 표지(2026-12-12) ---
+
+def test_create_batch_persists_digest_and_redeploy(repos):
+    digest = "sha256:" + "a" * 64
+    items = _items("dms-agent", "dms-api", "dms-controller")
+    items[0].update(digest=digest, redeploy=True)
+    items[1].update(digest=None, redeploy=False)
+    rows = repos.releases.create_batch(items=items, actor="ops")
+    # 표지는 재배포 행에만 있는 난수다 -- 아닌 행과 값을 안 준 행은 NULL 이다.
+    assert [r["digest"] for r in rows] == [digest, None, None]
+    assert re.fullmatch(r"[0-9a-f]{8}", rows[0]["redeploy"]) and [r["redeploy"] for r in rows[1:]] == [None, None]
+    entry = next(e for e in repos.control.audit_entries(limit=5) if e["mutation_class"] == "release")
+    assert digest in str(entry["after_state"]) and "redeploy" in str(entry["after_state"])
+
+
+def test_record_applied_persists_digest_and_redeploy(repos):
+    digest = "sha256:" + "b" * 64
+    row = repos.releases.record_applied(component="job-image", image=f"r/m:t@{digest}", tag="t",
+                                        actor="ops", digest=digest, redeploy=True)
+    assert (row["state"], row["digest"]) == ("Applied", digest) and row["redeploy"]
+    entry = next(e for e in repos.control.audit_entries(limit=5) if e["mutation_class"] == "release")
+    assert digest in str(entry["after_state"]) and "redeploy" in str(entry["after_state"])
+    old = repos.releases.record_applied(component="job-image", image="r/m:t", tag="t", actor="ops")
+    assert (old["digest"], old["redeploy"]) == (None, None)

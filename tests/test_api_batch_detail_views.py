@@ -50,7 +50,7 @@ def test_summary_has_no_items_and_counts_every_known_status(client):
     s = _view(client, bid, view="summary")
     assert "items" not in s
     assert s["item_total"] == 3 and s["item_count"] == 3
-    assert s["status_counts"] == {"Queued": 2, "Materialized": 0, "Succeeded": 1, "Failed": 0, "Rejected": 0,
+    assert s["status_counts"] == {"Queued": 2, "Materialized": 0, "Stopped": 0, "Succeeded": 1, "Failed": 0, "Rejected": 0,
                                   "Cancelled": 0}
     assert s["first_payload"] == {"storage": "s1", "target": "a"}
     assert (s["storage"], s["source_storage"], s["destination_storage"]) == ("s1", None, None)
@@ -255,7 +255,7 @@ def test_reasons_on_an_empty_batch_is_all_zero_not_unknown(client):
     repos.batches.delete_item(bid, 0, only_queued=False)
     r = _view(client, bid, view="reasons")
     assert r["item_total"] == 0 and r["groups"] == [] and r["groups_omitted"] == {}
-    assert r["status_counts"] == {s: 0 for s in ("Queued", "Materialized", "Succeeded", "Failed", "Rejected",
+    assert r["status_counts"] == {s: 0 for s in ("Queued", "Materialized", "Stopped", "Succeeded", "Failed", "Rejected",
                                                  "Cancelled")}
     d = r["failed_detail"]
     # 0 은 정상값(실패 항목이 없다) -- null(모름)이 아니다
@@ -280,7 +280,7 @@ def test_reasons_groups_by_status_then_count_with_smallest_seqs(client):
     repos.batches.set_item_status(bid, 12, "Succeeded")
     r = _view(client, bid, view="reasons")
     assert r["item_total"] == 14
-    assert r["status_counts"] == {"Queued": 2, "Materialized": 0, "Succeeded": 1, "Failed": 9, "Rejected": 1,
+    assert r["status_counts"] == {"Queued": 2, "Materialized": 0, "Stopped": 0, "Succeeded": 1, "Failed": 9, "Rejected": 1,
                                   "Cancelled": 1}
     assert r["groups"] == [
         {"status": "Failed", "reason_code": "destination_full", "count": 7, "seqs": [2, 4, 6, 8, 9]},  # 작은 seq 5개

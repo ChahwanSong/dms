@@ -758,8 +758,7 @@ CHANGELOG 「④ 클러스터 내 레지스트리」, 설계 v6 7·8-1(S0-4·S0-
   덮어쓸 수 있다(IfNotPresent 캐시 노드는 무영향, 새 노드·재스케줄이 영향). 완화 후보: CiliumNetworkPolicy(fromEntities host·remote-node +
   ns dms 파드)로 ingress 제한 — 노드 netns pull·인터넷 노드 push 를 막지 않는지 테스트베드 검증 뒤. 포탈은 dms 3종 태그만 다룬다.
 - 🔧 **guard-images.sh UX**(`deploy/overlays/guard-images.sh`) — dms-registry 교체 거부에도 일반 줄 「오버레이 태그(newTag / values.env
-  DMS_TAG)를 라이브에 맞춰라」가 먼저 나온다(레지스트리는 `deployment.yaml`·`images.lock` 이 원천), 첫 설치(라이브 없음)의 「변경 없음」
-  문구, init 컨테이너 이미지는 비교하지 않는다(렌더 이미지 추출이 첫 컨테이너만 뽑는다).
+  DMS_TAG)를 라이브에 맞춰라」가 먼저 나온다(레지스트리는 `deployment.yaml`·`images.lock` 이 원천), 첫 설치(라이브 없음)의 「변경 없음」 문구.
 - 📝 **GC 로 블롭이 실제 지워지는 경로는 T4 에서 0건**(별칭이 블롭 공유) — 다음 GC 때 확인(deploy/README §2e-5).
 - 📝 **레지스트리 1개(#46)** — HA(2개 이상)는 G3(S7 ②)가 PASS 인 사이트에서만 다시 본다(설계 7-1 — NFS 부정 캐시로 `blob unknown`).
   1개라 레지스트리가 있는 마스터 급사 때 약 90~110초 공백(설계 7-6 표 — 테스트베드 실측).
@@ -1049,8 +1048,23 @@ testbed 저장소. 2026-11-06 신규 테스트베드 항목(9·10·12·13 워커
   해석(`repositories.metrics`).
 - 📝 **CI 없음** — e2e·전체 스위트는 **수기 게이트**다(deploy/README §8 「이미지 빌드 전 게이트」). 기술적 강제 수단 부재 — 러너 상주·브라우저
   캐시·시크릿 관리가 얽힌 별도 작업.
-- 📝 **`imagePullPolicy: IfNotPresent` + 태그 재사용 = 노드 캐시 stale** — 고유 태그 관례(dN 단조 증가)로만 완화. 같은 태그 재빌드는 노드가
-  옛 이미지를 쓸 수 있다.
+- 📝 **`imagePullPolicy: IfNotPresent` + 태그 재사용 = 노드 캐시 stale** — 2026-12-12(d61)부터 **포탈 릴리스는 해소**(모든 릴리스를 digest 로
+  고정, 같은 태그 재배포 허용). 남는 곳: 태그만 쓰는 첫 설치·오버레이 apply(라이브가 고정돼 있지 않을 때)·digest 를 읽지 못했고
+  이력에도 없는 릴리스(응답·이벤트 `release_unpinned`). 고유 태그 관례(dN 단조 증가)는 그대로 권장이다.
+- 📝 **레지스트리 장애 중에는 릴리스 화면에서 태그를 고를 수 없다**(2026-12-12 검토) — 목록이 비어, 이력 digest 로 고정하는 되돌림
+  (`routes_releases._digest_from_history`)은 API 직접 호출로만 쓰인다. 처방: 태그 목록이 None 인 리포는 이력의 Applied·digest 있는 태그를 내놓는다.
+- 📝 **같은 태그 재빌드가 일부 이미지만 push 하고 실패한 뒤의 릴리스**(2026-12-12 구현 검토) — 활성 빌드가 아니라서 409 `release_tag_building` 이
+  걸리지 않고, 태그 하나에 새 리포와 옛 리포가 섞인 채 릴리스가 통과한다(이미지마다 digest 로 고정되지만 소스가 다를 수 있다). 처방 후보: 그
+  태그의 마지막 빌드가 실패했으면 릴리스 화면이 경고. 새 태그면 빠진 리포가 unknown_tag 로 막혀 해당 없음.
+- 📝 **배치를 취소한 직후의 재실행은 파드 종료를 기다리지 않는다**(2026-12-12 일시중단 설계 검토) — 일시중단은 끈 자식의 파드가 사라진 뒤에만
+  Paused 가 되지만(`batch_cancel.finish_pause`), 취소는 기존대로 자식이 모두 끝난 것으로 기록되면 Cancelled 다(`finish_cancel_if_settled` 는 파드를
+  보지 않는다). 삭제 요청이 성공했으면 겹침은 종료 유예(5초) 안이라 새 자식의 사전 점검 시간에 묻히지만, 삭제가 실패했으면 옛 파드가 끝까지 돌며
+  새 sync 와 같은 목적지를 함께 쓸 수 있다. 처방: 같은 확인(`execution.jobs_still_in_cluster`)을 `finish_cancel_if_settled` 앞에.
+- 📝 **중단 → 취소 → 전체 재실행한 배치의 옛 자식은 다시 「Stopped」로 보인다**(2026-12-12 검토) — 표기는 배치의 지금 상태에서 파생한다
+  (`RequestsRepository.stopped_by_pause_ids`). 취소했다는 사실이 배치 상태와 함께 지워져서다. 표기·안내뿐이고 DB 상태는 Cancelled 그대로다. 처방:
+  취소 때 멈춘 자식에 취소 사실을 따로 남긴다.
+- 📝 **파드가 사라지지 않으면 일시중단이 Pausing 에 머문다**(2026-12-12, 의도) — 노드가 죽어 Terminating 에 걸린 파드는 실제로 쓰고 있을 수 있어
+  모름으로 둔다. 그동안 재시작은 409 `batch_pausing` 이고 취소는 된다. 사람이 그 노드의 파드를 정리하면 다음 틱에 Paused 가 된다.
 - 🔧 **러너 root 쓰기가 심링크를 따라간다**(`dms_job_runner.runner` `main().write_text` → `open(path, "w")`; 2026-09-09 root 전환 검토에서 확인,
   전환과 무관한 기존 결함) — 요청자가 chown 이후 자기 phase 디렉터리에 `stdout.log`/`summary.json` 심링크를 심으면 root 가 그 잡의 스토리지
   마운트·artifact base 아래 임의 경로를 truncate/덮어쓴다(내용은 도구 stdout). 처방: chown 전에 phase dirfd 를 잡아 `os.open(name,

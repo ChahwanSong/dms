@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { DataJob, Transition } from "../../lib/types";
 import {
-  annotationsFor, deriveJobStages, isPreviewOmitted, outputsByStep, stageAnnouncement, stageCode, stageSnapshot, stageTitle,
+  annotationsFor, deriveJobStages, isPreviewOmitted, outputsByStep, stageAnnouncement, stageCode, stageSnapshot, stageTitle, statusLabel,
   stepDuration, submitFailedPhase,
   type StepId, type StepStatus,
 } from "./stageModel";
@@ -552,4 +552,14 @@ test("생략 승인 모양 방어: 객체가 아니면 승인 없음, 조각이 
   expect(deriveJobStages({ ...base, skip_preview_grant: { by: 7, round_seq: -1 } as never }).skipGrant)
     .toEqual({ by: null, roundSeq: null });
   expect(deriveJobStages({ ...base, operation: "scan", skip_preview_grant: GRANT }).skipGrant).toBeNull();
+});
+
+test("statusLabel·stageAnnouncement: 배치 일시중단으로 꺼진 잡의 「취소됨」만 「멈춤」으로, 나머지 상태는 그대로 (2026-12-12)", () => {
+  expect(statusLabel("cancelled", true)).toBe("멈춤");
+  expect(statusLabel("cancelled")).toBe("취소됨");
+  expect(statusLabel("failed", true)).toBe("실패");
+  const prev = { pre: "done", gate: "done", exec: "running" } as const;
+  const next = { pre: "done", gate: "done", exec: "cancelled" } as const;
+  expect(stageAnnouncement(prev, next, "previewed", { stopped: true })).toBe("실행 단계: 멈춤");
+  expect(stageAnnouncement(prev, next, "previewed")).toBe("실행 단계: 취소됨");
 });

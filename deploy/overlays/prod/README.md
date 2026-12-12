@@ -194,7 +194,7 @@ CACERT=<사내CA> sh deploy/install.sh --context <ctx> --only S12
   **Volcano 는 아직 DMS 가 설치하지 않는다**(위 0 의 11). **Traefik 은 DMS 가 설치하지 않는다**(위 0 의 13) — 감지 `traefik` 은 C(재사용)·C!(재사용 + WARN —
   trustedIPs 없음 등)·X(멈춤 — S1·S8 이 사유를 그대로 싣는다)·U(모름)뿐이다(A 없음).
 - **업그레이드**: 앱(새 DMS 커밋 — 설치 호스트·빌드 노드를 같은 커밋으로 → `--plan` → 전체 실행 `sh deploy/install.sh --context <ctx>`(S11 은
-  앱 층만 적용한다 — 플랫폼 층 변경은 S4·S8·S10 재적용으로 들어간다. 앱 층만 바뀐 커밋이면 `--only S11`) → 포탈 빌드·릴리스)은 `deploy/README.md` §4,
+  앱 층만 적용하고 포탈 릴리스가 고정한 이미지 digest 를 유지한다 — 플랫폼 층 변경은 S4·S8·S10 재적용으로 들어간다. 앱 층만 바뀐 커밋이면 `--only S11`) → 포탈 빌드·릴리스)은 `deploy/README.md` §4,
   롤백은 §5(앱은 옛 태그 재릴리스 — `kubectl rollout undo` 금지). 애드온은 `--upgrade-addon cnpg`(minor 하나씩 — 직전 덤프 → SSA → rollout →
   healthy 대기 — §2f-6), `--upgrade-addon registry`(마스터 pull·고정 목록 먼저 — §2e-5). 이미지 교체를
   막는 가드(exit 3)는 이 플래그일 때만 그 층에서 열린다(전역 `ALLOW_IMAGE_CHANGE=1` 은 S11 의 앱 가드까지 열므로 애드온 업그레이드에 쓰지 않는다).

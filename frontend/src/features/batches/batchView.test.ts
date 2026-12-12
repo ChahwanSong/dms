@@ -126,6 +126,7 @@ test("batchStorageText: scan·rm 은 이름, sync 는 화살표, 모름은 null,
 
 test("chipStatus·itemPageCount: 주소의 모르는 상태는 전체로, 쪽 수는 total 을 모르면 null", () => {
   expect(chipStatus("Failed")).toBe("Failed");
+  expect(chipStatus("Stopped")).toBe("Stopped");        // 일시중단으로 멈춘 항목(2026-12-12)
   expect(chipStatus("bogus")).toBeNull();
   expect(chipStatus(null)).toBeNull();
   expect(itemPageCount(undefined)).toBeNull();

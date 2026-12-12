@@ -303,6 +303,7 @@ if [ "$1" = "kustomize" ]; then cat "$FAKE_RENDER"; exit 0; fi
 if [ "$1" = "config" ]; then [ "$2" = "get-contexts" ] && [ "$3" = "dmsk8s" ] && exit 0; exit 1; fi
 case "$*" in
   *"-n cnpg-system get deploy cnpg-controller-manager"*"containers[0].image"*) printf '%s' "$FAKE_LIVE"; exit 0 ;;
+  *--ignore-not-found*) exit 0 ;;        # 없는 워크로드 = 성공 + 빈 값(2026-12-12 — 가드가 「없음」과 읽기 실패를 이걸로 가른다)
 esac
 echo 'Error from server (NotFound)' >&2; exit 1
 """

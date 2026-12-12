@@ -106,13 +106,33 @@ describe("ReleasesPage", () => {
   });
 
   it("서버 거절을 한국어로 보여준다", async () => {
+    // 2026-12-12: 옛 예시 same_tag(현재 태그 거부)는 없어졌다 -- 같은 태그도 다시 배포한다. 같은 태그인데 digest 를 못 읽으면 거부다.
     server.use(http.post("/api/admin/releases", () =>
-      HttpResponse.json({ detail: "same_tag" }, { status: 422 })));
+      HttpResponse.json({ detail: "release_digest_unavailable" }, { status: 409 })));
     wrap(<ReleasesPage />);
     await screen.findByRole("heading", { name: "릴리스" });
     await userEvent.selectOptions(screen.getByLabelText("dms-agent"), "dev5");
     await userEvent.click(screen.getByRole("button", { name: "롤아웃 시작" }));
-    expect(await screen.findByText(/현재 태그와 같습니다/)).toBeInTheDocument();
+    expect(await screen.findByText(/이미지 정보\(digest\)를 읽지 못해 배포하지 않았습니다/)).toBeInTheDocument();
+    expect(screen.getByLabelText("dms-agent")).toHaveValue("dev5");   // 실패하면 선택을 남겨 다시 낼 수 있다
+  });
+
+  it("지금 배포된 태그를 모르는 행은 태그를 고르면 재배포로 처리된다고 말한다", async () => {
+    server.use(http.get("/api/admin/releases/targets", () => HttpResponse.json({ registry_ok: true, targets: [
+      { component: "dms-api", current_image: null, tags: ["d23", "d22"], built: {}, live_digest: null, tag_digest: null },
+      { component: "dms-agent", current_image: "r:5000/dms-agent", tags: ["d23"], built: {}, live_digest: null, tag_digest: null },
+      { component: "job-image", current_image: null, tags: ["d23"], built: {}, live_digest: null, tag_digest: null }] })));
+    wrap(<ReleasesPage />);
+    await userEvent.selectOptions(await screen.findByLabelText("dms-api"), "d23");
+    expect(screen.getByText("지금 배포된 태그를 확인하지 못했습니다 — 같은 태그일 수 있어 재배포로 처리합니다(파드를 다시 만듭니다).")).toBeInTheDocument();
+    await userEvent.selectOptions(screen.getByLabelText("dms-api"), "");
+    expect(screen.queryByText(/지금 배포된 태그를 확인하지 못했습니다/)).toBeNull();
+    await userEvent.selectOptions(screen.getByLabelText("job-image"), "d23");      // 잡 이미지의 null = 설정된 적 없음(모름이 아니다)
+    expect(screen.queryByText(/지금 배포된 태그를 확인하지 못했습니다/)).toBeNull();
+    await userEvent.selectOptions(screen.getByLabelText("dms-agent"), "d23");      // 태그 없는 이미지도 무엇인지 모른다
+    expect(screen.getByText(/지금 배포된 태그를 확인하지 못했습니다/)).toBeInTheDocument();
+    await userEvent.selectOptions(screen.getByLabelText("dms-agent"), "");
+    expect(screen.queryByText(/파드를 다시 만듭니다/)).toBeNull();
   });
 
   it("이력의 사유 코드를 번역한다", async () => {
@@ -330,5 +350,103 @@ describe("태그 목록 순서·최근 빌드·새로고침", () => {
     expect(scValue(["ALL", "NET_RAW"])).toBe("ALL,NET_RAW");
     expect(scValue(false)).toBe("false");
     expect(scValue(0)).toBe("0");                 // 0 은 정상값(root) -- 「없음」으로 뭉개지 않는다
+  });
+});
+
+// 같은 태그 재배포(2026-12-12 사용자 요청 「릴리스 시 같은 이미지 버전태그라도 다시 배포할수있도록」). 릴리스는 digest 로 고정된다.
+describe("같은 태그 재배포", () => {
+  const A = `sha256:${"a1".repeat(32)}`;
+  const B = `sha256:${"b2".repeat(32)}`;
+  const pinned = (over: Record<string, Record<string, unknown>>) => ({
+    ...TARGETS,
+    targets: TARGETS.targets.map((t) => ({ ...t, live_digest: null, tag_digest: null, ...(over[t.component] ?? {}) })),
+  });
+  const rowOf = (component: string) => screen.getByLabelText(component).closest("tr")!;
+
+  it("현재 이미지 칸: repo:tag + 고정 digest 앞 12자(전체는 title), 고정 안 된 행은 둘째 줄 없음", async () => {
+    server.use(http.get("/api/admin/releases/targets", () => HttpResponse.json(pinned({
+      "dms-api": { current_image: `reg.example:5000/dms:d22@${A}`, live_digest: A, tag_digest: A },
+    }))));
+    wrap(<ReleasesPage />);
+    await screen.findByLabelText("dms-api");
+    expect(rowOf("dms-api")).toHaveTextContent("reg.example:5000/dms:d22");
+    expect(rowOf("dms-api").textContent).not.toContain(A);
+    expect(screen.getByText("고정 sha256:a1a1a1a1a1a1")).toHaveAttribute("title", A);
+    // digest 가 붙어도 현재 태그를 알아본다(예전 파서는 digest 를 태그로 읽어 「(현재)」가 사라졌다)
+    expect(screen.getByLabelText("dms-api")).toHaveTextContent("d22 (현재)");
+    expect(rowOf("dms-agent").textContent).not.toContain("고정");
+  });
+
+  it("현재 태그를 다시 고르면 행마다 무엇이 일어나는지 말한다 — 같음·다름·모름·job-image, 다른 태그엔 안내 없음", async () => {
+    server.use(http.get("/api/admin/releases/targets", () => HttpResponse.json(pinned({
+      "dms-agent": { current_image: `reg.example:5000/dms-agent:dev5@${A}`, live_digest: A, tag_digest: A },
+      "dms-api": { current_image: `reg.example:5000/dms:d22@${A}`, live_digest: A, tag_digest: B },
+      // dms-controller 는 고정 안 된 배포본(live_digest null) -- 레지스트리 digest 를 알아도 같다고도 다르다고도 하지 않는다
+      "dms-controller": { tag_digest: B },
+    }))));
+    wrap(<ReleasesPage />);
+    await screen.findByLabelText("dms-api");
+    for (const [c, tag] of [["dms-agent", "dev5"], ["dms-api", "d22"], ["dms-controller", "d22"], ["job-image", "d53"]]) {
+      await userEvent.selectOptions(screen.getByLabelText(c), tag);
+    }
+    expect(rowOf("dms-agent")).toHaveTextContent("레지스트리의 이미지가 지금 배포본과 같습니다 — 파드만 다시 시작합니다.");
+    expect(rowOf("dms-api")).toHaveTextContent("다시 빌드된 이미지가 있습니다 — 새 이미지로 고정하고 파드를 다시 만듭니다.");
+    expect(rowOf("dms-controller")).toHaveTextContent("같은 태그 재배포 — 레지스트리의 지금 이미지로 고정하고 파드를 다시 만듭니다.");
+    // job-image 는 파드를 다시 만들지 않는다 -- 워크로드 문구를 쓰면 거짓이다
+    expect(rowOf("job-image")).toHaveTextContent("다음 잡부터 레지스트리의 지금 이미지를 씁니다(파드 재시작 없음).");
+    expect(rowOf("job-image").textContent).not.toMatch(/파드를 다시 만듭니다/);
+    await userEvent.selectOptions(screen.getByLabelText("dms-api"), "d23");
+    expect(rowOf("dms-api").textContent).not.toMatch(/다시 빌드된 이미지|재배포/);
+  });
+
+  it("redeployHint: job-image 도 digest 를 둘 다 알면 같음·다름을 말하고, 옛 서버(부재)는 모름이다", async () => {
+    const { redeployHint } = await import("./ReleasesPage");
+    expect(redeployHint({ component: "job-image", live_digest: A, tag_digest: A })).toMatch(/지금 쓰는 이미지와 같습니다/);
+    expect(redeployHint({ component: "job-image", live_digest: A, tag_digest: B })).toMatch(/다음 잡부터 새 이미지를 씁니다/);
+    expect(redeployHint({ component: "dms-api" })).toMatch(/^같은 태그 재배포/);
+    expect(redeployHint({ component: "dms-api", live_digest: A, tag_digest: null })).toMatch(/^같은 태그 재배포/);
+    // 둘 다 모름(null === null)은 「같음」이 아니다
+    expect(redeployHint({ component: "dms-api", live_digest: null, tag_digest: null })).toMatch(/^같은 태그 재배포/);
+  });
+
+  it("같은 태그도 그대로 제출되고, 고정하지 못한 컴포넌트가 있으면 경고가 대상을 말한다(빈 목록·부재면 없음)", async () => {
+    const posted: unknown[] = [];
+    let unpinned: string[] | undefined = ["dms-api", "dms-agent"];
+    server.use(http.post("/api/admin/releases", async ({ request }) => {
+      posted.push(await request.json());
+      return HttpResponse.json({ items: [], tag_verified: true, ...(unpinned ? { unpinned } : {}) }, { status: 202 });
+    }));
+    wrap(<ReleasesPage />);
+    await screen.findByLabelText("dms-api");
+    const submit = async () => {
+      await userEvent.selectOptions(screen.getByLabelText("dms-api"), "d22");
+      await userEvent.click(screen.getByRole("button", { name: "롤아웃 시작" }));
+      await waitFor(() => expect(screen.getByLabelText("dms-api")).toHaveValue(""));
+    };
+    await submit();
+    expect(posted[0]).toEqual({ items: [{ component: "dms-api", tag: "d22" }] });
+    expect(await screen.findByText(/태그만으로 배포합니다.*\(대상: dms-api, dms-agent\)/)).toHaveAttribute("role", "status");
+    unpinned = [];
+    await submit();
+    expect(screen.queryByText(/태그만으로 배포합니다/)).toBeNull();
+    unpinned = undefined;
+    await submit();
+    expect(screen.queryByText(/태그만으로 배포합니다/)).toBeNull();
+  });
+
+  it("이력: 재배포 표시와 digest 앞 12자 — 예전 행(digest null·redeploy 없음)은 태그만", async () => {
+    server.use(http.get("/api/admin/releases", () => HttpResponse.json({ current: {}, history: [
+      { id: 9, component: "dms-api", image: `reg.example:5000/dms:d22@${A}`, tag: "d22", digest: A, redeploy: true,
+        state: "Applied", reason_code: null, actor: "ops", applied_at: "2026-12-12T00:00:00Z" },
+      { id: 8, component: "dms-agent", image: "reg.example:5000/dms-agent:dev5", tag: "dev5", digest: null, redeploy: false,
+        state: "Applied", reason_code: null, actor: "ops", applied_at: "2026-12-11T00:00:00Z" },
+    ] })));
+    wrap(<ReleasesPage />);
+    const badge = await screen.findByText("재배포");
+    const row = badge.closest("tr")!;
+    expect(row).toHaveTextContent("dms-api");
+    expect(screen.getByText("sha256:a1a1a1a1a1a1")).toHaveAttribute("title", A);
+    expect(screen.getAllByText("재배포")).toHaveLength(1);
+    expect(screen.getByText("dev5", { selector: "td" })).toBeInTheDocument();
   });
 });

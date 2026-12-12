@@ -87,10 +87,26 @@ if verb == "version":
     out('{"serverVersion": {"gitVersion": "v1.34.6", "minor": "34"}}' if "-o" in rest else "")
 if verb == "kustomize":
     path = rest[1]
+    if os.environ.get("FAKE_REAL_KUBECTL"):              # 로컬 렌더만 진짜 kubectl(클러스터를 보지 않는다 — kubeconfig 도 없는 경로로)
+        sys.stdout.flush()
+        os.execve(os.environ["FAKE_REAL_KUBECTL"], ["kubectl", "kustomize", path], {**os.environ, "KUBECONFIG": os.devnull})
     if path.endswith("/app"):
         imgs = W.get("app_images", [])
-        out("".join("        image: %s\n" % i for i in imgs if "mpifileutils" not in i)
-            + "".join("  DMS_JOB_IMAGE: %s\n" % i for i in imgs if "mpifileutils" in i))
+        # 진짜 kustomize 출력처럼 키 정렬(image 가 name 앞) — S11 이 워크로드별 이미지를 읽는다(2026-12-12 digest 고정 유지).
+        def doc(kind, name, ctr, image, init=False):
+            text = ("kind: %s\nmetadata:\n  labels:\n    app.kubernetes.io/name: %s\n  name: %s\n  namespace: dms\nspec:\n  template:\n    spec:\n"
+                    "      containers:\n      - args:\n        - serve\n        image: %s\n        name: %s\n" % (kind, name, name, image, ctr))
+            return text + ("      initContainers:\n      - args:\n        - migrate\n        image: %s\n        name: migrate\n" % image if init else "")
+        docs = []
+        for img in imgs:
+            repo = img.rsplit("/", 1)[-1].split(":")[0]
+            if repo == "dms":
+                docs += [doc("Deployment", "dms-api", "api", img, True), doc("Deployment", "dms-controller", "controller", img, True)]
+            elif repo == "dms-agent":
+                docs.append(doc("DaemonSet", "dms-agent", "agent", img))
+            else:
+                docs.append("kind: ConfigMap\ndata:\n  DMS_JOB_IMAGE: %s\n" % img)
+        out("---\n".join(docs))
     out("")
 if verb == "port-forward":
     if W.get("pf_fail"):
@@ -182,7 +198,7 @@ if verb == "apply":
     W.setdefault("applied", []).append(path)
     if path.endswith("platform/db-cluster") and not W.get("cluster"):
         W["cluster"] = dict(W.get("cluster_after_apply") or {"instances": "3", "ready": "3", "primary": "dms-pg-1"})
-    if path.endswith("/app"):
+    if path.endswith(("/app", "/app-pinned")):          # app-pinned = 라이브 digest 고정을 유지하는 래퍼(install.sh pin_app)
         W.setdefault("jobs", {})["dms-migrate"] = W.get("migrate_state", "Complete")
         # app_bumps = 렌더가 파드 템플릿을 바꿨다(새 이미지 태그 등 — 파드 교체) · 처음 만든 워크로드도 새 템플릿.
         # app_meta_only = 템플릿은 그대로인데 Deployment 메타데이터만 바뀐다 — 포탈 release(image 만 strategic-merge) 뒤 태그를 따라잡는 첫
@@ -248,6 +264,14 @@ if kind == "configmap":
     out("")
 if kind == "nodes":
     out(W.get("masters", "cp1") + ",")
+if kind in ("deploy", "ds") and jp and "hostPath" in jp:     # 진짜 guard-images.sh(FAKE_REAL_KUBECTL 세계)의 hostPath 조회
+    if not (W.get("live_images") or {}).get(names[0]):
+        err('Error from server (NotFound): deployments.apps "%s" not found' % names[0])
+    out((W.get("live_hostpaths") or {}).get(names[0], ""))
+if kind in ("deploy", "ds") and names and names[0] in (W.get("live_images") or {}):
+    # 워크로드별 라이브 이미지(2026-12-12 — digest 고정). live_inits 는 initContainer 이미지(없으면 본 컨테이너와 같다 — 포탈은 둘을 함께 바꾼다).
+    live = W["live_images"][names[0]]
+    out((W.get("live_inits") or {}).get(names[0], live if kind == "deploy" else "") if "initContainers" in jp else live)
 if kind == "deploy" and names == ["dms-api"]:
     out(W.get("api_image", ""))
 if kind == "clusters.postgresql.cnpg.io":

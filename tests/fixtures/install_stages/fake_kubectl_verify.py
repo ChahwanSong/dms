@@ -8,6 +8,7 @@ PATH 앞의 `kubectl` 셸 래퍼가 이 파일을 부른다. 환경:
 import json
 import os
 import sys
+import time
 
 argv = sys.argv[1:]
 with open(os.environ["FAKE_KUBE_LOG"], "a", encoding="utf-8") as fh:
@@ -39,6 +40,15 @@ if rest[:2] == ["config", "get-contexts"]:
     sys.exit(0 if rest[2] in W.get("contexts", ["known"]) else 1)
 line = " ".join(rest)
 jp = next((a.split("=", 1)[1] for a in rest if a.startswith("jsonpath=")), "")
+if rest and rest[0] == "port-forward":                        # 고정 digest HEAD(2026-12-12) — 클러스터를 바꾸지 않는다
+    if W.get("pf_fail"):
+        err("error: unable to forward port because pod is not running")
+    with open(os.environ["FAKE_WORLD"] + ".pf-pids", "a", encoding="utf-8") as fh:
+        fh.write("%d\n" % os.getpid())
+    sys.stdout.write("Forwarding from 127.0.0.1:41234 -> 5000\nForwarding from [::1]:41234 -> 5000\n")
+    sys.stdout.flush()
+    time.sleep(30)
+    sys.exit(0)
 if rest and rest[0] != "get" and rest[0] != "logs":
     err("fake verify kubectl: 읽기 밖의 호출 %s" % line, 97)        # verify 는 클러스터를 바꾸지 않는다
 if rest[0] == "logs":

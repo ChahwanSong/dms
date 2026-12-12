@@ -55,7 +55,7 @@ export interface BatchItemsPage {
 export interface BatchPayloadItem { seq: number; payload: Record<string, unknown>; status: string }
 
 // 항목 종단 중 「실행되지 않은 것」(거부·실패·취소) -- 확인 창의 미실행 원인·direct 안내의 「미정」 제외가 같은 한 벌을 쓴다
-// (서버 routes_batches._ITEM_NOT_RUN 의 거울).
+// (서버 routes_batches._ITEM_NOT_RUN 의 거울). Stopped(일시중단으로 멈춤)는 종단이 아니다 -- 재시작하면 돈다(2026-12-12).
 export const ITEM_NOT_RUN = ["Rejected", "Failed", "Cancelled"];
 
 export const BATCH_ITEMS_PAGE_SIZE = 100;
@@ -79,6 +79,7 @@ export const ITEM_SEARCH_RULE = "여러 단어는 모두 들어간 것만 · 대
 // 행의 상태 배지(StatusPill)가 원문(Queued 등)을 보이므로 칩과 배지가 같은 글자로 짝지어 읽힌다.
 export const ITEM_STATUS_CHIPS: readonly { label: string; status: string | null }[] = [
   { label: "전체", status: null }, { label: "Queued", status: "Queued" }, { label: "Materialized", status: "Materialized" },
+  { label: "Stopped", status: "Stopped" },      // 배치 일시중단으로 멈춘 항목(2026-12-12)
   { label: "Succeeded", status: "Succeeded" }, { label: "Failed", status: "Failed" }, { label: "Rejected", status: "Rejected" },
   { label: "Cancelled", status: "Cancelled" },
 ];

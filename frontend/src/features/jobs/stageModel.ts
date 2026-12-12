@@ -93,12 +93,16 @@ export const STATUS_LABEL: Record<StepStatus, string> = {
   failed: "실패", rejected: "거부됨", timed_out: "시간 초과", cancelled: "취소됨",
   expired: "만료", skipped: "실행 안 됨", omitted: "생략(배치 설정)", unknown: "모름",
 };
+/** 배치 일시중단으로 꺼진 잡(2026-12-12)은 「취소됨」이 아니라 「멈춤」 -- 단계 상태 값은 늘리지 않고(판정은 취소와 같다) 글자만 바꾼다. */
+export const statusLabel = (status: StepStatus, stopped = false): string =>
+  (stopped && status === "cancelled" ? "멈춤" : STATUS_LABEL[status]);
 export const FAILED_LIKE: ReadonlySet<StepStatus> = new Set(["failed", "rejected", "timed_out"]);
 
 // previewOmitted = 미리보기 생략 승인 잡(model.skipGrant !== null -- 미리보기·컨펌을 건너뛰었다). 구획 ① 의 머리·코드가 「사전 점검·
 // 미리보기 ✓ 완료」로 남으면 미리보기가 돈 것처럼 읽힌다(d54 실증 nit ③) -- 「사전 점검(미리보기 생략)」·preflight 로. 승인 전(사전
 // 점검 중)인 생략 배치 자식은 아직 생략이 정해지지 않았으므로(승인은 사전 점검 직후 원자적으로) 그대로 「사전 점검·미리보기」다.
-export interface StageNameOpts { previewOmitted?: boolean }
+// stopped(2026-12-12) = 배치 일시중단으로 꺼진 잡 -- 상태 라벨만 다르다(statusLabel).
+export interface StageNameOpts { previewOmitted?: boolean; stopped?: boolean }
 export const isPreviewOmitted = (m: Pick<JobStagesModel, "skipGrant">): boolean => m.skipGrant !== null;
 export function stageTitle(stage: StageId | "gate", flow: Flow, { previewOmitted = false }: StageNameOpts = {}): string {
   if (stage === "gate") return "작업 컨펌";
@@ -527,8 +531,9 @@ export function stageAnnouncement(prev: StageSnapshot | undefined, next: StageSn
                                   opts: StageNameOpts = {}): string | null {
   if (prev === undefined) return null;
   // 실행 쪽 변화를 먼저 말한다(사용자가 기다리는 쪽이다).
-  if (prev.exec !== next.exec) return `${stageTitle("exec", flow)} 단계: ${STATUS_LABEL[next.exec]}`;
-  if (next.gate !== null && prev.gate !== next.gate) return `${stageTitle("gate", flow)} 단계: ${STATUS_LABEL[next.gate]}`;
-  if (prev.pre !== next.pre) return `${stageTitle("pre", flow, opts)} 단계: ${STATUS_LABEL[next.pre]}`;
+  const label = (s: StepStatus) => statusLabel(s, opts.stopped);
+  if (prev.exec !== next.exec) return `${stageTitle("exec", flow)} 단계: ${label(next.exec)}`;
+  if (next.gate !== null && prev.gate !== next.gate) return `${stageTitle("gate", flow)} 단계: ${label(next.gate)}`;
+  if (prev.pre !== next.pre) return `${stageTitle("pre", flow, opts)} 단계: ${label(next.pre)}`;
   return null;
 }

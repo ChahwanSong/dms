@@ -21,7 +21,7 @@ printf '%s\\n' "$*" >> '{log}'
 if [ "$1" = "config" ] && [ "$2" = "get-contexts" ]; then [ "$3" = "known" ] && exit 0; exit 1; fi
 if [ "$1" = "config" ] && [ "$2" = "current-context" ]; then echo current-ctx; exit 0; fi
 case " $* " in *" kustomize "*) [ -z "${{FAKE_RENDER:-}}" ] || cat "${{FAKE_RENDER}}"; exit 0;; esac
-case "$*" in *DMS_JOB_IMAGE*) printf 'reg/dms-mpifileutils:d7'; exit 0;; esac
+case "$*" in *DMS_JOB_IMAGE*) printf '%s' "${{FAKE_JOB_IMAGE:-reg/dms-mpifileutils:d7}}"; exit 0;; esac
 case "$*" in *"get deploy dms-api"*|*"get ds dms-agent"*) printf 'reg/dms:d7'; exit 0;; esac
 exit 0
 """
@@ -198,6 +198,27 @@ def test_render_live_tag_reads_from_the_named_context(tmp_path):
     assert "live: MFU_TAG=d7" in r.stderr
     assert [c for c in _cluster_calls(log)] == [
         "--context known -n dms get configmap dms-config -o jsonpath={.data.DMS_JOB_IMAGE}"]
+
+
+@pytest.mark.parametrize("image, tag", [
+    ("reg/dms-mpifileutils:d7@sha256:" + "a" * 64, "d7"),                          # 포탈 릴리스의 digest 고정(2026-12-12) — hex 가 아니라 태그
+    ("10.96.0.50:5000/dms-mpifileutils:v1.2_x-3@sha256:" + "a" * 64, "v1.2_x-3"),
+    ("10.96.0.50:5000/dms-mpifileutils:d7", "d7"),
+])
+def test_render_live_tag_drops_the_digest(tmp_path, image, tag):
+    r, _ = _render(tmp_path, "live", "--context", "known", FAKE_JOB_IMAGE=image)
+    assert r.returncode == 0 and f"live: MFU_TAG={tag}\n" in r.stderr, (r.stdout, r.stderr)
+
+
+@pytest.mark.parametrize("image, why", [
+    ("10.96.0.50:5000/dms-mpifileutils@sha256:" + "a" * 64, "태그(:) 가 없습니다"),   # 레지스트리 포트·hex 를 태그로 읽지 않는다
+    ("10.96.0.50:5000/dms-mpifileutils", "태그(:) 가 없습니다"),
+    ("reg/dms-mpifileutils:d7|x&y", "이미지 태그 문법"),                             # 렌더 sed 의 구분자·치환 특수 문자
+    ("reg/dms-mpifileutils:", "이미지 태그 문법"),
+])
+def test_render_live_tag_refuses_an_image_without_a_usable_tag(tmp_path, image, why):
+    r, _ = _render(tmp_path, "live", "--context", "known", FAKE_JOB_IMAGE=image)
+    assert r.returncode == 2 and why in r.stderr, (r.stdout, r.stderr)
 
 
 def test_render_with_explicit_tags_never_calls_kubectl_even_with_a_context(tmp_path):

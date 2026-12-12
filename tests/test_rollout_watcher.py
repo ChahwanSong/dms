@@ -4,7 +4,8 @@ from dms.execution import ExecutionError
 from dms.migrations import migrate
 from dms.repositories import Repositories
 from dms.repositories import releases as releases_mod
-from dms.rollout_watcher import RolloutWatcher
+from dms.rollout_runner import StubRolloutRunner
+from dms.rollout_watcher import REDEPLOY_ANNOTATION, RolloutWatcher
 
 
 class _Runner:
@@ -17,14 +18,17 @@ class _Runner:
         self.fail_briefs = False
         self.briefs = []
         self.init_args = []        # (name, init_container)
+        self.annotation_args = []  # patch마다 받은 annotations
 
-    def patch_image(self, *, kind, name, container, image, init_container=None):
+    def patch_image(self, *, kind, name, container, image, init_container=None,
+                    annotations=None):
         if self.fail_patch:
             raise ExecutionError("patch_failed", "boom")
         self.patched.append((kind, name, container, image))
         # initContainer 전달은 따로 기록한다 -- patched 튜플 모양을 바꾸면 순서/멱등성
         # 단언이 전부 흔들린다.
         self.init_args.append((name, init_container))
+        self.annotation_args.append(annotations)
 
     def observe(self, *, kind, name):
         if self.fail_observe:
@@ -90,10 +94,10 @@ def repos(tmp_path):
     return Repositories(db)
 
 
-def _batch(repos, *components):
+def _batch(repos, *components, redeploy=None):
     items = [{"component": c,
               "image": f"pkg-01:5000/{'dms-agent' if c == 'dms-agent' else 'dms'}:new1",
-              "tag": "new1"} for c in components]
+              "tag": "new1", "redeploy": redeploy} for c in components]
     return repos.releases.create_batch(items=items, actor="ops")
 
 
@@ -144,7 +148,7 @@ def test_state_is_committed_before_patch_is_called(tmp_path):
     seen = {}
     runner = _Runner()
 
-    def spy(*, kind, name, container, image, init_container=None):
+    def spy(*, kind, name, container, image, init_container=None, annotations=None):
         seen["state"] = observer.releases.get(rows[0]["id"])["state"]
 
     runner.patch_image = spy
@@ -489,3 +493,123 @@ def test_terminal_rows_are_not_reprocessed(repos):
 
 def test_run_once_is_idempotent_when_nothing_active(repos):
     assert _watch(repos, _Runner()).run_once() == {"patched": 0, "finished": 0}
+
+
+# --- 같은 태그 재배포(2026-12-12) ------------------------------------------------
+# 라이브가 이미 목표 이미지인 릴리스다 -- 이미지 글자만 보면 patch 전의 클러스터도 "수렴"이라, 파드가 그대로인데 Applied 로
+# 닫힌다. 파드 템플릿 어노테이션(값 = 릴리스 행 id-난수)이 이 행의 patch 가 나갔다는 근거다.
+
+def _mark(row):
+    return f"{row['id']}-{row['redeploy']}"
+
+
+def _annotated(obs, value):
+    return {**obs, "template_annotations": {REDEPLOY_ANNOTATION: value}}
+
+
+@pytest.mark.parametrize("redeploy", [None, False, True])
+def test_only_redeploy_rows_carry_the_annotation(repos, redeploy):
+    row = _batch(repos, "dms-api", redeploy=redeploy)[0]
+    runner = _Runner()
+    _watch(repos, runner).run_once()
+    assert runner.annotation_args == [{REDEPLOY_ANNOTATION: _mark(row)} if redeploy else None]
+
+
+@pytest.mark.parametrize("leftover", [None, "0"])
+def test_redeploy_is_not_applied_until_its_own_annotation_is_seen(repos, leftover):
+    # 기록 뒤 patch 전에 죽은 재배포: 라이브는 목표와 같은 이미지로 멀쩡히 수렴해 있고, 어노테이션은 없거나 앞 재배포가
+    # 남긴 값이다. 여기서 Applied 로 닫으면 아무것도 다시 배포하지 않은 릴리스가 성공으로 기록된다.
+    row = _batch(repos, "dms-api", redeploy=True)[0]
+    repos.releases.mark_applying(row["id"])
+    runner = _Runner()
+    live = _converged_deploy("pkg-01:5000/dms:new1")
+    runner.observations[("Deployment", "dms-api")] = live if leftover is None else _annotated(live, leftover)
+    w = _watch(repos, runner)
+    assert w.run_once() == {"patched": 1, "finished": 0}
+    assert runner.annotation_args == [{REDEPLOY_ANNOTATION: _mark(row)}]
+    assert repos.releases.get(row["id"])["state"] == "Applying"
+    # 자기 어노테이션이 보여도 아직 교체 중이면 기다리고, 수렴하면 재patch 없이 닫는다.
+    runner.observations[("Deployment", "dms-api")] = _annotated(
+        _progressing_deploy("pkg-01:5000/dms:new1"), _mark(row))
+    assert w.run_once() == {"patched": 0, "finished": 0}
+    runner.observations[("Deployment", "dms-api")] = _annotated(live, _mark(row))
+    assert w.run_once() == {"patched": 0, "finished": 1}
+    assert repos.releases.get(row["id"])["state"] == "Applied" and len(runner.patched) == 1
+
+
+def test_redeploy_still_requires_the_target_image(repos):
+    # 어노테이션만 맞고 이미지가 다르면(patch 뒤 누가 이미지를 되돌림) 종전처럼 다시 patch 한다.
+    row = _batch(repos, "dms-api", redeploy=True)[0]
+    repos.releases.mark_applying(row["id"])
+    runner = _Runner()
+    runner.observations[("Deployment", "dms-api")] = _annotated(
+        _converged_deploy("pkg-01:5000/dms:old"), _mark(row))
+    assert _watch(repos, runner).run_once() == {"patched": 1, "finished": 0}
+
+
+def test_leftover_annotation_is_ignored_by_ordinary_rows(repos):
+    # 옛 API 가 만든 행(NULL)·확실히 다른 태그의 행(0)은 종전 판정 그대로다 -- 앞 재배포가 템플릿에 남긴 값에 걸려 매 틱
+    # 다시 patch 하면 안 된다.
+    for redeploy in (None, False):
+        row = _batch(repos, "dms-api", redeploy=redeploy)[0]
+        repos.releases.mark_applying(row["id"])
+        runner = _Runner()
+        runner.observations[("Deployment", "dms-api")] = _annotated(
+            _converged_deploy("pkg-01:5000/dms:new1"), "999")
+        assert _watch(repos, runner).run_once() == {"patched": 0, "finished": 1}
+        assert repos.releases.get(row["id"])["state"] == "Applied"
+
+
+def test_controller_redeploy_taken_over_from_an_old_controller_converges(repos):
+    # 버전이 섞인 창: 어노테이션을 모르는 옛 컨트롤러가 이미지만 patch 하고 자기 롤아웃으로 죽었다. 새 컨트롤러는 한 번 더
+    # patch 해(재시작 한 번 더) 수렴하고, 거기서 멈춘다(무한 반복 아님).
+    row = _batch(repos, "dms-controller", redeploy=True)[0]
+    repos.releases.mark_applying(row["id"])
+    live = _converged_deploy("pkg-01:5000/dms:new1", container="controller")
+    runner = _Runner()
+    runner.observations[("Deployment", "dms-controller")] = live
+    assert _watch(repos, runner).run_once() == {"patched": 1, "finished": 0}
+    runner.observations[("Deployment", "dms-controller")] = _annotated(live, _mark(row))
+    assert _watch(repos, runner).run_once() == {"patched": 0, "finished": 1}
+    assert repos.releases.active() == [] and len(runner.patched) == 1
+
+
+def test_redeploy_whose_annotation_never_lands_is_reclaimed(repos):
+    # patch 가 받아들여졌는데 어노테이션이 끝내 안 보이는 환경(변조하는 admission 등)에서도 배치가 잠기지 않는다 -- 벽시계
+    # 회수가 재patch 보다 먼저다.
+    row = _batch(repos, "dms-agent", redeploy=True)[0]
+    repos.releases.mark_applying(row["id"])
+    start = repos.releases.get(row["id"])["applied_at"]
+    runner = _Runner()
+    runner.observations[("DaemonSet", "dms-agent")] = _converged_daemonset("pkg-01:5000/dms-agent:new1")
+    w = _watch(repos, runner, timeout=600)
+    assert w.run_once(now_iso=iso_plus(start, 300)) == {"patched": 1, "finished": 0}
+    assert w.run_once(now_iso=iso_plus(start, 601)) == {"patched": 0, "finished": 1}
+    after = repos.releases.get(row["id"])
+    assert (after["state"], after["reason_code"]) == ("Failed", "rollout_timeout")
+
+
+def test_redeploy_finishes_on_the_stub_runner(repos):
+    # 클러스터 없는 경로(로컬·e2e)에서도 두 번째 재배포까지 끝나야 한다 -- 이미지 글자는 늘 같다.
+    runner = StubRolloutRunner()
+    for _ in range(2):
+        rows = _batch(repos, "dms-agent", "dms-api", "dms-controller", redeploy=True)
+        for _ in range(2 * len(rows)):
+            _watch(repos, runner).run_once()
+        assert [repos.releases.get(r["id"])["state"] for r in rows] == ["Applied"] * 3
+    assert len(runner.patched) == 6
+
+
+def test_a_reused_row_id_is_not_mistaken_for_the_same_redeploy(repos):
+    # DB 를 복원하면 시퀀스가 되감겨 같은 컴포넌트가 같은 행 id 를 다시 받는다. 템플릿에 남은 앞 재배포의 값이 이번 값과 같으면 patch 가
+    # 아무것도 바꾸지 않고 Applied 로 닫힌다 -- 행마다 난수라 다르다.
+    first = _batch(repos, "dms-api", redeploy=True)[0]
+    repos.db.execute("DELETE FROM releases")
+    again = _batch(repos, "dms-api", redeploy=True)[0]
+    repos.db.execute("UPDATE releases SET id = :i", {"i": first["id"]})
+    row = repos.releases.get(first["id"])
+    assert row["redeploy"] == again["redeploy"] and _mark(row) != _mark(first)
+    repos.releases.mark_applying(row["id"])
+    runner = _Runner()
+    runner.observations[("Deployment", "dms-api")] = _annotated(_converged_deploy("pkg-01:5000/dms:new1"), _mark(first))
+    assert _watch(repos, runner).run_once() == {"patched": 1, "finished": 0}

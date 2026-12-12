@@ -18,7 +18,7 @@ import { ExecutionResult, PreviewResult } from "./StageResults";
 import { JobProgress } from "./JobProgress";
 import { showsProgress } from "./progressModel";
 import {
-  ENDED, FAILED_LIKE, STATUS_LABEL, STEP_COPY, annotationsFor, deriveJobStages, isEstimated, normTransitions, outputsByStep,
+  ENDED, FAILED_LIKE, statusLabel, STEP_COPY, annotationsFor, deriveJobStages, isEstimated, normTransitions, outputsByStep,
   isPreviewOmitted, stageCode, stageTitle, stepDuration, type JobStagesModel, type OutputItem, type StageModel, type StepModel,
   type StepStatus,
 } from "./stageModel";
@@ -62,10 +62,10 @@ function StatusIcon({ status, className = "h-4 w-4" }: { status: StepStatus; cla
   return <Icon aria-hidden className={`${className} shrink-0 ${tone} ${spin ? "motion-safe:animate-spin" : ""}`} />;
 }
 
-export function StageBadge({ status }: { status: StepStatus }) {
+export function StageBadge({ status, stopped = false }: { status: StepStatus; stopped?: boolean }) {
   return (
     <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${LABEL_TONE[status] ?? STATUS_ICON[status].tone} ${BADGE_BG[status]}`}>
-      <StatusIcon status={status} className="h-3.5 w-3.5" />{STATUS_LABEL[status]}
+      <StatusIcon status={status} className="h-3.5 w-3.5" />{statusLabel(status, stopped)}
     </span>
   );
 }
@@ -110,8 +110,8 @@ const ESTIMATE_DEFAULT = "전이 기록이 없어 마지막으로 시작된 단�
 // 단계 행 메타(시각·소요·상태 단어). done 이 아닌 상태는 글자로도 상태를 말한다(색만으로 구분하지 않는다).
 // estimate = 「위치 추정」 꼬리표의 설명(추정이 아니면 null). 추정 행에는 「소요」를 붙이지 않는다 -- 그 단계가 돈
 // 시간인지 알 수 없다.
-function StepMeta({ step, refIso, hasRef, estimate }: {
-  step: StepModel; refIso?: string | null; hasRef: boolean; estimate: string | null;
+function StepMeta({ step, refIso, hasRef, estimate, stopped }: {
+  step: StepModel; refIso?: string | null; hasRef: boolean; estimate: string | null; stopped: boolean;
 }) {
   const time = (iso: string | null) => (iso ? <Time iso={iso} refIso={refIso} /> : null);
   const dur = stepDuration(step);
@@ -150,13 +150,13 @@ function StepMeta({ step, refIso, hasRef, estimate }: {
       text = "실행 안 됨";
       break;
     case "omitted":
-      text = STATUS_LABEL.omitted;
+      text = statusLabel("omitted");
       break;
     case "unknown":
       text = "모름";
       break;
     default: {
-      const label = STATUS_LABEL[step.status];
+      const label = statusLabel(step.status, stopped);
       const head = step.submitFailed ? "시작 못 함(제출 실패)"
         : step.queued ? `스케줄 대기 중 ${label}`
         : step.notStarted ? `시작 전 ${label}` : label;
@@ -256,6 +256,8 @@ interface RowCtx {
   listLoading: boolean;
   /** 결과 파일이 보존 기간이 지나 지워졌다 -- 출력 칩이 없는 끝난 단계에 「출력 없음」 대신 「결과 파일 만료됨」. */
   expired: boolean;
+  /** 배치 일시중단으로 꺼진 잡(2026-12-12) -- 「취소됨」 자리가 「멈춤」, 사유 글자는 중립이다. */
+  stopped: boolean;
   // 목록 조회가 실패했고 보일 데이터도 없다(2026-11-23 -- 503 artifact_base_unavailable 등). 그때 단계마다 「출력 없음」을
   // 말하면 아래 「출력 파일 목록을 불러오지 못했습니다」와 모순이다(모름 ≠ 없음).
   listFailed: boolean;
@@ -281,10 +283,10 @@ function StepRow({ step, items, notes, last, ctx }: {
       <div className="min-w-0">
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
           <span className="text-sm font-medium">{STEP_COPY[step.id]}</span>
-          <span className="sr-only">{`: ${STATUS_LABEL[step.status]}`}</span>
+          <span className="sr-only">{`: ${statusLabel(step.status, ctx.stopped)}`}</span>
           {step.phase && <span className="hidden font-mono text-xs text-muted sm:inline">{step.phase}</span>}
           <StepMeta step={step} refIso={ctx.refIso} hasRef={step.phase !== null && step.phase in model.refs}
-                    estimate={estimate} />
+                    estimate={estimate} stopped={ctx.stopped} />
         </div>
         {/* sync 진행률(2026-11-26): 진행 중인 실행·미리보기 행(dsync·nsync, vcjob 제출 기록 있음)에만. 이 컴포넌트는 요청 상세
             (JobCard)에서만 그려진다 -- 잡 목록·배치 화면은 진행을 조회하지 않는다(사용자 결정, 시험이 고정). 행이 끝나면 언마운트되어
@@ -292,7 +294,7 @@ function StepRow({ step, items, notes, last, ctx }: {
         {showsProgress(step, model.terminal, job.tool, model.refs) && <JobProgress job={job} step={step} live={live} />}
         {/* 실패 행의 사유 문장. 「사유」 라벨은 배너 dl 에만 둔다(스펙 C5: "사유" 정확 일치는 한 곳). */}
         {isFailure && job.reason_code && (
-          <p className="mt-1 text-sm text-bad break-keep">{reasonText(job.reason_code)}</p>
+          <p className={`mt-1 text-sm break-keep ${ctx.stopped ? "text-ink/70" : "text-bad"}`}>{reasonText(job.reason_code)}</p>
         )}
         <StepAnnotations events={notes} refIso={ctx.refIso} />
         {items.length > 0 ? (
@@ -336,9 +338,9 @@ function StageTime({ stage, refIso }: { stage: StageModel; refIso?: string | nul
   return dur !== null ? <span className={cls}>{`소요 ${dur}`}</span> : null;
 }
 
-function StageSection({ n, stage, model, op, children, titleId, refIso }: {
+function StageSection({ n, stage, model, op, children, titleId, refIso, stopped }: {
   n: number; stage: StageModel; model: JobStagesModel; op: string; children: ReactNode; titleId: string;
-  refIso?: string | null;
+  refIso?: string | null; stopped: boolean;
 }) {
   const names = { previewOmitted: isPreviewOmitted(model) };
   const title = stageTitle(stage.id, model.flow, names);
@@ -350,7 +352,7 @@ function StageSection({ n, stage, model, op, children, titleId, refIso }: {
         {/* 단계 설명(2026-10-12 사용자 요청) -- h4 **밖** 형제(안에 두면 heading 이름이 바뀐다). */}
         <HelpTip label={`${title} 설명`} head={title} help={stageHelp(stage.id, model.flow, names)} className="-ml-2" />
         <span className="hidden font-mono text-xs text-muted sm:inline">{stageCode(stage.id, model.flow, names)}</span>
-        <StageBadge status={stage.status} />
+        <StageBadge status={stage.status} stopped={stopped} />
         <StageTime stage={stage} refIso={refIso} />
       </div>
       <div className="space-y-3 px-3 py-3 sm:px-4">
@@ -374,8 +376,8 @@ function StageSection({ n, stage, model, op, children, titleId, refIso }: {
 // 「컨펌하기」는 배너가 갖지 못할 때만 이 줄에 있다(showConfirm = requestOutcome.confirmOwner "gate" -- 초점이 다른 잡이거나 컨펌
 // 대기가 둘 이상, 2026-12-09). 단건 컨펌 대기는 배너 「컨펌하기」 하나뿐이고 이 줄은 상태(유효기간)만 말한다. 버튼은 창을 열기만
 // 하고 창은 요청 상세의 한 자리(confirmHost)에 산다 -- 소유가 배너↔이 줄로 옮겨 가도 열린 창은 그대로다(리뷰 N5).
-function GateRow({ job, model, refIso, batchChild, showConfirm }: {
-  job: DataJob; model: JobStagesModel; refIso?: string | null; batchChild: boolean; showConfirm: boolean;
+function GateRow({ job, model, refIso, batchChild, showConfirm, stopped }: {
+  job: DataJob; model: JobStagesModel; refIso?: string | null; batchChild: boolean; showConfirm: boolean; stopped: boolean;
 }) {
   const gate = model.gate!;
   const now = useNow(30_000, gate.status === "awaiting");
@@ -398,7 +400,7 @@ function GateRow({ job, model, refIso, batchChild, showConfirm }: {
       break;
     }
     case "waiting": text = "작업 컨펌 · 미리보기가 끝나면 요청됩니다"; break;
-    case "cancelled": text = "작업 컨펌 · 컨펌 전에 취소됨"; break;
+    case "cancelled": text = `작업 컨펌 · 컨펌 전에 ${statusLabel("cancelled", stopped)}`; break;
     case "expired":
       text = job.preview_expires_at
         ? `작업 컨펌 · 만료 — ${kstStamp(job.preview_expires_at)}까지 컨펌되지 않았습니다` : "작업 컨펌 · 만료";
@@ -412,12 +414,12 @@ function GateRow({ job, model, refIso, batchChild, showConfirm }: {
       text = `미리보기·컨펌 생략(배치 설정)${who !== "" ? ` — ${who}` : ""}`;
       break;
     }
-    default: text = `작업 컨펌 · ${STATUS_LABEL[gate.status]}`;
+    default: text = `작업 컨펌 · ${statusLabel(gate.status, stopped)}`;
   }
   return (
     <div className="ml-3 flex flex-wrap items-start gap-2 border-l-2 border-dotted border-line py-2 pl-4 text-sm">
       <StatusIcon status={gate.status} className="mt-0.5 h-4 w-4" />
-      <span className="sr-only">{`작업 컨펌: ${STATUS_LABEL[gate.status]}`}</span>
+      <span className="sr-only">{`작업 컨펌: ${statusLabel(gate.status, stopped)}`}</span>
       <span className={`min-w-0 flex-1 break-keep ${gate.status === "awaiting" ? "font-medium text-attn" : "text-ink/70"}`}>{text}</span>
       <HelpTip label="작업 컨펌 단계 설명" head="작업 컨펌" help={stageHelp("gate", model.flow, { batchChild })} />
       {showConfirm && gate.status === "awaiting" && (
@@ -427,9 +429,9 @@ function GateRow({ job, model, refIso, batchChild, showConfirm }: {
   );
 }
 
-export function JobStages({ job, events, jobCount = 1, refIso, batchChild = false, confirmOnGate = false }: {
+export function JobStages({ job, events, jobCount = 1, refIso, batchChild = false, confirmOnGate = false, stopped = false }: {
   job: DataJob; events?: unknown; jobCount?: number; refIso?: string | null;
-  batchChild?: boolean; confirmOnGate?: boolean;
+  batchChild?: boolean; confirmOnGate?: boolean; stopped?: boolean;
 }) {
   // 이벤트는 단계 행 주석(annotationsFor)이 읽는다.
   const model = useMemo(() => deriveJobStages(job), [job]);
@@ -494,7 +496,7 @@ export function JobStages({ job, events, jobCount = 1, refIso, batchChild = fals
   };
   const ctxFor = (slot: NavSlot): RowCtx => ({
     job, model, refIso, slot, selectedKey: nav.selected[slot], viewerId: viewerId(slot),
-    entrySize, listLoading, expired: expiredAt !== null, listFailed, onSelect: nav.select, onClose, chipRef,
+    entrySize, listLoading, expired: expiredAt !== null, stopped, listFailed, onSelect: nav.select, onClose, chipRef,
   });
 
   const renderSteps = (stage: StageModel) => {
@@ -548,20 +550,20 @@ export function JobStages({ job, events, jobCount = 1, refIso, batchChild = fals
   return (
     <div className="mt-4">
       <StageSection n={1} stage={model.pre} model={model} op={job.operation} titleId={`stage-pre-${job.job_id}`}
-                    refIso={refIso}>
+                    refIso={refIso} stopped={stopped}>
         {preResult}
         {renderSteps(model.pre)}
       </StageSection>
       {model.flow === "previewed" && model.gate ? (
         <GateRow job={job} model={model} refIso={refIso} batchChild={batchChild}
-                 showConfirm={confirmOnGate && !batchChild} />
+                 showConfirm={confirmOnGate && !batchChild} stopped={stopped} />
       ) : (
         <div className="ml-3 border-l-2 border-dotted border-line py-2 pl-4 text-xs text-ink/70">
           미리보기·컨펌 없이 바로 실행됩니다
         </div>
       )}
       <StageSection n={2} stage={model.exec} model={model} op={job.operation} titleId={`stage-exec-${job.job_id}`}
-                    refIso={refIso}>
+                    refIso={refIso} stopped={stopped}>
         {model.resultStage === "exec" && (
           <ExecutionResult summary={job.result_summary} job={job} onOpenOutput={openOutput("execution", "exec")}
                            outputExpired={expiredAt !== null} />

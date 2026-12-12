@@ -20,7 +20,8 @@ class WorkloadClient(Protocol):
 
 
 def image_patch_body(container: str, image: str,
-                     init_container: "str | None" = None) -> dict:
+                     init_container: "str | None" = None,
+                     annotations: "dict | None" = None) -> dict:
     # strategic merge patch: containers는 name을 patchMergeKey로 병합된다.
     # JSON merge patch는 배열 전체를 교체해 env/volumeMounts를 날린다(설계 §4).
     pod_spec: dict = {"containers": [{"name": container, "image": image}]}
@@ -35,7 +36,12 @@ def image_patch_body(container: str, image: str,
         # 파드 기동을 통째로 망가뜨린다. 그래서 COMPONENTS[...]["init_container"]가
         # 있을 때만(=키가 있는 컴포넌트만) 붙인다.
         pod_spec["initContainers"] = [{"name": init_container, "image": image}]
-    return {"spec": {"template": {"spec": pod_spec}}}
+    template: dict = {"spec": pod_spec}
+    if annotations:
+        # 파드 템플릿 어노테이션(같은 태그 재배포, 2026-12-12)은 이미지와 **한 patch** 로 보낸다 -- 둘로 나누면 롤아웃이 두
+        # 번 일어나고, 그 사이에 죽으면 반만 적용된 채 남는다. 지도(map)라 다른 키는 병합에서 그대로 남는다.
+        template["metadata"] = {"annotations": dict(annotations)}
+    return {"spec": {"template": template}}
 
 
 class RolloutRunner:
@@ -44,11 +50,11 @@ class RolloutRunner:
         self._ns = namespace
 
     def patch_image(self, *, kind, name, container, image,
-                    init_container=None) -> None:
+                    init_container=None, annotations=None) -> None:
         try:
             self._k8s.patch_workload(
                 kind, name, self._ns,
-                image_patch_body(container, image, init_container))
+                image_patch_body(container, image, init_container, annotations))
         except Exception as exc:
             raise ExecutionError("patch_failed", str(exc)[:200]) from exc
 
@@ -85,19 +91,23 @@ class StubRolloutRunner:
     def __init__(self):
         self.patched = []        # (kind, name, container, image)
         self._images = {}        # (kind, name) -> {container: image}
+        self._annotations = {}   # (kind, name) -> 파드 템플릿 어노테이션(실물처럼 병합해 쌓인다)
 
     def patch_image(self, *, kind, name, container, image,
-                    init_container=None) -> None:
+                    init_container=None, annotations=None) -> None:
         # init_container는 받되 _images에 넣지 않는다 -- 실 observe(rollout_status의
         # _images)도 spec.template.spec.containers만 읽어 initContainer 이미지를
         # 보고하지 않는다. 여기 넣으면 페어가 실물보다 더 많은 것을 아는 셈이 된다.
         self.patched.append((kind, name, container, image))
         self._images.setdefault((kind, name), {})[container] = image
+        # 어노테이션은 observe 로 돌려줘야 한다 -- 잊으면 재배포 행이 매 틱 다시 patch 되다 rollout_timeout 으로 끝난다.
+        self._annotations.setdefault((kind, name), {}).update(annotations or {})
 
     def observe(self, *, kind, name):
         images = self._images.get((kind, name))
         if images is None:
             return None
+        annotations = dict(self._annotations.get((kind, name), {}))
         # security_contexts 는 빈 사전 -- 스텁은 securityContext 를 모른다(정규화 키 집합만 맞추고, 드리프트 배지는
         # 컨테이너 항목이 없으니 None(모름)이다 -- 클러스터 없는 경로에 거짓 배지가 뜨지 않게).
         if kind == "DaemonSet":
@@ -105,11 +115,11 @@ class StubRolloutRunner:
                     "desired_number_scheduled": 1, "updated_number_scheduled": 1,
                     "number_ready": 1, "number_unavailable": 0,
                     "number_misscheduled": 0, "images": dict(images),
-                    "security_contexts": {}}
+                    "security_contexts": {}, "template_annotations": annotations}
         return {"kind": "Deployment", "generation": 1, "observed_generation": 1,
                 "replicas": 1, "status_replicas": 1, "updated_replicas": 1,
                 "ready_replicas": 1, "conditions": [], "images": dict(images),
-                "security_contexts": {}}
+                "security_contexts": {}, "template_annotations": annotations}
 
     def pod_briefs(self, *, selector) -> list[dict]:
         return []

@@ -5,6 +5,7 @@ import { Table } from "../../components/ui/Table";
 import { StatusPill } from "../../components/ui/StatusPill";
 import { ApiError, reasonText } from "../../lib/api";
 import { kstStamp, kstStampOrDash } from "../../lib/datetime";
+import { shortDigest, splitImageRef, withoutDigest } from "../../lib/imageRef";
 import type { Release, ReleaseTarget, SecurityDriftItem } from "../../lib/types";
 import { RELEASE_ACTIVE_STATES, releasePillVariant, useRefreshTargetsOnSettle,
          useReleases, useReleaseTargets, useSubmitReleases } from "./useReleases";
@@ -24,14 +25,32 @@ function ControllerCaution({ strong }: { strong: boolean }) {
   );
 }
 
-/** "pkg-01:5000/dms:d22" -> "d22". 레지스트리 호스트에도 ':'(포트)가 있으므로
- *  마지막 ':' 뒤만 태그다. 태그 문자셋에는 ':'이 없다(서버 _TAG_RE). */
+/** "<reg>:5000/dms:d22@sha256:…" -> "d22"(공용 lib/imageRef -- 포트 콜론·digest 콜론을 태그로 읽지 않는다). */
 function currentTagOf(image: string | null): string | null {
-  if (!image) return null;
-  const sep = image.lastIndexOf(":");
-  const tag = sep > 0 ? image.slice(sep + 1) : "";
-  // 태그 없이 리포만 있는 참조(":" 뒤가 비었거나 슬래시가 섞였으면 포트다)
-  return tag && !tag.includes("/") ? tag : null;
+  return image ? splitImageRef(image).tag : null;
+}
+
+/** 현재 태그를 다시 고른 행의 안내(2026-12-12 같은 태그 재배포). 배포본에 고정된 digest 와 레지스트리의 지금 digest 를 **둘 다** 알 때만
+ *  같다·다르다를 말하고, 하나라도 모르면(고정 안 된 배포본·레지스트리 무응답·옛 서버) 무엇을 하는지만 말한다(모름을 「같음」으로
+ *  접지 않는다). job-image 는 워크로드가 아니라 다음 잡이 쓸 이미지라 파드 재시작이 없다. */
+export function redeployHint(t: Pick<ReleaseTarget, "component" | "live_digest" | "tag_digest">): string {
+  const known = typeof t.live_digest === "string" && typeof t.tag_digest === "string";
+  const same = known && t.live_digest === t.tag_digest;
+  if (t.component === "job-image") {
+    return !known ? "같은 태그 재배포 — 다음 잡부터 레지스트리의 지금 이미지를 씁니다(파드 재시작 없음)."
+      : same ? "레지스트리의 이미지가 지금 쓰는 이미지와 같습니다 — 다음 잡도 같은 이미지를 씁니다(파드 재시작 없음)."
+      : "다시 빌드된 이미지가 있습니다 — 다음 잡부터 새 이미지를 씁니다(파드 재시작 없음).";
+  }
+  return !known ? "같은 태그 재배포 — 레지스트리의 지금 이미지로 고정하고 파드를 다시 만듭니다."
+    : same ? "레지스트리의 이미지가 지금 배포본과 같습니다 — 파드만 다시 시작합니다."
+    : "다시 빌드된 이미지가 있습니다 — 새 이미지로 고정하고 파드를 다시 만듭니다.";
+}
+
+/** 지금 배포된 태그를 모르는 행(관측 실패 -- 현재 이미지 「—」)에서 태그를 골랐을 때. 서버는 같은 태그일 수 있다고 보고 재배포로 처리한다
+ *  (_may_be_live) -- 다른 태그를 골랐는데 이력에 「재배포」로 남는 이유를 먼저 말한다. */
+export function unknownLiveHint(component: string): string {
+  return "지금 배포된 태그를 확인하지 못했습니다 — 같은 태그일 수 있어 재배포로 처리합니다"
+    + (component === "job-image" ? "." : "(파드를 다시 만듭니다).");
 }
 
 /** 드롭다운 항목 글자: 태그 + 「(현재)」 + 이 리포를 push 한 최근 성공 빌드면 「· 최근 빌드 MM-DD HH:MM」(KST).
@@ -170,11 +189,17 @@ export function ReleasesPage() {
                 {targets.map((t) => {
                   const cur = current[t.component];
                   const curTag = currentTagOf(t.current_image);
+                  // 고정 digest: 서버가 준 값, 없으면(옛 서버) 이미지 글자에서.
+                  const pinned = t.live_digest ?? (t.current_image ? splitImageRef(t.current_image).digest : null);
+                  const redeploying = curTag !== null && picks[t.component] === curTag;
                   return (
                     <tr key={t.component} className="border-t border-black/5">
                       <td className="py-2">{t.component}</td>
                       <td className="text-muted">
-                        {t.current_image ?? "—"}
+                        {t.current_image ? withoutDigest(t.current_image) : "—"}
+                        {pinned !== null && (
+                          <span className="block font-mono text-xs" title={pinned}>{`고정 ${shortDigest(pinned)}`}</span>
+                        )}
                         <SecurityDrift drift={t.security_drift} />
                       </td>
                       <td className="py-2">
@@ -185,15 +210,19 @@ export function ReleasesPage() {
                                 onChange={(e) => pick(t.component, e.target.value)}>
                           <option value="">변경 없음</option>
                           {(t.tags ?? []).map((tag) => (
-                            // 현재 태그를 막지는 않는다(서버가 same_tag로 거절한다)
-                            // -- 프론트는 build_registry를 몰라 이미지 동일성을
-                            // 단정할 수 없다. 대신 눈에 보이게 표시만 한다.
+                            // 현재 태그도 고를 수 있다(2026-12-12 같은 태그 재배포) -- 무엇이
+                            // 일어나는지는 아래 안내(redeployHint)가 말한다.
                             // 순서는 서버가 정한다(최근 빌드 → 숫자 고려 내림차순) -- 다시 정렬하지 않는다.
                             <option key={tag} value={tag}>
                               {optionLabel(tag, curTag, t.built)}
                             </option>
                           ))}
                         </select>
+                        {redeploying && <p className="mt-1 text-xs text-ink/70">{redeployHint(t)}</p>}
+                        {/* job-image 의 null 은 못 읽은 것이 아니라 설정된 적이 없는 것이다(워크로드 관측이 아니다) -- 보통 릴리스다. */}
+                        {curTag === null && picks[t.component] && !(t.component === "job-image" && t.current_image === null) ? (
+                          <p className="mt-1 text-xs text-ink/70">{unknownLiveHint(t.component)}</p>
+                        ) : null}
                         {t.tags_truncated === true && (
                           <p className="mt-1 text-xs text-ink/70">
                             레지스트리 태그가 많아 목록 일부만 보입니다 — 최근 빌드 태그는 맨 위에 있고, 태그 존재 확인은 건너뜁니다.
@@ -224,6 +253,12 @@ export function ReleasesPage() {
           {submit.data?.tag_verified === false && (
             <p className="rounded-lg bg-busybg px-3 py-2 text-busy">
               {reasonText("tag_unverified")}
+            </p>
+          )}
+          {/* digest 고정 실패(2026-12-12): digest 를 레지스트리에서도 이력에서도 얻지 못한 다른 태그는 서버가 태그만으로 접수한다 -- 그 사실과 대상을 말한다. */}
+          {Array.isArray(submit.data?.unpinned) && submit.data.unpinned.length > 0 && (
+            <p role="status" className="rounded-lg bg-attnbg px-3 py-2 text-ink">
+              {`${reasonText("release_unpinned")} (대상: ${submit.data.unpinned.join(", ")})`}
             </p>
           )}
           <div className="flex justify-end pt-2">
@@ -259,7 +294,15 @@ export function ReleasesPage() {
                   {/* 시각 칸은 nowrap(9fbef86 규약, 2026-11-04 기능 점검 #3 같은 부류) -- 좁은 폭에서 시각이 여러 줄로 쪼개지지 않게. */}
                   <td className="py-2 whitespace-nowrap">{kstStampOrDash(r.applied_at)}</td>
                   <td>{r.component}</td>
-                  <td>{r.tag ?? "—"}</td>
+                  <td>
+                    {r.tag ?? "—"}
+                    {r.redeploy === true && (
+                      <span className="ml-1.5 whitespace-nowrap rounded bg-infobg px-1.5 py-0.5 text-xs text-ink">재배포</span>
+                    )}
+                    {typeof r.digest === "string" && r.digest !== "" && (
+                      <span className="block whitespace-nowrap font-mono text-xs text-ink/70" title={r.digest}>{shortDigest(r.digest)}</span>
+                    )}
+                  </td>
                   <td><StatusPill state={r.state} variant={releasePillVariant(r.state)} /></td>
                   <td className="text-muted">{reasonText(r.reason_code) || "—"}</td>
                   <td className="text-muted">{r.actor ?? "—"}</td>

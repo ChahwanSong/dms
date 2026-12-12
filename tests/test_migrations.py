@@ -214,11 +214,13 @@ def test_migrate_adds_progress_to_existing_releases(db):
         '2026-01-01T00:00:00Z')""")
     migrate(db)
     assert _column_exists(db, "releases", "progress")
+    assert _column_exists(db, "releases", "redeploy")
 
     # 보강된 행의 progress는 NULL이다 -- 회수 판정이 그것을 0으로 읽어야 한다.
     repos = Repositories(db)
     row = repos.releases.active()[0]
     assert row["progress"] is None
+    assert row["redeploy"] is None      # 옛 API 가 만든 행 -- 재배포 확인을 요구하지 않는다(2026-12-12)
     repos.releases.note_progress(row["id"], progress=2, now="2030-01-01T00:00:00Z")
     after = repos.releases.get(row["id"])
     assert (after["progress"], after["applied_at"]) == (2, "2030-01-01T00:00:00Z")
@@ -891,7 +893,7 @@ def test_every_post_v1_column_rides_both_migration_paths(tmp_path):
     db = Database.connect(f"sqlite:///{tmp_path}/t.db")
     migrate(db)
     pairs = _ensure_pairs()
-    assert len(pairs) == 60      # 추출 자기 검증 -- 0 매치면 등식이 공허해진다(프록시 3 + 호스트 네트워크 1 + CA 1 + storages.user_enabled 1 + portal_subtitle 1 + batches.preview_round 1 + batches.auto_confirm_by 1 + accounts.root_granted 1 + data_jobs.pods_gc_at 1 + storages.kind 1 + requests.target_label 1 + storages.default_uid·default_gid 2 + builds.pods_gc_at 1 + data_jobs.artifacts_expired_at·request_purges.kind 2 + k8s_clusters.check_requested_at 1 + accounts.session_epoch 1 + batch_schedules.pruned_at·pruned_total 2 + request_purges.purge_group 1 + control_state.artifact_base_check_node 1 + data_jobs.skip_preview_grant·batches.skip_preview_by 2 + batch_items.failure_evidence 1)
+    assert len(pairs) == 61      # 추출 자기 검증 -- 0 매치면 등식이 공허해진다(프록시 3 + 호스트 네트워크 1 + CA 1 + storages.user_enabled 1 + portal_subtitle 1 + batches.preview_round 1 + batches.auto_confirm_by 1 + accounts.root_granted 1 + data_jobs.pods_gc_at 1 + storages.kind 1 + requests.target_label 1 + storages.default_uid·default_gid 2 + builds.pods_gc_at 1 + data_jobs.artifacts_expired_at·request_purges.kind 2 + k8s_clusters.check_requested_at 1 + accounts.session_epoch 1 + batch_schedules.pruned_at·pruned_total 2 + request_purges.purge_group 1 + control_state.artifact_base_check_node 1 + data_jobs.skip_preview_grant·batches.skip_preview_by 2 + batch_items.failure_evidence 1 + releases.redeploy 1)
     for table, v1 in _V1_COLUMNS.items():
         cols = {r["name"] for r in db.query(f"PRAGMA table_info({table})")}
         ensured = {c for t, c, _ in pairs if t == table}
@@ -908,7 +910,7 @@ def test_ensure_columns_types_match_create_declarations(tmp_path):
     pairs = _ensure_pairs()
     # 추출 자기 검증을 이 테스트에도 둔다 -- 위 등식 테스트가 지워지거나 홀로
     # 실행될 때 정규식이 0 매치면 아래 루프가 공허하게 통과하기 때문이다.
-    assert len(pairs) == 60      # + batch_items.failure_evidence(2026-12-09)
+    assert len(pairs) == 61      # + releases.redeploy(2026-12-12)
     for table, column, coltype in pairs:
         assert _declared_type(db, table, column) == coltype, (table, column)
 
