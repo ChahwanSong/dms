@@ -122,7 +122,8 @@ export const REASON_MESSAGES: Record<string, string> = {
   // 항목 편집(수정·삭제·추가). reasonCodes.json 과 같은 커밋 — 양방향 계약
   // (reasonCodes.test.ts / test_reason_codes_coverage.py) 조건이다.
   batch_item_not_found: "배치 항목을 찾을 수 없습니다",
-  batch_item_not_editable: "수정할 수 없는 항목입니다 — 이미 실행됐거나 실행 중입니다",
+  // 대기(Queued)·일시중단으로 멈춘(Stopped, 2026-12-12) 항목만 고친다 -- 둘 다 아니면 이미 자식이 돌았거나 도는 중이다.
+  batch_item_not_editable: "수정할 수 없는 항목입니다 — 이미 실행됐거나 실행 중입니다(대기·중단 항목만 고칠 수 있습니다)",
   batch_not_deletable: "진행 중인 배치는 삭제할 수 없습니다 — 끝난 뒤에(필요하면 배치 상세에서 먼저 취소) 삭제하세요",
   batch_items_not_replaceable: "항목을 교체할 수 없는 상태의 배치입니다 — 완료·취소된 배치만 가능합니다",
   batch_settings_locked: "실행 설정을 바꿀 수 없는 상태의 배치입니다 — 완료·취소된 배치만 가능합니다(진행 중이면 먼저 취소하세요)",
@@ -161,7 +162,9 @@ export const REASON_MESSAGES: Record<string, string> = {
   // 같은 문구를 쓰면 사용자가 두 상황을 구분할 수 없다.
   no_ready_sync_candidate: "소스와 목적지를 함께 다룰 수 있는 노드가 없습니다",
   storage_exists: "이미 존재하는 스토리지입니다",
-  storage_in_use: "진행 중인 작업(요청·배치)이 쓰는 스토리지는 경로를 바꾸거나 삭제할 수 없습니다 — 끝나거나 취소한 뒤 다시 하세요(급하면 비활성화)",
+  // 경로 변경(PUT)·삭제 한 코드(ssc -- dms-k8s 는 수정 가드가 storage_in_use_path_change 로 따로다). 비종단 배치에는 일시중단된 배치
+  // (Pausing·Paused, 2026-12-12)도 든다 -- 「끝나거나」를 기다려도 사람이 누르기 전엔 끝나지 않으므로 푸는 길을 같이 말한다.
+  storage_in_use: "진행 중인 작업(요청·배치)이 쓰는 스토리지는 경로를 바꾸거나 삭제할 수 없습니다 — 끝나거나 취소한 뒤 다시 하세요(급하면 비활성화). 일시중단된 배치가 쓰고 있으면 그 배치를 재시작해 끝내거나 취소하세요",
   storage_not_found: "스토리지를 찾을 수 없습니다",
   // 제출만이 아니다 -- 작업 삭제·배치 생성/확인/취소·빌드·릴리스도 같은 503 을 받는다(reject_when_maintenance 호출처).
   maintenance_mode: "유지보수 중입니다 — 작업 제출·삭제·빌드 같은 변경이 일시 중단되었습니다",
@@ -283,6 +286,7 @@ export const REASON_MESSAGES: Record<string, string> = {
   batch_schedule_batch_running: "배치가 아직 실행(또는 미리보기) 중이라 이번 회차를 건너뛰었습니다 — 끝나면 다음 시각부터 다시 실행합니다",
   batch_schedule_awaiting_confirm: "배치가 확인 대기 중이라 이번 회차를 건너뛰었습니다 — 배치 상세에서 미리보기를 보고 「배치 확인」을 눌러 주세요(확인하지 않으면 미리보기 만료 시간(사이트 설정, 기본 24시간)이 지나 실패로 집계됩니다)",
   batch_schedule_batch_cancelling: "배치가 취소 중이라 이번 회차를 건너뛰었습니다 — 취소가 끝나면 다음 시각부터 다시 실행합니다(멈추려면 스케줄을 끄세요)",
+  batch_schedule_batch_paused: "배치가 일시중단돼 있어 이번 회차를 건너뛰었습니다 — 배치 상세에서 재시작하거나 취소하면 끝난 뒤 시각부터 다시 실행합니다",
   batch_schedule_batch_unreadable: "배치의 옵션이나 항목 기록을 읽을 수 없어(손상된 데이터) 스케줄이 일시정지됐습니다 — 배치 상세에서 항목을 확인하고, 고칠 수 없으면 배치를 새로 만들어 스케줄을 다시 거세요",
   mail_relay_token_required: "릴레이 주소를 바꾸려면 인증 키도 함께 다시 입력해야 합니다(저장된 키가 새 주소로 새지 않게)",
   storage_not_ready: "스토리지가 준비되지 않았습니다",
@@ -314,6 +318,12 @@ export const REASON_MESSAGES: Record<string, string> = {
   request_not_found: "요청을 찾을 수 없습니다 — 삭제됐거나 볼 수 없는 요청입니다",
   cancelled_by_user: "사용자가 취소했습니다",
   cancelled_by_batch: "배치 취소로 종료되었습니다",
+  // 배치 일시중단·재시작(2026-12-12). stopped_by_batch_pause 는 자식 요청·잡의 사유(DB 상태는 Cancelled, 화면은 「Stopped」).
+  stopped_by_batch_pause: "배치를 일시중단해 멈췄습니다",
+  batch_not_pausable: "일시중단할 수 없는 상태의 배치입니다 — 미리보기·확인 대기·실행 중인 배치만 가능합니다(새로고침 후 확인)",
+  batch_not_resumable: "재시작할 수 없는 상태의 배치입니다 — 일시중단된 배치만 가능합니다(새로고침 후 확인)",
+  batch_pausing: "일시중단으로 멈춘 작업이 아직 다 꺼지지 않았습니다 — 잠시 뒤 다시 시도하세요",
+  batch_paused: "일시중단된 배치입니다 — 먼저 「재시작」하거나 취소하세요. 실패·선택 항목 재실행은 배치가 끝난 뒤에 할 수 있습니다",
   scan_path_exists: "이미 등록된 경로입니다",
   scan_path_not_found: "등록된 경로를 찾을 수 없습니다",
   no_covering_scan: "아직 이 경로를 커버하는 scan 결과가 없습니다",
@@ -328,7 +338,7 @@ export const REASON_MESSAGES: Record<string, string> = {
   // 커버리지 테스트가 초록이다.
   cannot_delete_self: "자기 계정은 삭제할 수 없습니다",
   last_active_admin: "마지막 관리자는 삭제할 수 없습니다",
-  account_has_active_requests: "진행 중인 요청이 있어 삭제할 수 없습니다",
+  account_has_active_requests: "진행 중인 요청이나 일시중단된 배치가 있어 삭제할 수 없습니다",
   // 인그레스/프록시가 만든 401(백엔드까지 못 간 경우)은 본문이 JSON이 아니라서
   // detail을 못 읽는다 -- request()가 이때 http_401을 합성한다.
   http_401: "인증이 필요합니다",
@@ -348,6 +358,8 @@ export const REASON_MESSAGES: Record<string, string> = {
   // 레지스트리 이미지 관리(슬라이스 34). reasonCodes.json 과 같은 커밋.
   unknown_registry_repo: "알 수 없는 이미지 저장소입니다",
   registry_tag_in_use: "지금 배포돼 사용 중인 태그는 삭제할 수 없습니다",
+  // 2026-12-12 부터 배포가 digest 로 고정돼, 같은 digest 를 가리키는 「사용 중인 태그」가 남아 있지 않아도 이 사유가 난다.
+  registry_digest_in_use: "이 태그의 이미지(digest)를 지금 배포본이 쓰고 있습니다 — 레지스트리는 이미지 단위로 지워 배포본이 쓰는 이미지까지 사라지므로 삭제하지 않았습니다",
   registry_tag_not_found: "레지스트리에서 해당 태그를 찾을 수 없습니다",
   registry_delete_disabled: "레지스트리 삭제가 비활성화되어 있습니다 — 레지스트리에 삭제를 활성화하세요",
   registry_error: "레지스트리 응답에 문제가 있습니다 — 잠시 후 다시 시도하세요",
@@ -384,7 +396,11 @@ export const REASON_MESSAGES: Record<string, string> = {
   // 릴리스 제출 폼이 빈 선택/중복 선택을 보냈을 때 -- 양쪽에서 읽히는 문구를 쓴다.
   unknown_component: "알 수 없는 컴포넌트이거나 중복 선택입니다",
   unknown_tag: "레지스트리에 없는 태그입니다",
-  same_tag: "현재 태그와 같습니다 — IfNotPresent라 재적용해도 아무 일도 일어나지 않습니다",
+  // 같은 태그 재배포(2026-12-12 -- 옛 same_tag 거부를 대신한다): 릴리스를 digest 로 고정하므로 digest 를 못 읽으면 거부한다.
+  release_digest_unavailable: "레지스트리에서 이 태그의 이미지 정보(digest)를 읽지 못해 배포하지 않았습니다 — 지금 배포된 것과 같은 태그이거나, 배포된 태그를 확인하지 못한 경우입니다. 레지스트리 상태를 확인하고 다시 시도하세요",
+  // 프론트 전용 코드다(tag_unverified 와 같은 관례) -- 제출 202 응답의 unpinned 목록(digest 를 못 읽어 태그만으로 낸 컴포넌트)을 말한다.
+  release_unpinned: "레지스트리에서 이미지 정보(digest)를 읽지 못해 태그만으로 배포합니다 — 레지스트리가 회복되면 같은 태그를 다시 배포해 이미지를 고정하세요",
+  release_tag_building: "이 태그를 지금 빌드하고 있습니다 — 빌드가 끝난 뒤 다시 배포하세요(지금 고정하면 옛 이미지가 배포됩니다)",
   // 프론트 전용 코드다 -- 백엔드는 이걸 detail로 내지 않고 targets 응답의
   // registry_ok=false 로만 알린다(태그 목록은 빈 배열이 되고 존재 검증이 꺼진다).
   // 그래도 문구를 여기에 두는 이유: 화면이 한국어를 하드코딩하지 않는다는 규칙을

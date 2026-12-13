@@ -22,6 +22,10 @@ export interface RequestRow {
   // 요청 상태로는 판정할 수 없다(취소 경합으로 「요청 Cancelled · scan 잡 Succeeded」가 생기고 사용량 분석은 잡 상태를
   // 본다). 옵션(?) = 상세 응답·구형 fixture 에는 없다 -- 없으면 요청 상태로 근사한다(isSucceededScan).
   has_succeeded_scan?: boolean;
+  // 배치 일시중단으로 꺼진 작업인가(2026-12-12 -- 목록·상세 둘 다). DB 상태는 Cancelled 라 상태만으로는 사람이 취소한 작업과
+  // 구별되지 않는다 -- 참이면 화면은 「Stopped」(중립)로 그린다(jobState.requestPill). 중단 뒤 배치를 취소하면 서버가 false 를 준다
+  // (취소로 보인다). 부재 = 옛 서버 -- false 로 읽는다.
+  stopped_by_pause?: boolean;
   // 배치 요약(목록 API, 2026-10-10) -- **관리자 응답의 배치 자식 행에만** 실린다(BatchesRepository.list_summaries).
   // 작업 목록의 「배치」 열과 배치 단위 삭제(묶음 선택·확인 창의 수 = 삭제 CAS 의 expected_request_count)가 쓴다.
   // 전부 옵션(?) = 비관리자·단건 행·구형 응답·기존 fixture 에는 없다. batch_exists 가 boolean 이 아니면 「요약 없음」 --
@@ -373,6 +377,8 @@ export interface Batch {
   // 백그라운드 배치 단위 삭제 진행(2026-11-19 -- 상세 응답, status Deleting 일 때만 객체). 부재 = 옛 서버.
   deleting?: BatchDeletionRow | null;
   batch_id: string; operation: string; status: string; max_concurrency: number;
+  // 배치 요청자(= 자식의 실행 신원의 주인). 서버는 늘 준다 -- 옵션(?)은 기존 fixture 무수정 컴파일용.
+  requester_id?: string;
   item_count: number; succeeded_count: number; failed_count: number;
   note: string | null; created_at: string;
   // 마지막 갱신 시각(batches.updated_at — 서버 NOT NULL 이라 실서버 응답엔 늘 있다).
@@ -398,7 +404,8 @@ export interface Batch {
   auto_confirm?: boolean;
   auto_confirm_by?: string | null;
   // 상세 GET 만: 자동 확인이 켜진 진행 중 sync·rm 배치가 지금 확인하면 보류될 사유 코드(null = 곧 자동 실행). 서버가
-  // orchestrator 와 같은 술어로 판정한다(batch_orchestrator.auto_confirm_hold).
+  // orchestrator 와 같은 술어로 판정한다(batch_orchestrator.auto_confirm_hold). 일시중단(Pausing·Paused, 2026-12-12) 중에는 「지금
+  // 재시작하면 보류될 사유」다(null = 재시작하면 그대로 자동 실행). skip_preview_hold 도 같다.
   auto_confirm_hold?: string | null;
   // 미리보기 생략(2026-12-08 dms-k8s, 2026-12-09 ssc 이식 -- 「미리보기 후 자동 실행」의 상위 단계, sync·rm 만): 켜져 있으면 자식이
   // 사전 점검 뒤 미리보기·확인 없이 실행으로 간다(서버 stepper 의 원자 승인). skip_preview_by = 켠 관리자(늘 auto_confirm_by 와 같은
@@ -409,12 +416,17 @@ export interface Batch {
   // 상세 GET 만(Previewing·PreviewReady·Running 에서 계산): 생략이 켜졌는데 지금은 생략하지 않을 사유 코드(null = 생략이 유효).
   // 서버가 orchestrator·stepper 와 같은 술어(skip_preview.skip_preview_hold)로 판정한다.
   skip_preview_hold?: string | null;
+  // 상세 GET 만(끝나지 않은 배치, 2026-12-13): 배치 요청자가 지금 root 자격이 없으면 그 이유(null = 자격 있음, 부재 = 옛 서버 -- 모름).
+  // 자식은 누른 사람이 아니라 요청자 신원으로 계획되고, 자격을 잃었으면 요청자 LDAP 신원으로 강등된다 -- 화면의 「(root)」 를 정한다.
+  requester_problem?: string | null;
   // 대상 스토리지(2026-11-16, 목록·summary): 첫 항목(MIN(seq)) payload 에서 서버가 뽑은 값 -- 배치는 스토리지 한 종류(sync 는 한
   // 쌍)라 첫 항목이 배치의 스토리지다. scan/rm 은 storage, sync 는 source_storage·destination_storage. null = 모름(항목 0개·깨진
   // payload·문자열 아님). 옵션(?) = 옛 서버·기존 fixture 호환.
   storage?: string | null;
   source_storage?: string | null;
   destination_storage?: string | null;
+  // 마지막 일시중단(2026-12-12 -- 상세 GET, Pausing·Paused 에서만 객체): 누가 언제 멈췄나. 부재 = 옛 서버, null = 중단 중 아님·모름.
+  pause?: { by: string; at: string } | null;
   // 배치 스케줄 요약(2026-11-16, 목록·summary 만 -- view 없음·all 응답엔 없다). null = 스케줄 없음, 부재 = 모름(옛 서버) --
   // 화면은 null 일 때만 「스케줄 추가」를 권한다.
   schedule?: BatchScheduleSummary | null;
@@ -896,13 +908,20 @@ export interface Release {
   // seq(배치 안 적용 순서)는 서버가 응답에서 뺀다 -- 내부 정렬용 컬럼이고, 화면은
   // 이미 서버가 ROLLOUT_ORDER로 정렬해 준 목록을 그대로 그린다.
   actor: string; applied_at: string;
+  // 같은 태그 재배포(2026-12-12): 라이브와 같은 repo:tag 를 다시 낸 행(파드를 새로 만든다). 부재(옛 서버) = 모름 -- 표시 없음.
+  redeploy?: boolean;
 }
 export interface ReleaseTarget {
   component: string; kind: string; workload: string; container: string;
   repository: string;
   // 워크로드 읽기(observe)가 실패하면 서버가 null을 준다 -- 화면 전체를 죽이지
   // 않는 강등이므로 프론트도 "—"로 살려 보여준다.
+  // 2026-12-12 부터 릴리스가 digest 로 고정돼 `<repo>:<tag>@sha256:…` 로 온다(화면은 lib/imageRef 로 가른다).
   current_image: string | null;
+  // 라이브 이미지에 고정된 digest, 그리고 레지스트리에서 지금 그 라이브 태그가 가리키는 digest(2026-12-12). 둘이 다르면 같은
+  // 태그로 다시 빌드된 이미지가 있다는 뜻이다. null = 모름(고정 안 된 배포본·레지스트리 무응답), 부재 = 옛 서버.
+  live_digest?: string | null;
+  tag_digest?: string | null;
   // 서버가 정한 화면 순서(최근 빌드 → 숫자 고려 내림차순, 2026-10-08) -- 프론트는 다시 정렬하지 않는다.
   tags: string[];
   // 이 리포를 push 한 최근 성공 빌드의 태그 → 빌드 완료 시각(ISO). 옵셔널 = 구 서버 호환.

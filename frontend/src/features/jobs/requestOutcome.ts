@@ -3,7 +3,7 @@
 // 한 곳에서 정한다(잡 카드의 단계 모델 stageModel 과 같은 근거를 읽어 둘이 서로 다른 이야기를 하지 않게).
 //
 // 제목·문장은 한국어만 쓴다. 영문 상태 문자열은 StatusPill 의 몫이다(e2e E6 의 Succeeded 배지 개수 계약, 스펙 C1).
-import { REQUEST_TERMINAL_STATES, isTerminal } from "../../lib/jobState";
+import { REQUEST_TERMINAL_STATES, isTerminal, stoppedByPause } from "../../lib/jobState";
 import { kstStamp } from "../../lib/datetime";
 import type { DataJob, RequestDetail } from "../../lib/types";
 import {
@@ -18,7 +18,9 @@ export type OutcomeIcon = "check" | "x" | "clock" | "loader" | "bell" | "ban" | 
 // confirm = 배너의 「컨펌하러 가기」(그 잡 관문 줄의 「작업 컨펌」으로 스크롤·포커스). 컨펌 창 자체는 배너에 없다.
 // cancelJob = 배너의 「작업 취소」/「컨펌하지 않고 취소」(2026-10-12 사용자 요청 -- Pending·ConfirmPending 에 취소 버튼): 초점 잡을
 // 취소한다(잡 카드의 「취소」와 같은 API). 단건만 -- 배치 자식은 배너가 배치 안내를 한다(잡 카드에는 「취소」가 있다).
-export type NextAction = "confirm" | "showPreview" | "liveLog" | "failLog" | "newJob" | "cancelRequest" | "cancelJob";
+// openBatch = 배치 일시중단으로 꺼진 자식(2026-12-12)의 「배치로 가기」 -- 다시 돌리는 길은 배치의 「재시작」 하나다. 「새 작업 제출」을
+// 두면 나중에 재시작했을 때 같은 대상을 두 번 돌린다.
+export type NextAction = "confirm" | "showPreview" | "liveLog" | "failLog" | "newJob" | "cancelRequest" | "cancelJob" | "openBatch";
 export interface NavTarget { jobId: string; stage: StageId; key: string }
 
 export interface Outcome {
@@ -95,6 +97,11 @@ export function groupDeleteWarning(job: Pick<DataJob, "operation" | "options" | 
 // 항목의 교체(삭제 옵션과 무관, 다중 배치면 첫 배치 전에)도 실패·취소 전에 이미 일어났을 수 있다. 「복사됐을 수 있다」만
 // 말하면 지워진·바뀐 목적지 항목을 찾아볼 생각을 하지 않는다(d189-C13: 복사 0, 삭제 5 뒤 실패).
 const SYNC_TOUCHED = "일부 항목이 이미 복사·삭제됐거나 형식이 바뀌어 교체됐을 수 있습니다";
+
+// 배치 일시중단으로 꺼진 자식의 말(2026-12-12) -- DB 상태는 Cancelled 지만 사람의 취소가 아니고, 다시 돌리는 길은 배치 재시작이다.
+// 이 작업은 재시작 뒤에도 「Stopped」로 남고(새 작업이 이어 돈다) 요청 상세는 배치가 이미 재시작됐는지 모른다 -- 두 경우를 다 말한다.
+const PAUSED_DID = "배치 일시중단으로 멈췄습니다";
+const PAUSED_NEXT = "배치를 재시작하면 이 항목은 새 작업으로 처음부터 다시 실행됩니다 — 이미 재시작했다면 배치에서 새 작업을 확인하세요.";
 
 // 도구가 시작되기 전에 멈췄나(포탈 괴리 [10]·[12]·[16]) -- 실행 단계 실패라도 이 사유면 「이미 복사·삭제됐을 수 있다」가
 // 거짓이다(워커 셸·러너가 mpirun 전에 거부, 제출 실패, 단계 관문). 큐 대기 관문만 예외: 실행 vcjob 이 PENDING 일 때만
@@ -178,18 +185,21 @@ function execFailureText(job: DataJob, m: JobStagesModel, op: string): string {
 export function deriveOutcome(req: RequestDetail, jobs: DataJob[] | null, models: JobStagesModel[],
                               opts: { jobsLoading?: boolean } = {}): Outcome {
   const base = { focus: null, next: null, confirmOwner: "none" as const, liveTarget: null, failTarget: null, subtitle: null };
+  const next = (text: string | null, actions: NextAction[], extra: Partial<NonNullable<Outcome["next"]>> = {}) =>
+    ({ text, actions, batchNotice: false, expiry: false, groupWarning: false, ...extra });
   // 잡 모름(잡 조회 실패·재조회 중): 요청 상태만으로 말하고 단계 이야기는 하지 않는다.
   if (jobs === null) {
     const subtitle = opts.jobsLoading === true ? "작업 정보를 불러오는 중입니다"
       : "작업 정보를 불러오지 못해 단계별 결과를 보일 수 없습니다";
     if (!isRequestTerminal(req.state)) return { ...base, tone: "busy", icon: "clock", title: "요청을 처리하고 있습니다", subtitle };
     if (req.state === "Succeeded") return { ...base, tone: "ok", icon: "check", title: "요청이 완료되었습니다", subtitle };
+    if (req.state === "Cancelled" && stoppedByPause(req)) {
+      return { ...base, tone: "neutral", icon: "ban", title: PAUSED_DID, subtitle, next: next(PAUSED_NEXT, ["openBatch"]) };
+    }
     if (req.state === "Cancelled") return { ...base, tone: "neutral", icon: "ban", title: "요청이 취소되었습니다", subtitle };
     if (req.state === "Conflict") return { ...base, tone: "bad", icon: "x", title: "요청이 다른 요청과 겹쳐 실행되지 않았습니다", subtitle };
     return { ...base, tone: "bad", icon: "x", title: `요청이 ${VERB[req.state] ?? "끝났습니다"}`, subtitle };
   }
-  const next = (text: string | null, actions: NextAction[], extra: Partial<NonNullable<Outcome["next"]>> = {}) =>
-    ({ text, actions, batchNotice: false, expiry: false, groupWarning: false, ...extra });
 
   if (jobs.length === 0) {
     if (!isRequestTerminal(req.state)) {
@@ -203,6 +213,10 @@ export function deriveOutcome(req: RequestDetail, jobs: DataJob[] | null, models
     if (req.state === "Conflict") {
       return { ...base, tone: "bad", icon: "x", title: "같은 대상의 다른 요청과 겹쳐 실행되지 않았습니다",
         next: next("진행 중인 요청이 끝난 뒤 다시 제출하세요.", ["newJob"]) };
+    }
+    if (req.state === "Cancelled" && stoppedByPause(req)) {
+      return { ...base, tone: "neutral", icon: "ban", title: `작업이 만들어지기 전에 ${PAUSED_DID}`,
+        next: next(PAUSED_NEXT, ["openBatch"]) };
     }
     if (req.state === "Cancelled") {
       return { ...base, tone: "neutral", icon: "ban", title: "작업이 만들어지기 전에 취소되었습니다" };
@@ -295,23 +309,28 @@ export function deriveOutcome(req: RequestDetail, jobs: DataJob[] | null, models
   const ended = endAt ? `${kstStamp(endAt)} 종료` : null;
   const f = m.failure;
   if (job.state === "Cancelled") {
-    const where = !f ? "작업이 취소되었습니다"
-      : f.queued ? `${STEP_COPY[f.step]} 대기 중에 취소되었습니다`
-      : f.notStarted ? (f.step === "preflight" ? "시작 전에 취소되었습니다" : `${STEP_COPY[f.step]} 전에 취소되었습니다`)
-      : f.step === "confirm" ? "컨펌 전에 취소되었습니다"
-      : `${STEP_COPY[f.step]} 중에 취소되었습니다`;
+    // 배치 일시중단으로 꺼진 잡(2026-12-12)은 같은 사실(어디서 멈췄나·무엇이 바뀌었을 수 있나)을 「멈춤」으로 말하고, 다음 할 일이 다르다.
+    const stopped = stoppedByPause(req, job);
+    const did = stopped ? PAUSED_DID : "취소되었습니다";
+    const where = !f ? (stopped ? PAUSED_DID : "작업이 취소되었습니다")
+      : f.queued ? `${STEP_COPY[f.step]} 대기 중에 ${did}`
+      : f.notStarted ? (f.step === "preflight" ? `시작 전에 ${did}` : `${STEP_COPY[f.step]} 전에 ${did}`)
+      : f.step === "confirm" ? `컨펌 전에 ${did}`
+      : `${STEP_COPY[f.step]} 중에 ${did}`;
+    const [ends, by, justBefore] = stopped ? ["멈췄습니다", "멈춰", "멈추기 직전에"] : ["취소되었습니다", "취소되어", "취소 직전에"];
     // 스케줄 대기 중 취소: 서버가 마지막으로 본 것은 대기였지만 폴링 사이에 시작됐을 수 있다 -- "시작됐다면" 까지만 말한다.
     // sync 는 복사만이 아니라 삭제·교체도 이미 일어났을 수 있다(SYNC_TOUCHED, 괴리 [C1]).
     const text = f?.queued
-      ? (op === "scan" ? "스케줄 대기 중에 취소되었습니다 — scan 은 데이터를 바꾸지 않습니다."
-        : op === "rm" ? "스케줄 대기 중에 취소되었습니다 — 취소 직전에 실행이 시작됐다면 일부 파일이 이미 삭제됐을 수 있습니다."
-        : `스케줄 대기 중에 취소되었습니다 — 취소 직전에 실행이 시작됐다면 ${SYNC_TOUCHED}.`)
+      ? (op === "scan" ? `스케줄 대기 중에 ${ends} — scan 은 데이터를 바꾸지 않습니다.`
+        : op === "rm" ? `스케줄 대기 중에 ${ends} — ${justBefore} 실행이 시작됐다면 일부 파일이 이미 삭제됐을 수 있습니다.`
+        : `스케줄 대기 중에 ${ends} — ${justBefore} 실행이 시작됐다면 ${SYNC_TOUCHED}.`)
       : m.executionStarted
-      ? (op === "rm" ? "실행 중에 취소되어 일부 파일이 이미 삭제됐을 수 있습니다."
-        : op === "sync" ? `실행 중에 취소되어 ${SYNC_TOUCHED}.`
-        : "실행 중에 취소되었습니다 — scan 은 데이터를 바꾸지 않습니다.")
-      : "실행 전에 취소되어 데이터는 변경되지 않았습니다.";
-    return { ...o, tone: "neutral", icon: "ban", title: `${where}${tail}`, subtitle: ended, next: next(text, ["newJob"]) };
+      ? (op === "rm" ? `실행 중에 ${by} 일부 파일이 이미 삭제됐을 수 있습니다.`
+        : op === "sync" ? `실행 중에 ${by} ${SYNC_TOUCHED}.`
+        : `실행 중에 ${ends} — scan 은 데이터를 바꾸지 않습니다.`)
+      : `실행 전에 ${by} 데이터는 변경되지 않았습니다.`;
+    return { ...o, tone: "neutral", icon: "ban", title: `${where}${tail}`, subtitle: ended,
+      next: stopped ? next(`${text} ${PAUSED_NEXT}`, ["openBatch"]) : next(text, ["newJob"]) };
   }
   // 실패류(Failed·Rejected·TimedOut).
   const verb = VERB[job.state] ?? "실패했습니다";
@@ -554,7 +573,10 @@ export function deriveKpi(req: RequestDetail, jobs: DataJob[] | null, models: Jo
   }
   // 제출 대기(슬라이스 17 정정): 요청 Pending → 첫 비-Pending 전이(플래너 픽업)의 지연이지 Volcano 큐 대기가 아니다.
   const pickup = tr.find((t) => t.to_state !== "Pending");
-  tiles.push({ key: "submit_wait", label: "제출 대기", value: spanText(req.created_at, pickup?.at) ?? "—",
-    sub: "플래너 배정까지" });
+  // 배정 전에 배치 일시중단으로 꺼진 요청(2026-12-12)은 배정된 적이 없다 -- 꺼진 시각까지를 「플래너 배정까지」로 세지 않는다.
+  const stoppedBeforePickup = pickup?.to_state === "Cancelled" && stoppedByPause(req);
+  tiles.push({ key: "submit_wait", label: "제출 대기",
+    value: stoppedBeforePickup ? "—" : spanText(req.created_at, pickup?.at) ?? "—",
+    sub: stoppedBeforePickup ? "배정 전 멈춤" : "플래너 배정까지" });
   return tiles;
 }

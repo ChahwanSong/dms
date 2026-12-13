@@ -236,3 +236,17 @@ def test_daemonset_snake_case_status_normalizes_too():
                         "updated_number_scheduled": 5, "number_ready": 5,
                         "number_misscheduled": 0}}
     assert assess_daemonset(normalize_daemonset(snake)) == ("applied", None)
+
+
+# --- 파드 템플릿 어노테이션(2026-12-12, 같은 태그 재배포의 확인 근거) ---
+
+@pytest.mark.parametrize("normalize", [normalize_deployment, normalize_daemonset])
+def test_template_annotations_come_from_the_pod_template_only(normalize):
+    # 워크로드 자신의 어노테이션(metadata.annotations)과 섞으면, 파드를 새로 만들지 않은 patch 를 재배포로 오인한다.
+    obj = {"metadata": {"annotations": {"dms.io/redeploy": "1"}},
+           "spec": {"template": {"metadata": {"annotations": {"dms.io/redeploy": "7", "other": "x"}}}}}
+    assert normalize(obj)["template_annotations"] == {"dms.io/redeploy": "7", "other": "x"}
+    # to_dict() 는 없는 필드를 None 으로 준다 -- 부재와 같이 {}.
+    for template in ({}, {"metadata": None}, {"metadata": {"annotations": None}}):
+        assert normalize({"spec": {"template": template}})["template_annotations"] == {}
+    assert normalize({})["template_annotations"] == {}

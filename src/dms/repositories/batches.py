@@ -8,6 +8,15 @@ from .data_jobs import DataJobsRepository
 from .requests import batch_match
 
 _ACTIVE = ("Previewing", "Running")
+# 일시중단(2026-12-12 -- batch_cancel 모듈 docstring 「일시중단」): Pausing = 진행 중이던 자식을 끄는 중, Paused = 꺼짐. 둘 다 비종단이고
+# 오케스트레이터가 굴리지 않는다(_ACTIVE 밖). 자식을 끈 항목은 Stopped 이고 재시작이 Queued 로 되돌린다.
+PAUSE_STATES = ("Pausing", "Paused")
+# 오케스트레이터가 굴리거나 확인을 기다리는 상태 -- 일시중단할 수 있는 상태이기도 하다.
+DRIVEN_STATES = ("Previewing", "PreviewReady", "Running")
+# 항목 쓰기(추가·수정·삭제)가 잠근 배치 행에서 Pausing 을 봤을 때의 sentinel(라우트 409 batch_pausing). 끄는 중에는 받지 않는다: 모든
+# 항목이 끝난 것으로 보고 Completed 로 넘기는 판정(finish_pause_if_settled)과 겹치면, 추가한 항목이 끝난 배치에 갇히거나 배치가 재시작
+# 없이 되살아난다. 보통 몇 초뿐인 상태라 잃는 것이 없다.
+PAUSING = "Pausing"
 # 배치 단위 삭제의 묘비 상태(2026-11-19 -- request_purges 「백그라운드 경로」). 비종단·되돌리기 없음: 종단 전용 경로(재실행·
 # rescan·기록 삭제·실행 설정)는 상태 CAS 로 저절로 막히고, 항목 쓰기(추가·수정·삭제·교체)는 잠근 행으로 이 값을 보고 sentinel
 # DELETING 을 돌려준다(라우트 409 batch_deleting). 오케스트레이터·스케줄러는 모르는 상태로 건너뛴다(_ACTIVE 밖).
@@ -20,6 +29,8 @@ _TERMINAL_REQUEST_VALUES = tuple(sorted(s.value for s in TERMINAL_REQUEST_STATES
 _UNION_CHUNK = 100
 # batch_orchestrator._ITEM_TERMINAL 의 거울 -- 배치 완료 CAS(complete_if_all_terminal)의 판정.
 _ITEM_TERMINAL = ("Succeeded", "Failed", "Rejected", "Cancelled")
+# 비종단이면서 자식이 없는 항목(아직 안 만들었거나 일시중단이 껐다) -- 중단된 배치에서 고치고 지울 수 있고, 취소가 한 번에 막는다.
+_IDLE_ITEMS = "('Queued', 'Stopped')"
 _NO_QUEUED_ITEM = "NOT EXISTS (SELECT 1 FROM batch_items WHERE batch_id = :b AND status = 'Queued')"
 # 종단 배치에서 바꿀 수 있는 실행 설정(update_execution_settings). owner_username·operation·items·auth_method 는
 # 밖이다 -- 실행 신원·특권 재료와 대상은 생성 시점 사실이다(항목은 항목 편집 라우트 몫). auto_confirm_by(sync·rm 자동
@@ -64,7 +75,7 @@ _QUEUED_AUDIT_SEQS = 200
 
 # 배치 항목 상태(라우트·orchestrator 가 쓰는 전부). 상세 요약(view=summary)의 status_counts 가 이 키를 0 으로 먼저 깐다 --
 # 화면의 상태 칩이 「0개」를 「모름」과 구별해 보이게(0 은 정상값). 밖의 값(DB 변조)은 그 이름 그대로 센다.
-_ITEM_STATUSES = ("Queued", "Materialized", "Succeeded", "Failed", "Rejected", "Cancelled")
+_ITEM_STATUSES = ("Queued", "Materialized", "Stopped", "Succeeded", "Failed", "Rejected", "Cancelled")
 # 첫 항목 payload 에서 읽는 스토리지 키(scan·rm = storage, sync = 소스·목적지 쌍 -- domain.validate_batch 가 한 배치에 한
 # 종류·한 쌍만 허용하므로 첫 항목의 값이 배치의 값이다). 기존 batches 열과 이름이 겹치지 않는다.
 _STORAGE_KEYS = ("storage", "source_storage", "destination_storage")
@@ -735,8 +746,8 @@ class BatchesRepository:
         종단 항목의 payload 만 바꾸면 "이 payload 가 그 결과를 냈다"는 거짓 기록이
         된다(실행 기록 위조 금지) — 편집된 항목은 항상 미실행으로 되돌린다(리셋
         모양은 reset_item_to_queued 와 동일).
-        only_queued=True(활성 배치): WHERE status='Queued' 원자 가드 — orchestrator
-        materialize(5s 틱)와의 경합에서 영향 행 0 이면 False(호출자가 409).
+        only_queued=True(비종단 배치): WHERE status IN ('Queued','Stopped') 원자 가드 — orchestrator
+        materialize(5s 틱)와의 경합에서 영향 행 0 이면 False(호출자가 409). Stopped(일시중단이 끈 항목)도 자식이 없어 고칠 수 있다.
         DB 가 신뢰 경계라 가드는 SQL 한 문장에 둔다 — 읽고 나서 쓰면 그 사이가
         경합 창이다.
 
@@ -745,13 +756,15 @@ class BatchesRepository:
         없으면(그 사이 삭제) False -- 아무것도 쓰지 않는다.
         queued_audit_actor(2026-12-09 ssc 이식): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via update --
         _audit_skip_preview_queued)."""
-        guard = " AND status = 'Queued'" if only_queued else ""
+        guard = f" AND status IN {_IDLE_ITEMS}" if only_queued else ""
         with self._db.transaction():
             batch, items = self._lock_items_then_batch(batch_id)
             if batch is None:
                 return False
             if batch["status"] == DELETING:
                 return DELETING                # 묘비 뒤(2026-11-19) -- 쓰지 않는다(라우트 409 batch_deleting)
+            if batch["status"] == PAUSING:
+                return PAUSING                 # 끄는 중 -- 라우트 409 batch_pausing
             if validate is not None:
                 validate(batch, items)
             n = self._db.execute_count(
@@ -773,17 +786,22 @@ class BatchesRepository:
         orchestrator 는 seq 연속성을 가정하지 않는다(목록 길이·상태만 본다 —
         test_orchestrator_tolerates_seq_gap_from_deleted_item 이 고정).
         only_queued 원자 가드는 update_item_payload 와 같은 이유."""
-        guard = " AND status = 'Queued'" if only_queued else ""
+        guard = f" AND status IN {_IDLE_ITEMS}" if only_queued else ""
         with self._db.transaction():
             batch, _ = self._lock_items_then_batch(batch_id, with_items=False)
             if batch is not None and batch["status"] == DELETING:
                 return DELETING                # 묘비 뒤(2026-11-19) -- 항목은 마무리가 지운다(라우트 409 batch_deleting)
+            if batch is not None and batch["status"] == PAUSING:
+                return PAUSING                 # 끄는 중 -- 라우트 409 batch_pausing
             n = self._db.execute_count(
                 f"DELETE FROM batch_items WHERE batch_id = :b AND seq = :s{guard}",
                 {"b": batch_id, "s": seq})
             if n == 0:
                 return False
             self._recount(batch_id)
+            if batch is not None and batch["status"] == "Paused":
+                # 중단된 배치에서 마지막 남은 항목을 지웠으면 재시작할 것이 없다 -- 굴리지 않는 상태라 아무도 완료로 넘기지 않는다.
+                self.complete_if_all_terminal(batch_id, from_status="Paused")
         return True
 
     def add_item(self, batch_id, payload, *, validate=None, queued_audit_actor=None) -> "int | None":
@@ -806,6 +824,8 @@ class BatchesRepository:
                 return None
             if batch["status"] == DELETING:
                 return DELETING                # 묘비 뒤(2026-11-19) -- 라우트 409 batch_deleting
+            if batch["status"] == PAUSING:
+                return PAUSING                 # 끄는 중 -- 라우트 409 batch_pausing
             if validate is not None:
                 validate(batch, items)
             row = self._db.query_one(
@@ -888,6 +908,16 @@ class BatchesRepository:
             {"rid": request_id, "now": utc_now_iso(), "b": batch_id, "s": seq,
              "p": payload_raw}) == 1
 
+    def still_active_locked(self, batch_id) -> bool:
+        """자식을 만드는 트랜잭션의 마지막 확인(orchestrator._materialize -- claim_queued_item **뒤**): 배치 행을 공유 잠금으로 다시 읽어
+        아직 굴러가는 상태(_ACTIVE)일 때만 True. 일시중단(begin_pause)은 취소와 달리 Queued 항목을 막지 않으므로 claim 의 Queued 가드로는
+        멈추지 않는다. 중단이 먼저면 여기서 Pausing 을 보고 롤백하고, 자식이 먼저면 begin_pause 가 이 커밋을 기다린 뒤 라우트가 그 자식을
+        보고 끈다(begin_pause 가 항목 행부터 잠가 claim 과 줄을 선다 -- 공유 잠금은 항목을 잠그지 않는 다른 상태 쓰기까지 막는 둘째 겹이다).
+        잠금 순서 항목 → 배치 그대로다."""
+        lock = " FOR SHARE" if self._db.dialect == "postgresql" else ""
+        row = self._db.query_one(f"SELECT status FROM batches WHERE batch_id = :b{lock}", {"b": batch_id})
+        return row is not None and row["status"] in _ACTIVE
+
     def queued_item_payload_raw(self, batch_id, seq) -> str | None:
         """Queued 항목의 저장 payload 문자열(claim_queued_item 의 비교값). Queued 가 아니거나 없으면 None."""
         row = self._db.query_one(
@@ -920,10 +950,12 @@ class BatchesRepository:
             evidence = self._failure_evidence_text(None if row is None else row["request_id"])
         self._touch_item(batch_id, seq, status=status, reason_code=reason_code, failure_evidence=evidence)
 
-    def finish_item_if_materialized(self, batch_id, seq, status, *, reason_code=None) -> bool:
+    def finish_item_if_materialized(self, batch_id, seq, status, *, reason_code=None, request_id=None) -> bool:
         """Materialized 항목 → 종단(status) CAS(2026-10-16). 자식 결과를 항목에 옮기는 세 곳 -- orchestrator 의 기록, 배치
         취소 라우트, 컨트롤러의 취소 그물 -- 이 같은 항목을 동시에 기록할 수 있다: 무조건 쓰기면 늦은 쪽이 앞의 결과를
         덮고 집계(bump_counts)가 두 번 오른다. True 를 받은 쪽만 집계한다.
+        request_id(2026-12-12 -- 호출자가 결과를 읽은 그 자식): 주면 항목이 아직 그 자식을 가리킬 때만 쓴다. 일시중단 → 재시작은 같은
+        항목을 곧바로 새 자식에 묶으므로, 옛 자식의 늦은 기록이 새 자식의 항목을 끝낼 수 있었다.
 
         실패 근거(2026-12-09 dms-k8s b9eaae5a 이식 -- batch_reasons 「항목 근거」): Failed 면 항목이 가리키는 자식 요청의 최신 잡에서
         근거를 접어(_failure_evidence_text) **이 CAS UPDATE 에** 함께 쓴다 -- 사유 요약이 폴링마다 큰 summary 를 다시 읽지 않게.
@@ -935,6 +967,8 @@ class BatchesRepository:
         둘은 잠그지 않는다(항목 행은 CAS 가, 끝난 요청의 잡은 더 바뀌지 않는다)."""
         params = {"st": status, "rc": reason_code, "now": utc_now_iso(), "b": batch_id, "s": seq, "ev": None}
         guard = ""
+        if request_id is not None:
+            guard, params["rid"] = " AND request_id = :rid", request_id
         if status == "Failed":
             row = self._db.query_one(
                 "SELECT request_id FROM batch_items WHERE batch_id = :b AND seq = :s AND status = 'Materialized'",
@@ -942,6 +976,8 @@ class BatchesRepository:
             if row is None:
                 return False
             rid = row["request_id"]
+            if request_id is not None and rid != request_id:
+                return False
             params["ev"] = self._failure_evidence_text(rid)
             if rid is None:
                 guard = " AND request_id IS NULL"
@@ -953,7 +989,7 @@ class BatchesRepository:
 
     def begin_cancel(self, batch_id, *, from_states) -> bool:
         """배치 취소의 시작(2026-10-16 사용자 보고: 「배치작업 Cancel 했는데 몇분 후에 ... 아직 돌아가고 있는 launcher/worker
-        pod」 -- batch_cancel 모듈 docstring): **한 트랜잭션**으로 Queued 항목을 Cancelled 로 막고(orchestrator 의
+        pod」 -- batch_cancel 모듈 docstring): **한 트랜잭션**으로 Queued(와 일시중단이 끈 Stopped) 항목을 Cancelled 로 막고(orchestrator 의
         claim_queued_item -- Queued 가드 -- 이 0 행이 되어 자식 요청 INSERT 까지 롤백된다) 배치를 Cancelling 으로 CAS 한다.
         CAS 가 0 행이면(그 사이 완료·다른 취소) 전부 롤백하고 False -- 장벽만 커밋되고 배치가 완료되는 창(검증 지적: 장벽 뒤
         틱이 complete_if_all_terminal 로 Completed 를 만들고 되돌린 Queued 항목이 영영 안 도는 배치)이 없다. 잠금 순서는
@@ -961,15 +997,20 @@ class BatchesRepository:
 
         Cancelling 은 **비종단**이다: orchestrator 가 굴리지 않고(list_active 밖), 종단 배치 전용 경로(기록 삭제·재실행·항목
         교체·실행 설정 변경·배치 단위 삭제)가 받지 않는다 -- 예전엔 Cancelled 를 먼저 보여 취소 도중 배치 기록을 지우면 남은
-        자식이 그물 밖으로 빠졌다(검증 지적). 자식이 다 끝나면 finish_cancel_if_settled 가 Cancelled 로 넘긴다."""
+        자식이 그물 밖으로 빠졌다(검증 지적). 자식이 다 끝나면 finish_cancel_if_settled 가 Cancelled 로 넘긴다.
+
+        첫 문장은 항목(seq 순) → 배치 잠금이다(2026-12-12): 재시작(resume_if_paused)과 같은 순서라 두 관리자가 취소와 재시작을 함께
+        눌러도 교착(40P01) 대신 한쪽이 CAS 를 진다. 일시중단의 늦은 기록(record_paused_child)이 쥔 항목도 여기서 기다려, 그 결과
+        (Stopped)를 아래 UPDATE 가 본다."""
         names = [f"f{i}" for i in range(len(from_states))]
         try:
             with self._db.transaction():
                 now = utc_now_iso()
+                self._lock_items_then_batch(batch_id, with_items=False)
                 self._db.execute(
-                    """UPDATE batch_items SET status = 'Cancelled', reason_code = 'cancelled_by_batch', failure_evidence = NULL,
+                    f"""UPDATE batch_items SET status = 'Cancelled', reason_code = 'cancelled_by_batch', failure_evidence = NULL,
                               updated_at = :now
-                          WHERE batch_id = :b AND status = 'Queued'""", {"now": now, "b": batch_id})
+                          WHERE batch_id = :b AND status IN {_IDLE_ITEMS}""", {"now": now, "b": batch_id})
                 moved = self._db.execute_count(
                     f"UPDATE batches SET status = 'Cancelling', updated_at = :now "
                     f"WHERE batch_id = :b AND status IN ({', '.join(':' + n for n in names)})",
@@ -981,7 +1022,7 @@ class BatchesRepository:
         return True
 
     def finish_cancel_if_settled(self, batch_id) -> bool:
-        """Cancelling → Cancelled CAS: 살아 있는(비종단) 자식 요청도, 아직 기록 안 된 항목(Queued·Materialized)도 없을 때만.
+        """Cancelling → Cancelled CAS: 살아 있는(비종단) 자식 요청도, 아직 기록 안 된 항목(Queued·Stopped·Materialized)도 없을 때만.
         취소 라우트가 끝에, 컨트롤러 그물(batch_cancel.sweep_cancelled)이 매 틱 부른다. 남은 게 있으면 False -- Cancelling 에
         머물고 그물이 마저 끝낸다."""
         return self._db.execute_count(
@@ -990,7 +1031,7 @@ class BatchesRepository:
                    AND NOT EXISTS (SELECT 1 FROM requests WHERE {batch_match('b')}
                                    AND state IN ('Pending', 'Planned', 'Running'))
                    AND NOT EXISTS (SELECT 1 FROM batch_items WHERE batch_id = :b
-                                   AND status IN ('Queued', 'Materialized'))""",
+                                   AND status IN ('Queued', 'Stopped', 'Materialized'))""",
             {"now": utc_now_iso(), "b": batch_id}) == 1
 
     def cancelling_batch_ids(self, *, before) -> "list[str]":
@@ -1001,43 +1042,212 @@ class BatchesRepository:
             {"t": before})]
 
     def touch_cancelling(self, batch_id) -> None:
-        """취소 라우트의 생존 신호(자식마다): Cancelling 배치의 updated_at 을 민다 -- 큰 배치·느린 apiserver 로 라우트가 그물
+        """취소·일시중단 라우트의 생존 신호(자식마다): Cancelling·Pausing 배치의 updated_at 을 민다 -- 큰 배치·느린 apiserver 로 라우트가 그물
         유예(batch_cancel.CANCEL_SWEEP_GRACE_SECONDS)보다 오래 걸려도 그물이 아직 라우트가 닿지 않은 자식을 겹쳐 끝내지 않게
         (검증 지적: Cancelled 항목 기록은 batches 를 건드리지 않아 유예가 begin_cancel 시각에 묶여 있었다)."""
         self._db.execute(
-            "UPDATE batches SET updated_at = :now WHERE batch_id = :b AND status = 'Cancelling'",
+            "UPDATE batches SET updated_at = :now WHERE batch_id = :b AND status IN ('Cancelling', 'Pausing')",
             {"now": utc_now_iso(), "b": batch_id})
 
     def bar_queued_if_cancelling(self, batch_id) -> int:
-        """Cancelling 배치에 경합으로 끼어든 Queued 항목을 다시 막는다(컨트롤러 그물 -- 자가 치유). 배치가 지금 Cancelling 일
-        때만(한 문장)."""
-        return self._db.execute_count(
-            """UPDATE batch_items SET status = 'Cancelled', reason_code = 'cancelled_by_batch', failure_evidence = NULL,
+        """Cancelling 배치에 경합으로 끼어든 Queued·Stopped 항목을 다시 막는다(컨트롤러 그물·취소 라우트의 마지막 -- 자가 치유). 배치가
+        지금 Cancelling 일 때만."""
+        return self._update_idle_items(
+            batch_id,
+            f"""UPDATE batch_items SET status = 'Cancelled', reason_code = 'cancelled_by_batch', failure_evidence = NULL,
                       updated_at = :now
-                  WHERE batch_id = :b AND status = 'Queued'
+                  WHERE batch_id = :b AND status IN {_IDLE_ITEMS}
                     AND EXISTS (SELECT 1 FROM batches WHERE batch_id = :b AND status = 'Cancelling')""",
-            {"now": utc_now_iso(), "b": batch_id})
+            idle=_IDLE_ITEMS)
 
-    def materialized_items(self, batch_id) -> "list[dict]":
+    def _update_idle_items(self, batch_id, sql, *, idle) -> int:
+        """남은 항목(idle 상태)을 한꺼번에 고치는 그물의 쓰기 하나. 항목 전부를 seq 순으로 잠근 뒤 고친다 -- 조건에 맞는 행을 UPDATE 가
+        고른 순서(물리 순서)로 잠그면, seq 순으로 잠그는 편집·멈춤·재실행과 엇갈려 교착(40P01)이 난다(_lock_items_then_batch). 컨트롤러가
+        매 틱 부르고 보통 0건이므로 고칠 것이 없으면 잠그지 않는다(5만 항목 FOR UPDATE 를 매 틱 하지 않는다)."""
+        if self._db.query_one(f"SELECT 1 AS x FROM batch_items WHERE batch_id = :b AND status IN {idle} LIMIT 1",
+                              {"b": batch_id}) is None:
+            return 0
+        with self._db.transaction():
+            self._lock_items_then_batch(batch_id, with_items=False)
+            return self._db.execute_count(sql, {"now": utc_now_iso(), "b": batch_id})
+
+    def unrecorded_items(self, batch_id) -> "list[dict]":
+        """자식은 끝났는데(또는 요청 행이 사라졌는데) 아직 Materialized 인 항목: (seq, request_id, state -- 요청의 종단 상태, 행이 없으면
+        None). 멈춘 배치의 컨트롤러 그물이 매 틱 부르므로 살아 있는 자식은 여기서 걸러 한 문장으로 끝낸다(5만 항목 ~20ms -- 항목마다
+        요청을 읽으면 ~3초였다)."""
+        names = [f"s{i}" for i in range(len(_TERMINAL_REQUEST_VALUES))]
         return self._db.query(
-            "SELECT seq, request_id FROM batch_items WHERE batch_id = :b AND status = 'Materialized' ORDER BY seq",
-            {"b": batch_id})
+            f"""SELECT i.seq, i.request_id, r.state FROM batch_items i LEFT JOIN requests r ON r.request_id = i.request_id
+                 WHERE i.batch_id = :b AND i.status = 'Materialized'
+                   AND (r.request_id IS NULL OR r.state IN ({', '.join(':' + n for n in names)}))
+                 ORDER BY i.seq""", {"b": batch_id, **dict(zip(names, _TERMINAL_REQUEST_VALUES))})
 
     def live_children_of_cancelled(self, *, before, limit: int = 50) -> "list[dict]":
-        """취소된 배치 밑에 아직 끝나지 않은 자식 요청(2026-10-16 -- 컨트롤러 그물). (batch_id, request_id, seq).
-        대상 배치: Cancelling 이고 before 전부터 머문 것(라우트가 끝내지 못한 취소 -- 진행 중 라우트와 겹치지 않게 유예),
-        또는 Cancelled 인데 살아 있는 자식이 남은 것(이 수정 이전 경합의 잔재). requests 의 상태 인덱스로 비종단만 훑는다.
+        """멈춘(취소·일시중단) 배치 밑에 아직 끝나지 않은 자식 요청(2026-10-16 -- 컨트롤러 그물). (batch_id, status(배치), request_id, seq).
+        대상 배치: Cancelling(일시중단이면 Pausing) 이고 before 전부터 머문 것(라우트가 끝내지 못한 취소 -- 진행 중 라우트와 겹치지 않게 유예),
+        또는 Cancelled(일시중단이면 Paused) 인데 살아 있는 자식이 남은 것(이 수정 이전 경합의 잔재). requests 의 상태 인덱스로 비종단만 훑는다.
         순서는 **무작위**다(검증 지적): commit_order 순 LIMIT 이면 종료가 계속 실패하는(웹훅 거부·변조된 ref) 자식 limit 개가
         매 틱 같은 칸을 차지해, 뒤에 취소된 다른 배치의 자식이 영영 끝나지 않았다. 대상은 취소된 배치의 비종단 자식뿐이라
         정렬 비용은 작다(정상 경로에선 0 행)."""
         return self._db.query(
-            """SELECT r.batch_id, r.request_id, i.seq
+            """SELECT r.batch_id, b.status, r.request_id, i.seq
                  FROM requests r
                  JOIN batches b ON b.batch_id = r.batch_id
                  LEFT JOIN batch_items i ON i.batch_id = r.batch_id AND i.request_id = r.request_id
                 WHERE r.state IN ('Pending', 'Planned', 'Running')
-                  AND (b.status = 'Cancelled' OR (b.status = 'Cancelling' AND b.updated_at < :t))
+                  AND (b.status IN ('Cancelled', 'Paused')
+                       OR (b.status IN ('Cancelling', 'Pausing') AND b.updated_at < :t))
                 ORDER BY RANDOM() LIMIT :n""", {"t": before, "n": limit})
+
+    # --- 일시중단·재시작(2026-12-12 -- batch_cancel 모듈 docstring 「일시중단」) ------------------------------------------------
+
+    def begin_pause(self, batch_id, *, actor) -> bool:
+        """일시중단의 시작: 굴러가는 배치(DRIVEN_STATES) → Pausing + 감사 행(batch/pause), 한 트랜잭션. False = 그 사이 상태가 바뀌었다(아무것도
+        쓰지 않았다). Queued 항목은 건드리지 않는다 -- 굴리지 않는 상태라 자식이 생기지 않는다(만드는 중이던 틱은 still_active_locked 가
+        막는다). 자식을 끄는 것은 이 커밋 **뒤** 라우트·그물의 일이다(batch_cancel.stop_children)."""
+        with self._db.transaction():
+            batch, _ = self._lock_items_then_batch(batch_id, with_items=False)
+            if batch is None or batch["status"] not in DRIVEN_STATES:
+                return False
+            now = utc_now_iso()
+            self._db.execute("UPDATE batches SET status = 'Pausing', updated_at = :now WHERE batch_id = :b",
+                             {"now": now, "b": batch_id})
+            self._audit_pause(batch_id, "pause", actor=actor, before={"status": batch["status"]},
+                              after={"status": "Pausing"}, now=now)
+        return True
+
+    def _audit_pause(self, batch_id, operation, *, actor, before, after, now) -> None:
+        self._db.execute(
+            """INSERT INTO audit_log (mutation_class, operation, target_key, actor, before_state, after_state, at)
+               VALUES ('batch', :op, :key, :actor, :b, :a, :at)""",
+            {"op": operation, "key": batch_id, "actor": actor, "b": dump_json(before), "a": dump_json(after), "at": now})
+
+    def last_pause(self, batch_id) -> "dict | None":
+        """마지막 일시중단을 누가 언제 했나(배치 상세의 배너) -- 감사 행이 근거다. 없으면 None."""
+        row = self._db.query_one(
+            """SELECT actor, at FROM audit_log WHERE mutation_class = 'batch' AND target_key = :b AND operation = 'pause'
+                ORDER BY id DESC LIMIT 1""", {"b": batch_id})
+        return None if row is None else {"by": row["actor"], "at": row["at"]}
+
+    def record_paused_child(self, batch_id, seq, request_id) -> "str | None":
+        """일시중단이 끈 자식을 항목에 기록한다. 바꾼 뒤의 항목 상태, 또는 None(항목이 더는 그 자식을 가리키지 않는다 -- 아무것도 쓰지
+        않았다). 판정은 배치의 **지금** 상태다(끄는 동안 취소될 수 있다):
+          Pausing·Paused                    Stopped(request_id 유지 -- 화면이 끈 작업으로 잇는다, 집계 없음)
+          Previewing·PreviewReady·Running   Queued(늦은 기록 -- 배치가 이미 다시 굴러간다. 멈춘 채 두면 아무도 집지 않는다)
+          그 밖(취소 중·종단·삭제 중·행 없음)   Cancelled
+        항목 행 → 배치 행을 잠가 읽은 뒤 쓴다: 한 UPDATE 의 부분 질의로 상태를 읽으면 문장 시작 스냅숏이라, 겹친 취소가 먼저 커밋돼도
+        Stopped 로 써서 취소 중인 배치가 끝나지 못한다."""
+        pg = self._db.dialect == "postgresql"
+        with self._db.transaction():
+            item = self._db.query_one(
+                f"""SELECT status, request_id FROM batch_items
+                     WHERE batch_id = :b AND seq = :s{' FOR UPDATE' if pg else ''}""", {"b": batch_id, "s": seq})
+            if item is None or item["status"] != "Materialized" or item["request_id"] != request_id:
+                return None
+            batch = self._db.query_one(
+                f"SELECT status FROM batches WHERE batch_id = :b{' FOR SHARE' if pg else ''}", {"b": batch_id})
+            status = None if batch is None else batch["status"]
+            if status in PAUSE_STATES:
+                fields = {"status": "Stopped", "reason_code": "stopped_by_batch_pause"}
+            elif status in DRIVEN_STATES:
+                fields = {"status": "Queued", "request_id": None, "reason_code": None}
+            else:
+                fields = {"status": "Cancelled", "reason_code": "cancelled_by_batch"}
+            self._touch_item(batch_id, seq, failure_evidence=None, **fields)
+        if fields["status"] == "Queued":
+            self.reopen_if_queued(batch_id)               # 확인 대기는 Queued 를 집지 않는다(PreviewReady 일 때만 바뀐다)
+        return fields["status"]
+
+    def requeue_paused_item(self, batch_id, seq, request_id) -> bool:
+        """자식 요청 행이 사라진 Materialized 항목(컨트롤러 그물, Pausing·Paused 배치) → Queued. 이을 작업이 없으니 Stopped 가 아니고,
+        재시작하면 새로 만든다."""
+        same = "request_id IS NULL" if request_id is None else "request_id = :rid"
+        params = {"now": utc_now_iso(), "b": batch_id, "s": seq}
+        if request_id is not None:
+            params["rid"] = request_id
+        return self._db.execute_count(
+            f"""UPDATE batch_items SET status = 'Queued', request_id = NULL, reason_code = NULL, failure_evidence = NULL,
+                       updated_at = :now
+                 WHERE batch_id = :b AND seq = :s AND status = 'Materialized' AND {same}""", params) == 1
+
+    def requeue_stopped_items(self, batch_id) -> int:
+        """굴러가는 배치에 남은 Stopped 항목 → Queued(orchestrator._drive 의 자가 치유). 정상 경로에선 0 이다 -- 재시작이 모두 되돌린다.
+        재확인이 없는 옛 컨트롤러가 겹쳐 돈 배포 순간의 잔재처럼 하나라도 남으면 배치가 영영 끝나지 않는다. 확인 대기면 미리보기로
+        돌린다(되돌린 항목이 본 적 없는 채 확인에 묻히지 않게)."""
+        n = self._update_idle_items(
+            batch_id,
+            """UPDATE batch_items SET status = 'Queued', request_id = NULL, reason_code = NULL, failure_evidence = NULL,
+                      updated_at = :now
+                WHERE batch_id = :b AND status = 'Stopped'
+                  AND EXISTS (SELECT 1 FROM batches WHERE batch_id = :b AND status IN ('Previewing', 'PreviewReady', 'Running'))""",
+            idle="('Stopped')")
+        if n:
+            self.reopen_if_queued(batch_id)
+        return n
+
+    def pause_rows_to_settle(self) -> "list[dict]":
+        """컨트롤러 그물이 볼 중단 배치: 끄는 중(Pausing) 전부와, 꺼졌는데 기록 안 된 항목(Materialized)이 남은 Paused."""
+        return self._db.query(
+            """SELECT batch_id, status, updated_at FROM batches b
+                WHERE status = 'Pausing'
+                   OR (status = 'Paused' AND EXISTS (SELECT 1 FROM batch_items i
+                                                      WHERE i.batch_id = b.batch_id AND i.status = 'Materialized'))
+                ORDER BY updated_at""")
+
+    def pause_settled(self, batch_id) -> bool:
+        """끌 것이 DB 에 남지 않았나: 살아 있는(비종단) 자식 요청도 Materialized 항목도 없다."""
+        return self._db.query_one(
+            f"""SELECT 1 AS x FROM batches WHERE batch_id = :b
+                  AND NOT EXISTS (SELECT 1 FROM requests WHERE {batch_match('b')}
+                                  AND state IN ('Pending', 'Planned', 'Running'))
+                  AND NOT EXISTS (SELECT 1 FROM batch_items WHERE batch_id = :b AND status = 'Materialized')""",
+            {"b": batch_id}) is not None
+
+    def stopped_job_ids(self, batch_id) -> "list[str]":
+        """일시중단이 끈 잡 id -- 그 파드가 사라졌는지 볼 대상(batch_cancel.leftovers). 항목이 아니라 잡의 사유로 찾는다: 멈춘 항목을 고치면
+        request_id 가 비고 지우면 행이 없어, 항목으로 이으면 그 잡을 놓친다."""
+        return [r["job_id"] for r in self._db.query(
+            f"""SELECT job_id FROM data_jobs WHERE state = 'Cancelled' AND reason_code = 'stopped_by_batch_pause'
+                   AND request_id IN (SELECT request_id FROM requests WHERE {batch_match('b')})""", {"b": batch_id})]
+
+    def finish_pause_if_settled(self, batch_id) -> "str | None":
+        """Pausing → Paused, 또는 남은 항목이 모두 종단이면 Completed(중단 직전에 마지막 자식이 끝났다 -- 재시작할 것이 없다). 끌 것이 남았거나
+        (pause_settled) Pausing 이 아니면 None. 항목 → 배치를 잠근 **뒤** 다시 읽어 정한다. 파드가 사라졌는지는 호출자(finish_pause)가 이
+        트랜잭션 밖에서 먼저 봤다(k8s 왕복 동안 행을 쥐지 않는다)."""
+        with self._db.transaction():
+            batch, _ = self._lock_items_then_batch(batch_id, with_items=False)
+            if batch is None or batch["status"] != PAUSING or not self.pause_settled(batch_id):
+                return None
+            if self.complete_if_all_terminal(batch_id, from_status=PAUSING):
+                return "Completed"
+            self._db.execute("UPDATE batches SET status = 'Paused', updated_at = :now WHERE batch_id = :b",
+                             {"now": utc_now_iso(), "b": batch_id})
+        return "Paused"
+
+    def resume_if_paused(self, batch_id, *, actor) -> "dict | str | None":
+        """재시작(:resume) 한 트랜잭션: Paused 배치의 Stopped 항목을 모두 Queued 로 되돌리고(옛 자식과의 연결을 끊는다 -- 새 자식이 처음부터
+        돈다) 배치를 다시 굴린다 -- 확인 게이트 연산(domain.confirm_gated)은 Previewing(미리보기부터 다시, 확인·자동 확인·생략 규칙
+        그대로), scan 은 Running. 새 회차가 아니다(끝난 항목은 그대로 두고 이어서 돈다 -- batch_rounds 를 쓰지 않는다). 감사 batch/resume.
+        반환 {"status", "requeued"} | PAUSING(꺼진 줄 알았는데 자식이 살아 있다 -- 그물이 끝낼 때까지 받지 않는다) | None(Paused 가 아니다)."""
+        with self._db.transaction():
+            batch, _ = self._lock_items_then_batch(batch_id, with_items=False)
+            if batch is None or batch["status"] != "Paused":
+                return None
+            if not self.pause_settled(batch_id):
+                return PAUSING
+            to_status = "Previewing" if confirm_gated(batch["operation"]) else "Running"
+            now = utc_now_iso()
+            n = self._db.execute_count(
+                """UPDATE batch_items SET status = 'Queued', request_id = NULL, reason_code = NULL, failure_evidence = NULL,
+                          updated_at = :now
+                      WHERE batch_id = :b AND status = 'Stopped'""", {"now": now, "b": batch_id})
+            self._db.execute("UPDATE batches SET status = :s, updated_at = :now WHERE batch_id = :b",
+                             {"s": to_status, "now": now, "b": batch_id})
+            self._audit_pause(batch_id, "resume", actor=actor, before={"status": "Paused"},
+                              after={"status": to_status, "requeued": n, "operation": batch["operation"],
+                                     "auto_confirm_by": batch["auto_confirm_by"],
+                                     "skip_preview_by": batch["skip_preview_by"]}, now=now)
+        return {"status": to_status, "requeued": n}
 
     def reject_queued_item(self, batch_id, seq, *, reason_code, expected_payload) -> bool:
         """자식을 만들기 전에 거부된 항목(orchestrator _materialize 의 재검증 실패) -> Rejected + 실패 1.
@@ -1519,6 +1729,8 @@ class BatchesRepository:
         요청만 보면 배치의 자식 묶음 사이(한 묶음이 끝나고 다음 묶음이 아직 안 생긴 틈 -- 스토리지를 껐다 켜서 일부러 만들 수도
         있다)와 회차 발사 직후 첫 자식 전에는 「쓰는 요청 없음」이라, 남은 항목이 바뀐 경로에서 root 로 돌았다(2026-11-16 리뷰 --
         자동 확인 배치면 사람 없이 끝까지). 깨진 payload(DB 변조)는 건너뛴다(가드가 500 이 되지 않게).
+        일시중단(Pausing·Paused, 2026-12-12)은 활성이다: 살아 있는 요청은 없지만 재시작하면 같은 상대 경로를 다시 돈다 -- 그래서 재시작은
+        스토리지를 다시 잠그지 않는다(중단 전후 내내 비종단이라 이 가드가 경로 변경을 막는다. 종단에서 되살리는 회차와 다르다).
         삭제 중(Deleting -- 백그라운드 배치 단위 삭제의 묘비, 2026-11-19)은 **활성이 아니다**: 되살리는 모든 길이 종단 상태 CAS 에
         막혀 그 항목은 다시 돌지 않고, 청크 삭제는 스토리지 경로를 읽지 않는다. 활성으로 세면 큰 배치를 지우는 동안(유지보수·drain
         중엔 루프가 쉰다, 막힌 자식이면 백오프가 길어진다) 그 스토리지의 경로 변경·삭제·재등록이 근거 없이 막혔다(이식 리뷰)."""
@@ -1605,14 +1817,15 @@ class BatchesRepository:
         무접촉의 정의고, updated_at 만 튀는 것도 거짓 변경 기록이다.
         묘비(Deleting, 2026-11-19)가 선 배치면 아무것도 쓰지 않고 DELETING 을 돌려준다(라우트 409 batch_deleting) -- 라우트가
         Completed 를 읽은 뒤 묘비가 서면 항목만 Queued·request_id NULL 로 바뀌고 카운터가 흔들린 채 마무리 감사에 남았다(이식 리뷰).
-        항목 → 배치 잠금(다른 쓰기와 같은 순서) 뒤에 판정한다.
+        항목 → 배치 잠금(다른 쓰기와 같은 순서) 뒤에 판정한다. 일시중단(Pausing·Paused, 2026-12-13)이 먼저 들어왔어도 같다 -- 그 상태
+        글자를 돌려준다(라우트 409 batch_pausing·batch_paused): 쓰면 「재실행」을 눌렀는데 아무것도 돌지 않는 배치가 된다.
         queued_audit_actor(2026-12-09 ssc 이식): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via rerun --
         되돌린 것이 있을 때만, 잠근 배치 행으로)."""
         done = []
         with self._db.transaction():
             batch, _ = self._lock_items_then_batch(batch_id, with_items=False)
-            if batch is not None and batch["status"] == DELETING:
-                return DELETING
+            if batch is not None and batch["status"] in (DELETING, *PAUSE_STATES):
+                return batch["status"]
             for seq in seqs:
                 n = self._db.execute_count(
                     # IN 목록 = batch_orchestrator._ITEM_TERMINAL 과 같은 집합
@@ -1630,16 +1843,16 @@ class BatchesRepository:
         return done
 
     def reset_failed_items(self, batch_id, *, queued_audit_actor=None) -> "int | str":
-        # 묘비(Deleting) 원자 가드 -- reset_items_to_queued 와 같은 이유·같은 sentinel(라우트 409 batch_deleting).
+        # 묘비(Deleting)·일시중단(Pausing·Paused) 원자 가드 -- reset_items_to_queued 와 같은 이유·같은 sentinel.
         # queued_audit_actor(2026-12-09 ssc 이식): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via
         # rerun_failed -- _audit_skip_preview_queued, 잠근 배치 행으로).
         with self._db.transaction():
             batch, _ = self._lock_items_then_batch(batch_id, with_items=False)
-            if batch is not None and batch["status"] == DELETING:
-                return DELETING
+            if batch is not None and batch["status"] in (DELETING, *PAUSE_STATES):
+                return batch["status"]
             rows = self._db.query(
-                "SELECT seq FROM batch_items WHERE batch_id = :b AND (status = 'Failed' OR status = 'Rejected')",
-                {"b": batch_id})
+                """SELECT seq FROM batch_items WHERE batch_id = :b AND (status = 'Failed' OR status = 'Rejected')
+                    ORDER BY seq""", {"b": batch_id})
             for r in rows:
                 self.reset_item_to_queued(batch_id, r["seq"])
             if rows:

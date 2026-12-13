@@ -109,13 +109,20 @@ class K8sClient(Protocol):
     # (purge_runner)가 「아직 남은 객체」에 Terminating 도 세려고 쓴다. "reason"(2026-12-09) = 파드
     # status.reason(없으면 None) -- 끝난 vcjob 의 시한 초과 판정(VolcanoExecutionAdapter.
     # _task_pod_deadline_exceeded)이 kubelet 의 DeadlineExceeded 를 본다.
-    def list_pod_briefs(self, namespace: str, label_selector: str) -> list: ...
+    def list_pod_briefs(self, namespace: str, label_selector: str, field_selector: "str | None" = None) -> list: ...
     # 요청 삭제 정리(2026-10-08, purge_runner.sweep): 라벨로 vcjob 을 찾는다 --
     # [{"name", "deleting", "uid"}]. phase_refs 에 없는 vcjob(제출 직후 크래시)도 회수해야 한다.
     # uid 는 launcher 파드의 ownerReference 와 대조해 「이 잡의 vcjob 의 launcher」를 전체
     # job_id 로 확인하는 데 쓴다(이름은 job_id[:12] 만 담는다 -- 2026-10-09 검증 지적).
     def list_vcjob_briefs(self, namespace: str, label_selector: str) -> list: ...
 
+
+# vcjob 의 끝난 상태(status.state.phase) -- 파드를 더 만들지 않는다. 그 밖(Pending·Running·Restarting·모름)은 살아 있는 것이다.
+_VCJOB_FINISHED = ("Completed", "Failed", "Terminated", "Aborted")
+
+_POD_UNFINISHED = "status.phase!=Succeeded,status.phase!=Failed"
+# vcjob 목록의 쪽 크기 -- 끝난 vcjob 은 TTL(기본 24시간) 동안 남고 하나가 ~10KB 다. 한 번에 받으면 1만 5천 개에서 호출 하나가 파드 상한(1Gi)에 닿는다.
+_VCJOB_PAGE = 500
 
 _CONTROL_PLANE_LABELS = ("node-role.kubernetes.io/control-plane",
                          "node-role.kubernetes.io/master")
@@ -226,6 +233,68 @@ class VolcanoExecutionAdapter:
         return build_preflight_pod(
             spec, job_image=self._job_image_fn(), namespace=self._namespace,
             volumes=self._volumes(spec, role=role), node=node, role=role)
+
+    def unrecorded_refs(self, job_id, recorded) -> list:
+        """이 잡(라벨 dms.io/job-id = **전체** id)의 살아 있는 객체 중 recorded(phase_refs 값들)에 없는 것의 ref(dms-k8s 이식 --
+        일시중단이 끈 잡을 다시 지울 때만 쓴다, batch_cancel.reterminate_jobs).
+
+        create 뒤 ref 기록이 끊긴 객체(중단과 겹친 제출)는 phase_refs 에 없어 terminate 로 닿지 않는데 jobs_still_in_cluster 는
+        「남았다」고 세므로, 이것이 없으면 배치가 그 작업이 스스로 끝날 때까지 Pausing 에 머문다. vcjob 은 라벨로, 파드는 preflight
+        파드만(라벨 dms.io/phase 가 있는 것 -- vcjob 의 launcher·worker 는 phase 라벨이 없고 vcjob 을 지우면 함께 간다). 삭제 중인
+        것은 뺀다. dms-k8s 의 제출 채택(B3 _create_or_adopt)·stepper 회수는 ssc 에 없다.
+        job_id 가 라벨 값 문법이 아니면 아무것도 고르지 않는다(DB 신뢰 경계 -- 셀렉터가 넓어지지 않게)."""
+        if not isinstance(job_id, str) or not _LABEL_VALUE_RE.fullmatch(job_id):
+            return []
+        pods, vcjobs = set(), set()
+        for ref in recorded or ():
+            prefix, _, rest = str(ref or "").partition("/")
+            if prefix in ("pod", "pods"):
+                pods.update(rest.split(","))
+            elif prefix == "vcjob":
+                vcjobs.add(rest)
+        sel = f"dms.io/job-id={job_id}"
+        out = []
+        for v in self._k8s.list_vcjob_briefs(self._namespace, sel):
+            n = v.get("name")
+            if isinstance(n, str) and n and n not in vcjobs and v.get("deleting") is not True:
+                out.append(f"vcjob/{n}")
+        for p in self._k8s.list_pod_briefs(self._namespace, f"{sel},dms.io/phase"):
+            n = p.get("name")
+            if isinstance(n, str) and n and n not in pods and p.get("deleting") is not True:
+                out.append(f"pod/{n}")
+        return out
+
+    def jobs_still_in_cluster(self, job_ids) -> "set[str]":
+        """이 잡들 가운데 클러스터에서 **아직 돌고 있거나 앞으로 돌 수 있는** 것(2026-12-12 배치 일시중단 -- batch_cancel.finish_pause).
+        - 끝나지 않은 파드. 삭제 중(Terminating)도 남은 것이다: 종료 유예 동안 도구는 목적지에 계속 쓸 수 있다. 끝난 파드(Succeeded·Failed)는
+          세지 않는다 -- 앞 단계의 preflight 파드는 pod-gc 까지 남는다.
+        - 지워지지 않았고 끝나지도 않은 vcjob: 큐에서 기다리면 파드가 아직 없다 -- 파드만 보면 삭제가 실패한 vcjob 이 「없음」으로 보이고
+          나중에 떠서 돈다.
+        조회는 배치 크기와 무관하게 세 번이다: Volcano 의 task 파드(라벨 volcano.sh/job-name), preflight 파드(라벨 dms.io/phase), vcjob.
+        worker·preflight·vcjob 은 dms.io/job-id(전체 id)로, dms 라벨이 없는 launcher 는 vcjob 이름 끝의 job_id[:12] 로 가른다 -- 앞 12자가
+        같은 다른 잡을 세면 조금 더 기다릴 뿐이다(호출자가 지우는 것은 그 잡의 ref·전체 id 라벨뿐이다). 조회 실패는 올린다(모름)."""
+        wanted = {j for j in job_ids if isinstance(j, str) and j}
+        if not wanted:
+            return set()
+        by_prefix = {}
+        for j in wanted:
+            by_prefix.setdefault(j[:12], set()).add(j)
+        live = set()
+        for selector in ("volcano.sh/job-name", "dms.io/job-id,dms.io/phase"):
+            # 끝난 파드는 apiserver 가 거른다 -- 하루치(pod-gc·vcjob TTL 24h)가 쌓여 큰 배치 뒤엔 수천 개라, 받아서 버리면 호출마다 몇 초다.
+            for p in self._k8s.list_pod_briefs(self._namespace, selector, field_selector=_POD_UNFINISHED):
+                if p.get("phase") in ("Succeeded", "Failed"):
+                    continue
+                labels = p.get("labels") or {}
+                jid = labels.get("dms.io/job-id")
+                if jid is not None:
+                    live.update({jid} & wanted)
+                else:
+                    live |= by_prefix.get(str(labels.get("volcano.sh/job-name") or "")[-12:], set())
+        for v in self._k8s.list_vcjob_briefs(self._namespace, "dms.io/job-id"):
+            if v.get("deleting") is not True and v.get("phase") not in _VCJOB_FINISHED:
+                live.update({(v.get("labels") or {}).get("dms.io/job-id")} & wanted)
+        return live
 
     def submit(self, spec) -> str:
         try:
@@ -580,10 +649,11 @@ class KubernetesClient:  # pragma: no cover - 실증 대상
         nodes = self._core.list_node(_request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS)
         return node_addresses_from(nodes.to_dict())
 
-    def list_pod_briefs(self, namespace, label_selector):
+    def list_pod_briefs(self, namespace, label_selector, field_selector=None):
         self._ensure()
+        extra = {} if field_selector is None else {"field_selector": field_selector}
         pods = self._core.list_namespaced_pod(
-            namespace, label_selector=label_selector,
+            namespace, label_selector=label_selector, **extra,
             _request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS)
         briefs = []
         for pod in pods.items:
@@ -600,6 +670,8 @@ class KubernetesClient:  # pragma: no cover - 실증 대상
             reason = ",".join(reasons) or None   # 단일 컨테이너면 이전과 같은 문자열
             briefs.append({
                 "name": pod.metadata.name,
+                # 라벨(2026-12-12) -- 라벨 **존재**로 고른 목록에서 어느 잡의 파드인지 가른다(jobs_still_in_cluster).
+                "labels": dict(pod.metadata.labels or {}),
                 "node": pod.spec.node_name,
                 "images": {c.name: c.image for c in pod.spec.containers},
                 "phase": pod.status.phase or "",
@@ -617,21 +689,31 @@ class KubernetesClient:  # pragma: no cover - 실증 대상
         return briefs
 
     def list_vcjob_briefs(self, namespace, label_selector):
-        """라벨로 Volcano Job 을 나열한다 -- [{"name", "deleting", "uid"}](요청 삭제 정리, purge_runner.sweep). custom
+        """라벨로 Volcano Job 을 나열한다 -- [{"name", "deleting", "uid", "labels", "phase"}](요청 삭제 정리, purge_runner.sweep). custom
         objects API 는 원시 JSON(camelCase)이라 deletionTimestamp 를 그대로 본다. 404(CRD 부재)는 빈 목록이 아니라
-        예외다 -- 「vcjob 없음」으로 접으면 Volcano 가 빠진 클러스터에서 정리가 남은 객체를 못 본 채 파일로 넘어간다."""
+        예외다 -- 「vcjob 없음」으로 접으면 Volcano 가 빠진 클러스터에서 정리가 남은 객체를 못 본 채 파일로 넘어간다.
+
+        쪽(_VCJOB_PAGE)마다 요약만 남기고 본문을 버린다(2026-12-12). 쪽 하나라도 실패하면(continue 만료 410 포함) 예외다 -- 일부만 본
+        목록을 전부로 돌려주면 남은 작업을 「없음」으로 읽는다."""
         self._ensure()
-        resp = self._custom.list_namespaced_custom_object(
-            self._VC["group"], self._VC["version"], namespace, self._VC["plural"],
-            label_selector=label_selector,
-            _request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS)
-        out = []
-        for item in (resp or {}).get("items") or []:
-            meta = item.get("metadata") or {}
-            out.append({"name": meta.get("name"),
-                        "deleting": meta.get("deletionTimestamp") is not None,
-                        "uid": meta.get("uid")})
-        return out
+        out, page = [], {}
+        while True:
+            resp = self._custom.list_namespaced_custom_object(
+                self._VC["group"], self._VC["version"], namespace, self._VC["plural"],
+                label_selector=label_selector, limit=_VCJOB_PAGE, **page,
+                _request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS) or {}
+            for item in resp.get("items") or []:
+                meta = item.get("metadata") or {}
+                out.append({"name": meta.get("name"),
+                            "deleting": meta.get("deletionTimestamp") is not None,
+                            "uid": meta.get("uid"),
+                            # 어느 잡의 vcjob 인가·끝났나(2026-12-12 -- jobs_still_in_cluster). 상태가 없으면 None(아직 시작 전)이다.
+                            "labels": dict(meta.get("labels") or {}),
+                            "phase": ((item.get("status") or {}).get("state") or {}).get("phase")})
+            token = (resp.get("metadata") or {}).get("continue")
+            if not token:
+                return out
+            page = {"_continue": token}
 
     # 슬라이스 17(큐 가시성): scheduling.volcano.sh 는 잡 제출용 _VC(batch.volcano.sh)
     # 와 다른 그룹이다. queues 는 cluster-scoped, podgroups 는 namespaced.

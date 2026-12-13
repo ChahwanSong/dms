@@ -14,6 +14,7 @@ P(){ printf '  [PASS] %s\n' "$1"; p=$((p+1)); }
 F(){ printf '  [FAIL] %s\n' "$1"; f=$((f+1)); }
 I(){ printf '  [INFO] %s\n' "$1"; }
 H(){ printf '\n== %s ==\n' "$1"; }
+ACCEPT='application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
 
 H "1. 마이그레이션 / 워크로드"
 mig=$(kubectl -n "$NS" get job dms-migrate -o jsonpath='{.status.succeeded}' 2>/dev/null || echo 0)
@@ -36,6 +37,20 @@ drift=0
 for kind_name in "deploy/dms-api" "deploy/dms-controller" "daemonset/dms-agent"; do
   img=$(kubectl -n "$NS" get "$kind_name" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || echo "?")
   I "$kind_name → $img"
+  # 포탈 릴리스가 digest 로 고정한 이미지(<reg>/<repo>:<tag>@sha256:…, 2026-12-12): 같은 태그를 다시 빌드한 뒤 레지스트리 GC 를 하면 고정한 옛
+  # digest 가 사라질 수 있다 -- 새 노드·재스케줄이 pull 하지 못한다. 「없다」는 v2 레지스트리 자신의 404 뿐이고, 못 물어봤으면 모름(INFO)이다.
+  case "$img" in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/:@-]*) ;;       # 이미지 참조 문법 밖 -- URL 에 넣지 않는다
+    */*:*@sha256:*)
+      d=${img#*@}; r=${img%%@*}; h=${r%%/*}; t=${r##*/}; r=${r#*/}; r=${r%:*}
+      st=$(curl --noproxy '*' -s -m5 -I -w 'http_code: %{http_code}\n' -H "Accept: $ACCEPT" "http://$h/v2/$r/manifests/$d" 2>/dev/null | tr -d '\r' \
+        | awk 'tolower($1) == "docker-distribution-api-version:" { v = 1 } $1 == "http_code:" { c = $2 } END { print (c == "" ? "000" : c) "/" (v ? 1 : 0) }')
+      case "$st" in
+        200/*) P "레지스트리에 고정 digest 있음 -- $t@$(printf '%.19s' "$d")…" ;;
+        404/1) F "라이브 $t 가 고정한 digest $(printf '%.19s' "$d")… 가 레지스트리에 없다 -- 새 노드·재스케줄이 pull 하지 못한다: 포탈 관리 → 릴리스에서 같은 태그를 재배포" ;;
+        *) I "라이브 $t 가 고정한 digest 가 레지스트리에 있는지 모른다(HTTP ${st%/*} -- $h 에 평문 HTTP 로 닿는 호스트에서 다시)" ;;
+      esac ;;
+  esac
 done
 
 H "3. 포탈 (HTTPS · readyz 는 DB 까지 확인)"

@@ -453,3 +453,41 @@ def test_k8s_client_recheck_after_lock_wait_skips_reinit(monkeypatch):
     c._ensure()
     assert state["load_calls"] == 0          # 재초기화 없음 -- 안쪽 검사가 이빨
     assert (c._core, c._custom, c._apps) == ("core", "custom", "apps")
+
+
+# --- 일시중단이 끈 잡의 남은 객체(2026-12-12, dms-k8s 이식) ---------------------------------------------------------------
+
+class _LabelK8s:
+    """라벨 셀렉터(k=v · 존재)로 걸러 주는 최소 가짜. objs: {("vcjob"|"pod", 이름): (라벨, 삭제 중)}."""
+
+    def __init__(self, objs):
+        self.objs, self.lists = objs, []
+
+    def _pick(self, kind, selector):
+        self.lists.append((kind, selector))
+        terms = [t.partition("=") for t in selector.split(",")]
+        return [{"name": n, "deleting": deleting, "labels": labels} for (k, n), (labels, deleting) in self.objs.items()
+                if k == kind and all(key in labels and (not eq or labels[key] == val) for key, eq, val in terms)]
+
+    def list_vcjob_briefs(self, namespace, selector):
+        return self._pick("vcjob", selector)
+
+    def list_pod_briefs(self, namespace, selector, field_selector=None):
+        return self._pick("pod", selector)
+
+
+def test_unrecorded_refs_selects_only_this_jobs_untracked_vcjobs_and_preflight_pods():
+    job, other = "0123456789ab" + "c" * 20, "0123456789ab" + "d" * 20              # 앞 12자가 같은 다른 잡
+    pre, exe = {"dms.io/job-id": job, "dms.io/phase": "preflight"}, {"dms.io/job-id": job, "dms.io/phase": "execution"}
+    k8s = _LabelK8s({("pod", "pre"): (pre, False), ("vcjob", "exe"): (exe, False),
+                     ("pod", "w-0"): ({"dms.io/job-id": job, "dms.io/task": "worker"}, False),   # vcjob 을 지우면 함께 간다
+                     ("vcjob", "o"): (dict(exe, **{"dms.io/job-id": other}), False),
+                     ("pod", "o"): (dict(pre, **{"dms.io/job-id": other}), False)})
+    a = _adapter(k8s)
+    assert sorted(a.unrecorded_refs(job, [])) == ["pod/pre", "vcjob/exe"]
+    assert a.unrecorded_refs(job, ["pod/pre"]) == ["vcjob/exe"]
+    assert a.unrecorded_refs(job, ["pods/pre,b", "vcjob/exe"]) == []
+    k8s.objs[("vcjob", "exe")] = (exe, True)
+    assert a.unrecorded_refs(job, ["pod/pre"]) == []                              # 이미 지워지는 중
+    k8s.lists.clear()
+    assert a.unrecorded_refs("x,dms.io/phase", []) == [] and k8s.lists == []      # 셀렉터를 넓히는 id 는 묻지도 않는다

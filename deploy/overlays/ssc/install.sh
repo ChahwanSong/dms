@@ -31,7 +31,8 @@ VALS="${VALUES_ENV:-$HERE/values.env}"
 #     비어 포탈 레지스트리/릴리스 화면이 오류를 보였다) ---
 # 이 호스트의 podman/docker 에 있는 4종(dms·dms-agent·dms-mpifileutils·buildah)을
 # values.env 의 REGISTRY/태그로 push 한다. **실패는 WARN 이고 설치는 계속된다**:
-# 파드 구동은 노드에 반입(import)된 이미지로도 되므로(IfNotPresent) push 실패가
+# 파드 구동은 노드에 반입(import)된 이미지로도 되므로(IfNotPresent -- 포탈로 릴리스하기 전까지만: 그 뒤로는 <태그>@sha256 참조라 모든
+# 노드가 레지스트리에서 pull 할 수 있어야 한다, 2026-12-12) push 실패가
 # 파드를 막지 않는다 -- 대신 포탈의 레지스트리/릴리스 화면과 포탈 빌드(FROM 이
 # 레지스트리를 pull)는 push 가 있어야 정상이다. 로컬에 이미지가 없으면(반입만 한
 # 경우) 그것도 WARN 으로 알리고 건너뛴다.
@@ -136,11 +137,16 @@ if kubectl kustomize "$DIR" 2>/dev/null | grep -Eq '^kind:[[:space:]]*(IPAddress
   die "렌더 산출물에 MetalLB 리소스가 남음 — kustomization 의 \$patch: delete 확인"
 fi
 ok "MetalLB 리소스 없음(엣지 모드 렌더 정상)"
+# 포탈 릴리스의 digest 고정 유지(2026-12-12, prod 설치기와 같은 단계): 렌더는 태그만 안다 -- 라이브가 같은 태그의 digest 로 고정돼 있으면
+# 그 digest 를 얹은 래퍼로 적용한다. 고정이 없으면 렌더 그대로다. ALLOW_UNPIN=1 이면 일부러 푼다(overlays/pin-images.sh).
+DIR=$(sh "$HERE/../pin-images.sh" "$DIR") || die "digest 고정을 확인하지 못했다(위 [pin] 사유)"
+ok "적용 대상: $DIR"
 
 if [ "$DRY" = 1 ]; then
   step "3. DRY-RUN (서버측 검증 — 변경 없음)"
   kubectl apply -k "$DIR" --dry-run=server >/dev/null \
-    && ok "서버측 apply 검증 통과" || die "서버측 검증 실패"
+    && ok "서버측 apply 검증 통과" \
+    || die "서버측 검증 실패 -- 오류가 dms-migrate Job 의 「field is immutable」 하나면 정상이다(끝난 Job 이 남아 있고 이미지가 달라졌다): 본 설치는 Job 을 먼저 지운다. 이것 때문에 ALLOW_UNPIN=1 을 쓰지 마라"
   printf '\nDRY-RUN 통과 — 실제 설치는 --dry-run 없이 재실행.\n'
   exit 0
 fi
@@ -149,7 +155,7 @@ fi
 # 다시 돌리면 라이브 이미지가 옛 태그로 되돌아간다 -- 렌더 이미지 != 라이브면 거부한다.
 # 의도한 이미지 변경(업그레이드)은 ALLOW_IMAGE_CHANGE=1 sh install.sh 로 명시한다.
 step "2b. 이미지 변경 가드 (렌더 이미지 == 라이브가 아니면 거부; ALLOW_IMAGE_CHANGE=1 로 허용)"
-sh "$HERE/../guard-images.sh" "$DIR" || die "가드 거부 -- values.env 의 DMS_TAG/DMS_AGENT_TAG 를 라이브에 맞추거나 ALLOW_IMAGE_CHANGE=1 로 재실행"
+sh "$HERE/../guard-images.sh" "$DIR" || die "가드 거부(위 [guard] 사유) -- 태그가 다르면 values.env 의 DMS_TAG/DMS_AGENT_TAG 를 라이브(또는 live)에 맞추거나 ALLOW_IMAGE_CHANGE=1 로, digest 만 다르면(방금 포탈이 다시 릴리스했다) 그대로 재실행"
 
 step "3. 적용 (kubectl apply -k)"
 kubectl -n "$NS" delete job dms-migrate --ignore-not-found >/dev/null 2>&1 || true

@@ -104,7 +104,7 @@ test("분해 표: 성공·실패·거부·취소·만료 열 -- 옛 서버(거�
   const toolRow = within(screen.getByText("도구별").closest("div")!).getByText("nsync").closest("tr")!;
   expect([...toolRow.querySelectorAll("td")].map((td) => td.textContent)).toEqual(["nsync", "5", "1", "2", "—", "—"]);
   // 열의 뜻은 구획 캡션이 말한다(대시보드 KPI 「실패(24h)」와 같은 Failed·TimedOut)
-  expect(screen.getByText(/실패 = Failed·TimedOut, 거부 = Rejected, 취소·만료 = Cancelled·PreviewExpired/)).toBeInTheDocument();
+  expect(screen.getByText(/실패 = Failed·TimedOut, 거부 = Rejected, 취소·만료 = Cancelled·PreviewExpired\(배치 일시중단으로 멈춘 작업 포함/)).toBeInTheDocument();
 });
 
 test("응답이 비배열이어도 죽지 않는다", async () => {

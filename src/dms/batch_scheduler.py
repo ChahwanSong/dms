@@ -319,7 +319,8 @@ def arm_problem(repos, settings, batch) -> "Verdict | None":
 def batch_hold(repos, settings, batch, items, *, ack_fingerprint, bound_storages) -> "Verdict | None":
     """배치에 걸린 판정(5–11단계). None 이면 이 배치는 지금 쏠 수 있다. fire 가 잠근 행으로 **한 번 더** 부른다(판정과 발사
     사이 배치가 바뀌었으면 롤백 -- 다음 틱이 새 값으로 판정한다). bound_storages = 스케줄 행의 storage_binding(무장 때의
-    storage_binding_digest) -- NULL(열 이전 행·변조)은 지금 값과 같을 수 없어 멈춘다(fail-closed)."""
+    storage_binding_digest) -- NULL(열 이전 행·변조)은 지금 값과 같을 수 없어 멈춘다(fail-closed).
+    비종단 배치(진행·확인 대기·취소·**일시중단**(2026-12-12) 중)는 그 회차만 건너뛴다 -- 스케줄이 사람이 멈춘 배치를 다시 켜지 않는다."""
     if batch is None:
         # 정상 경로에선 배치 삭제(두 경로 모두)가 스케줄도 지운다 -- 여기 오는 것은 경합·변조의 잔재다.
         return _pause(reason_code="batch_not_found")
@@ -359,6 +360,10 @@ def batch_hold(repos, settings, batch, items, *, ack_fingerprint, bound_storages
         return _skip(reason_code="batch_schedule_awaiting_confirm")
     if status == "Cancelling":
         return _skip(reason_code="batch_schedule_batch_cancelling")
+    # 일시중단(2026-12-12): 재시작할 때까지 회차를 건너뛴다. 위의 지문 대조가 먼저다 -- 중단 중에 파괴적 배치의 항목을 고치면
+    # 스케줄은 batch_schedule_batch_changed 로 일시정지된다(동의한 내용이 아니다 -- 맞는 동작).
+    if status in ("Pausing", "Paused"):
+        return _skip(reason_code="batch_schedule_batch_paused")
     return _skip(reason_code="batch_not_rescannable")          # 모르는 상태(변조) -- 쏘지 않는다
 
 

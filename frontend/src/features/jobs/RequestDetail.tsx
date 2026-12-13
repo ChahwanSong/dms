@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import { useMe } from "../auth/useAuth";
 import { CircleAlert, FileX, LoaderCircle, TriangleAlert } from "lucide-react";
 import { requestGone, useRequest, useRequestJobs, useCancelJob, useCancelRequest } from "./useJobs";
 import { reasonText } from "../../lib/api";
 import { Card } from "../../components/ui/Card";
 import { Skeleton } from "../../components/ui/Skeleton";
-import { REQUEST_TERMINAL_STATES, isTerminal } from "../../lib/jobState";
+import { REQUEST_TERMINAL_STATES, isTerminal, stoppedByPause } from "../../lib/jobState";
 import { kstStamp } from "../../lib/datetime";
 import { useStorageBackends, useStorageRoots } from "../storages/useUserStorages";
 import type { DataJob } from "../../lib/types";
@@ -104,6 +105,9 @@ export function RequestDetail() {
   const roots = useStorageRoots();
   // 이름 → backend_type(같은 쿼리 -- 요청 추가 없음). 「요청 내용」의 보조 그룹 주의문용.
   const backends = useStorageBackends();
+  // 배치 상세(/admin/batches)는 관리자 화면이다 -- 일시중단으로 멈춘 자식의 「배치로 가기」(OutcomeCard openBatch) 자격. 모르면(로딩·오류)
+  // 관리자가 아닌 것으로 본다(「이 배치의 작업 보기」로 물러선다).
+  const isAdmin = useMe().data?.role === "admin";
 
   // 잡 목록 방어적 정규화(배열이 아니면 모름 취급) + 단계 모델. 잡 조회 실패면 null(모름) -- 0개와 다르다.
   const jobList: DataJob[] | null = jobs.isError && !jobs.data ? null
@@ -137,7 +141,8 @@ export function RequestDetail() {
       if (msg === null && prevSnaps.current !== null) {
         // 낭독도 화면 머리와 같은 이름(미리보기 생략 승인 잡의 구획 ① = 「사전 점검(미리보기 생략)」).
         const m = stageAnnouncement(prevSnaps.current[j.job_id], snap, models[i].flow,
-                                    { previewOmitted: isPreviewOmitted(models[i]) });
+                                    { previewOmitted: isPreviewOmitted(models[i]),
+                                      stopped: req.data !== undefined && stoppedByPause(req.data, j) });
         if (m !== null) msg = jobList.length > 1 ? `작업 ${i + 1} ${m}` : m;
       }
     });
@@ -222,7 +227,7 @@ export function RequestDetail() {
           </div>
         )}
         <OutcomeCard req={data} jobs={jobList} models={models} cancelRequest={cancelRequest} cancelJob={cancelFocus}
-                     jobsLoading={jobsLoading} />
+                     jobsLoading={jobsLoading} isAdmin={isAdmin} />
         <RequestSpecCard spec={spec} />
         <section aria-labelledby="jobs-h" className="space-y-3">
           <h2 id="jobs-h" className="flex items-baseline gap-2 text-sm font-semibold">
@@ -264,7 +269,8 @@ export function RequestDetail() {
             jobList.map((j, i) => (
               <JobCard key={j.job_id} job={j} model={models[i]} cancel={cancel}
                        events={data.events} requestTerminal={evTerminal} jobCount={jobList.length} refIso={data.created_at}
-                       batchChild={batchChild} confirmOnGate={outcome.confirmOwner === "gate"} />
+                       batchChild={batchChild} confirmOnGate={outcome.confirmOwner === "gate"}
+                       stopped={stoppedByPause(data, j)} />
             ))
           )}
         </section>

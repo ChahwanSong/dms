@@ -98,6 +98,7 @@ def _gated_cases(repos):
         ("post", ":rerun-failed", None, _batch(repos, status="Completed", item_status="Failed")),
         ("post", ":rescan", None, _batch(repos, status="Completed", item_status="Succeeded")),
         ("post", ":confirm", {"preview_round": 0}, _ready_batch(repos)),
+        ("post", ":resume", None, _batch(repos, status="Paused", item_status="Stopped")),      # 일시중단의 재시작(2026-12-12)
     ]
 
 

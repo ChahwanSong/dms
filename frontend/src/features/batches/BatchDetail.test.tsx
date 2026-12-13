@@ -2622,7 +2622,7 @@ test("상태 칩: 수는 머리 집계(배치 전체, 0 도 그대로) — 누�
   await screen.findByText("scan · s1:a");
   const group = screen.getByRole("group", { name: "항목 상태" });
   expect(within(group).getAllByRole("button").map((b) => b.textContent))
-    .toEqual(["전체 3", "대기 1", "진행 1", "성공 0", "실패 1", "거부 0", "취소 0"]);
+    .toEqual(["전체 3", "대기 1", "진행 1", "중단 0", "성공 0", "실패 1", "거부 0", "취소 0"]);
   expect(within(group).getByRole("button", { name: "전체 3" })).toHaveAttribute("aria-pressed", "true");
   await userEvent.click(within(group).getByRole("button", { name: "실패 1" }));
   expect(within(group).getByRole("button", { name: "실패 1" })).toHaveAttribute("aria-pressed", "true");
@@ -3026,7 +3026,7 @@ test("배치 삭제 확인 창: 스케줄이 있으면 스케줄·실행 기록�
 });
 
 test("반복 스케줄이 켜진 진행 중 배치의 취소: 이번 회차만 멈춘다고 말한다(버튼 title + 한 줄) — 꺼진 스케줄은 말하지 않는다", async () => {
-  const note = "이번 회차만 중단합니다 — 다음 예정 시각에 다시 실행됩니다. 반복을 멈추려면 스케줄을 끄세요.";
+  const note = "이번 회차만 취소합니다 — 다음 예정 시각에 다시 실행됩니다. 반복을 멈추려면 스케줄을 끄세요.";
   const { unmount } = renderFx(batch({ status: "Running", operation: "scan", schedule: SCHED }));
   const cancel = await screen.findByRole("button", { name: "취소" });
   expect(cancel).toHaveAttribute("title", note);

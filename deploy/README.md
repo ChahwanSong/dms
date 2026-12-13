@@ -136,7 +136,8 @@ Verify: 노드에서 `sudo crictl pull pkg-01:5000/buildah:stable` 이
 > 없을 때만 쓴다. 포탈 빌드와 달리 적합성 프리플라이트도, 리소스 봉투도 없다.
 
 빌드하기 전에 위 「이미지 빌드 전 게이트」(`cd frontend && npm run test:e2e`)를
-돌린다 — 비상 빌드라고 건너뛰지 않는다.
+돌린다 — 비상 빌드라고 건너뛰지 않는다. 태그는 **전에 쓴 적 없는 새 태그**로 한다 — 이 길(빌드 뒤 오버레이 apply)은 digest 로 고정하지 않아
+같은 태그를 캐시한 노드가 옛 이미지로 뜬다(§9 3)의 고정은 포탈 릴리스만의 일이다).
 
 Also on `pkg-01` (build context = repo root, run from anywhere in the repo):
 
@@ -364,7 +365,7 @@ sync·scan 이 된다. root 잡은 무관하다(root 는 그룹이 의미 없다
 | resolve 마감·틱 LDAP 예산 | 아니오 | 이미지 롤백 |
 
 **비상 끄기**(이미지 유지): 테스트베드는 `deploy/overlays/testbed/patch-config.yaml` 에
-`DMS_IDENTITY_SUPPLEMENTARY_GROUPS: "false"` 를 넣고 `kubectl apply -k deploy/overlays/testbed`(§4 의 가드·migrate
+`DMS_IDENTITY_SUPPLEMENTARY_GROUPS: "false"` 를 넣고 §4/§5 절차로 적용(`pin-images.sh` → 가드·migrate
 순서대로), 프로덕션은 `values.env` 의
 `IDENTITY_SUPPLEMENTARY_GROUPS=false` → `sh deploy/install.sh`(render.sh 렌더 + apply; 미리보기는
 `sh deploy/overlays/prod/render.sh`) — 그다음 `kubectl -n dms rollout restart deploy/dms-controller`(planner 만 읽는다). 이미 계획된
@@ -512,8 +513,9 @@ ssc 테스트베드는 `deploy/overlays/testbed`(newTag = 이 테스트베드의
 
 ```bash
 kubectl --context dms -n dms delete job dms-migrate --ignore-not-found   # Job 은 불변이라 재실행 전 삭제
-sh deploy/overlays/guard-images.sh deploy/overlays/testbed --context dms # 렌더 이미지 != 라이브면 거부(포탈 릴리스 되돌림 방지)
-kubectl --context dms apply -k deploy/overlays/testbed                   # migrate + api + controller + agent (+ config/rbac/ingress)
+D=$(sh deploy/overlays/pin-images.sh deploy/overlays/testbed --context dms) && echo "$D"   # 라이브의 digest 고정 유지(아래) — 빈 값이면 멈춘다
+sh deploy/overlays/guard-images.sh "$D" --context dms                    # 렌더 이미지 != 라이브면 거부(포탈 릴리스 되돌림 방지)
+kubectl --context dms apply -k "$D"                                      # migrate + api + controller + agent (+ config/rbac/ingress)
 kubectl --context dms wait --for=condition=complete job/dms-migrate -n dms --timeout=120s
 kubectl --context dms logs job/dms-migrate -n dms   # expect: "migrated"
 
@@ -524,6 +526,13 @@ kubectl --context dms -n dms rollout status daemonset/dms-agent
 kubectl --context dms -n dms port-forward svc/dms-api 8080:8080 &
 curl -sf http://localhost:8080/healthz   # {"status":"ok"}
 ```
+
+**digest 고정 유지**(2026-12-12, `deploy/overlays/pin-images.sh`): 포탈 릴리스는 이미지를 `<태그>@sha256:…` 로 고정한다(§9 3)). 오버레이는 태그만 알아서
+그대로 apply 하면 고정이 풀리고, 옛 같은 태그를 캐시한 노드가 옛 이미지로 뜬다 — 그래서 태그가 같아도 가드가 exit 3 으로 막는다. 위 첫 줄은 라이브
+(dms-api·dms-controller·dms-agent)를 읽어 태그까지 같고 고정돼 있으면 그 digest 를 얹은 래퍼 `deploy/overlays/.pinned/<이름>`(git 밖, 매번 새로)의 경로를,
+고정이 없으면 받은 디렉터리를 그대로 낸다. prod·ssc 사이트 설치기는 렌더 다음에 스스로 부른다. 다시 빌드한 같은 태그를 올리지는 **않는다**(포탈에서
+재배포) — 안내만 한다. 라이브를 못 읽으면 종료 2, 고정한 digest 가 레지스트리에 없다고 확인되면 종료 1(포탈에서 같은 태그를 재배포한 뒤 다시)이다.
+포탈도 쓸 수 없을 때만 `ALLOW_UNPIN=1`(이 스크립트와 가드 둘 다 읽는다 — 태그만으로 적용). `ALLOW_IMAGE_CHANGE=1` 은 고정 풀기를 열지 않는다.
 
 Give the agent DaemonSet 1-2 report cycles (`DMS_AGENT_INTERVAL_SECONDS=30`)
 before seeding -- the planner's admission gate needs at least one fresh
@@ -743,11 +752,17 @@ bump 해 빌드하지 않아도 된다. 단 그 태그를 실제로 굴리려면
 드리프트가 없지만, 관례 태그(dNN)를 권한다. 주의: `30-migrate-job.yaml`/
 `40-api.yaml`/`41-controller.yaml`/`50-agent-daemonset.yaml`이 전부
 `imagePullPolicy: IfNotPresent`이므로, **이미 노드에 있는 태그를 다시 push 해도
-클러스터는 새로 집어오지 않는다** — 재빌드는 새 태그로.
+클러스터는 새로 집어오지 않는다** — 재빌드는 새 태그로 하는 것이 가장 분명하다. 같은 태그로 다시 빌드했으면 **포탈에서 그 태그를
+다시 릴리스**한다(2026-12-12 — 릴리스가 digest 로 고정해 노드가 새 내용을 받는다, §9 3)). 설치기·손 apply 는 다시 빌드한 같은 태그를
+올리지 않는다(§4/§5 「digest 고정 유지」). 설치기의 1b 「이미지 push」는 설치 호스트의 로컬 이미지를 같은 태그로 올린다 — 포탈이 다시 빌드한 태그를 옛
+내용으로 되돌릴 수 있으니, 그 호스트에 같은 이름의 옛 이미지가 남아 있으면 지운다.
 
 **2b) 이미지·이력 정리(슬라이스 34).** 「빌드 > 이미지 관리」 화면에서 레지스트리
 태그를 열람·삭제한다(`GET/DELETE /api/admin/registry/images`). **사용 중 태그**
-(지금 배포돼 도는 또는 매니페스트가 가리키는)는 서버가 409 로 막는다. 삭제는
+(지금 배포돼 도는 또는 매니페스트가 가리키는)는 서버가 409 로 막는다(라이브·잡 이미지·진행 중 릴리스가 digest 로 고정한 이미지를 가리키는
+다른 태그도 409 `registry_digest_in_use`, 2026-12-12). **GC 전 확인**: 같은 태그를 다시 빌드하면 라이브가 고정한 옛 digest 는 「태그 없는 이미지」가
+된다 — `garbage-collect --delete-untagged` 가 지우면 다른 노드로 옮겨 뜨는 파드·다음 잡이 pull 하지 못한다. 먼저 포탈에서 그 태그를 재배포하고
+(`sh deploy/verify.sh` 의 「고정 digest」 줄과 릴리스 화면의 잡 이미지 행으로 확인), 진행·대기 중인 잡이 없을 때 한다. 삭제는
 레지스트리의 태그(매니페스트)만 지운다 — 디스크 블롭 회수(`registry
 garbage-collect`)와 노드 pull 캐시(`crictl rmi`)는 별개의 운영자 작업이고, 시간
 기반 자동 GC 는 두지 않는다. 레지스트리 삭제가 `405` 면 pkg-01 의 registry 에
@@ -926,18 +941,36 @@ RolloutWatcher가 그 seq 순서대로 하나씩 patch → 수렴 확인 → 다
 간격을 늘리면(`DMS_ROLLOUT_INTERVAL_SECONDS`) per-loop 리스가 함께 길어져 이 정지
 구간이 몇 배로 늘어난다.
 
-**3) 같은 태그 재롤아웃은 거절된다(`same_tag`).** 현재 워크로드에 걸린 것과 같은 태그를
-고르면 `422 same_tag`로 막는다 — 모든 매니페스트가 `imagePullPolicy: IfNotPresent`라
-같은 태그를 다시 밀어봐야 파드 스펙이 그대로여서 아무 일도 일어나지 않기 때문이다(§8-2와
-같은 함정). 레지스트리에 없는 태그는 `422 unknown_tag`, 모르는 컴포넌트는
-`422 unknown_component`.
+**3) 같은 태그도 재배포한다 — 모든 릴리스를 digest 로 고정한다(2026-12-12, dms-k8s 이식).** 그 전에는 `422 same_tag` 로 막았다(그 사유
+코드는 없앴다): 모든 매니페스트가 `imagePullPolicy: IfNotPresent` 라, 태그만 다시 쓰면 그 태그를 캐시한 노드는 옛 이미지로 뜨는데
+이미지 글자는 목표와 같아 `Applied` 로 닫힌다(§8-2 와 같은 함정).
+
+- 서버가 제출할 때 레지스트리에서 그 태그의 digest 를 읽어 워크로드·잡 이미지를 `<REGISTRY>/<이름>:<태그>@sha256:…` 로 고정한다(새 태그도
+  같다 — pull 정책은 그대로). 릴리스 이력의 행이 그 digest 를 남긴다.
+- **재배포**(라이브와 태그가 같거나 라이브를 읽지 못한 행)는 파드 템플릿 어노테이션 `dms.io/redeploy: "<릴리스 id>-<난수>"` 를 함께 넣어 digest 가
+  같아도 파드를 새로 띄운다. 잡 이미지는 다음 잡부터다.
+- digest 를 읽지 못하면 재배포는 `409 release_digest_unavailable`, 라이브와 확실히 다른 태그는 통과한다(레지스트리가 통째로 답하지
+  않으면 이력의 마지막 `Applied` digest 로, 그 밖이거나 이력에 없으면 태그만 — 응답 `unpinned`). 그 태그를 빌드하는 중이면 `409 release_tag_building`. 레지스트리에 없는 태그는 `422 unknown_tag`, 모르는
+  컴포넌트는 `422 unknown_component`.
+- **되돌리기**: 태그는 이미 새 빌드를 가리키므로 같은 태그를 다시 골라도 옛 내용으로 가지 않는다. 다른(이전) 태그로 릴리스한다. 옛 내용이 꼭
+  필요하면 이력 행의 옛 digest 에 새 태그를 붙여(`skopeo copy --preserve-digests …/dms@sha256:<옛 digest> …/dms:<새 태그>` — **미검증**) 릴리스한다.
+- **고정한 이미지를 노드가 받지 못할 때**(`ImagePullBackOff`): 포탈로 되돌리지 않는다 — 다른 태그도 digest 로 고정돼 같은 이유로 멈춘다. 옛 api 파드는 계속
+  서비스한다(`maxUnavailable: 0`). ① 그 릴리스가 `Failed` 로 닫힐 때까지 기다린다(`progressDeadlineSeconds` 기본 600초) — 그 전에 손으로 고치면 컨트롤러가
+  고정 이미지로 다시 바꾼다. ② §4/§5 의 줄들을 `export ALLOW_UNPIN=1` 로 돌려 태그만으로 적용한다(pin-images.sh 와 가드 둘 다 읽는다; migrate Job
+  삭제부터). 다른 태그로 내려야 하면 오버레이 `newTag` 를 바꾸고 `ALLOW_IMAGE_CHANGE=1` 도 준다. ③ `unset ALLOW_UNPIN`. (**미검증**)
+- **첫 도입**: 이 기능이 든 첫 릴리스는 옛 api 가 내므로 새 태그로 하고 digest 로 고정되지 않는다(오버레이 태그를 맞춘 손 apply 는 예전처럼 통과한다).
+  `dms-api`·`dms-controller` 를 함께 고르고 둘 다 `Applied` 된 뒤에 재배포를 쓴다 — 이미지를 고정하는 것은 api, 바꾸는 것은 controller 다.
+- **에이전트를 (재)배포한 뒤**: 새 파드의 첫 보고에는 마운트와 신원이 비어 있고 다음 보고(`DMS_AGENT_REPORT_INTERVAL_SECONDS` 60초)에서 채워진다. 노드
+  화면에 모든 노드의 마운트가 다시 보일 때까지 새 작업·재시작을 내지 않는다 — 그 사이 계획된 작업은 후보 노드가 없다고 거부되거나 더 적은 노드로
+  배정될 수 있다(기존 동작).
 
 **4) 롤아웃 성공 후 매니페스트의 `image:`를 손으로 맞춰야 한다(설계 §9).** 정적 YAML이
 여전히 **선언적 진실**이다. 롤아웃은 살아 있는 클러스터 오브젝트만 바꾸므로, 파일을
 그대로 두면 다음 `kubectl apply -k deploy/overlays/<site>`가 클러스터를 옛 태그로
 **되돌린다.** 2026-09-14 부터 `deploy/overlays/guard-images.sh`(install.sh 가 apply 직전에
 부른다; 테스트베드는 §4/§5 절차)가 "렌더 이미지 != 라이브" 면 apply 를 거부하므로 조용히
-되돌아가지는 않는다 -- 의도한 이미지 변경은 `ALLOW_IMAGE_CHANGE=1`. 성공한 배치마다
+되돌아가지는 않는다 -- 의도한 이미지 변경은 `ALLOW_IMAGE_CHANGE=1`. 태그를 맞춘 뒤의 apply 는 릴리스가 고정한 digest 를 유지한다(§4/§5
+「digest 고정 유지」 — 오버레이·values.env 에 digest 를 적지 않는다). 성공한 배치마다
 사이트 오버레이의 태그를 맞춘다(base `deploy/k8s` 는 자리표시자라 손대지 않는다):
 
 - 테스트베드: `deploy/overlays/testbed/kustomization.yaml` 의 `newTag`(dms 계보 = api·
@@ -948,7 +981,7 @@ RolloutWatcher가 그 seq 순서대로 하나씩 patch → 수렴 확인 → 다
 - prod/ssc: `values.env` 의 `DMS_TAG`/`DMS_AGENT_TAG`/`MFU_TAG`
   - 설치 뒤로는 셋 중 무엇이든 `live` 로 둘 수 있다(2026-10-06): `render.sh` 가 지금 클러스터에서
     도는 태그를 읽어 채운다(DMS_TAG←deploy/dms-api, DMS_AGENT_TAG←ds/dms-agent,
-    MFU_TAG←ConfigMap dms-config 의 DMS_JOB_IMAGE). 포탈 릴리스는 `values.env` 를 읽지 않으므로
+    MFU_TAG←ConfigMap dms-config 의 DMS_JOB_IMAGE — digest 고정은 떼고 태그만). 포탈 릴리스는 `values.env` 를 읽지 않으므로
     평소엔 이 파일을 안 고쳐도 되고, 재-apply(설정 변경 등) 때도 `live` 면 렌더 이미지=라이브라
     가드를 통과해 옛 태그로 되돌리지 않는다. 첫 설치는 라이브 워크로드가 없어 명시 태그를 써야
     한다(render.sh 가 자리표시자/부재를 감지해 거부). MFU `live` 는 ConfigMap(apply 가 쓰는
@@ -960,13 +993,14 @@ RolloutWatcher가 그 seq 순서대로 하나씩 patch → 수렴 확인 → 다
 어긋남을 화면에 표시하는 것은 슬라이스 14 대시보드의 몫이다. Helm/kustomize는 도입하지
 않는다 — 이 README에 기록된 설계 결정이다(§1, "Unresolved values" 참고).
 
-**5) 태그 계보 세 개는 서로 독립이고, `DMS_JOB_IMAGE`는 롤아웃 대상이 아니다.**
+**5) 태그 계보 세 개는 서로 독립이다.**
 `dms:`(api/controller/migrate가 공유), `dms-agent:`, `dms-mpifileutils:`는 각각 다른
 레지스트리 리포이고 버전이 같이 갈 이유가 없다 — 「릴리스」 화면은 컴포넌트별로 자기
-리포의 태그 목록만 보여준다(`COMPONENTS[*].repository`). `DMS_JOB_IMAGE`
-(`dms-mpifileutils`)는 **롤아웃 대상이 아니다**: 워크로드 이미지 패치가 아니라 ConfigMap
-갱신 + 소비자 재시작이 필요해서 범위 밖이다(설계 §10). 바꾸려면 지금처럼
-`20-config.yaml`을 고쳐 apply한다.
+리포의 태그 목록만 보여준다(`COMPONENTS[*].repository`). 잡 이미지(`dms-mpifileutils`)는
+워크로드가 아니라 **DB 값**이다(`job-image` 행 — §12d): 릴리스하면 파드 재시작 없이 다음에
+제출되는 잡 단계부터 쓰고, 값이 있으면 ConfigMap 의 `DMS_JOB_IMAGE` 를 이긴다. 이 값도 digest
+로 고정되므로(2026-12-12) 같은 태그로 다시 빌드했으면 `job-image` 도 다시 릴리스해야 새
+내용이 쓰인다.
 
 **6) RBAC은 세 워크로드로 좁혀져 있다.** 컨트롤러 Role의 apps `get`/`patch`는
 `resourceNames: ["dms-api", "dms-controller", "dms-agent"]`로 한정된다
@@ -988,20 +1022,25 @@ kubectl --context dms auth can-i list deployments.apps \
   --as=system:serviceaccount:dms:dms-controller -n dms      # no (의도적)
 ```
 
-**7) 없는 태그를 강제로 넣으면 시끄럽게 실패한다.** 레지스트리가 다운이면 태그 검증이
-fail-open이라(설계 §7) 존재하지 않는 태그가 통과할 수 있다. 그 경우 파드가
+**7) 없는 태그를 강제로 넣으면 시끄럽게 실패한다.** 레지스트리가 다운이면 라이브와 다른 태그의 검증은
+fail-open이라(설계 §7 — 같은 태그는 409, 3)) 존재하지 않는 태그가 통과할 수 있다. 그 경우 파드가
 `ImagePullBackOff`에 빠지고, Deployment는 `ProgressDeadlineExceeded`로, DaemonSet은
 `DMS_ROLLOUT_TIMEOUT_SECONDS` 벽시계로 `Failed`가 된다(DaemonSet에는
 `progressDeadlineSeconds`가 없어 이 값이 유일한 실패 수단이다). 실패하면 배치의 남은
 컴포넌트는 `rollout_aborted`로 닫히고 반쯤 섞인 버전 조합이 생기지 않는다 — 복구는
 이력에서 옛 태그를 골라 다시 롤아웃하면 된다(별도 롤백 버튼이 없는 이유). **배치 미리보기 생략이 든
 이미지(2026-12-09~)에서 그 전 태그로 되돌릴 때는 먼저 생략 배치를 모두 끈다** — §12f 「롤백·롤링 배포」.
+**digest 고정이 든 이미지(2026-12-12~)에서 그 전 태그로 되돌릴 때**: 옛 포탈은 `<태그>@sha256:…` 에서 태그를 읽지 못해(d212 의 `_tag_of` 는 digest 의 hex 를
+돌려준다) 이미지 관리의 「사용 중 태그」 보호가 풀린다 — 되돌린 동안 이미지 관리에서 태그를 지우지 않는다. 되돌림은 그 버전의 원래 태그로 낸다(옛 릴리스는 태그만 쓴다).
+설치 호스트의 체크아웃까지 옛 커밋으로 내리면 values.env 의 태그를 `live` 가 아니라 명시 태그로 둔다(옛 `render.sh` 는 digest 를 태그로 읽는다).
+`dms-api`·`dms-controller` 를 함께 되돌린다. 일시중단된 배치가 있으면 **먼저** 비운다(§12g-4). `releases.digest`·`releases.redeploy` 칸과 어노테이션 `dms.io/redeploy` 는 옛 이미지에 무해하다.
 
 ### 실증 체크리스트 (설계 §11 — 테스트베드에서 수행)
 
 - [ ] 1. `GET /api/admin/releases/targets`가 세 컴포넌트의 **현재 이미지**와 레지스트리
       태그 목록을 준다.
-- [ ] 2. 현재와 같은 태그 제출이 `same_tag`로 거절된다(`IfNotPresent` 함정).
+- [ ] 2. 현재와 같은 태그 제출이 **재배포**로 받아들여진다(2026-12-12) — 라이브 이미지가 `<태그>@sha256:…` 로 바뀌고 파드가 새로 뜨며 `Applied` 로
+      닫힌다. 이어 §4/§5 의 손 apply(오버레이 태그 = 그 태그)가 `.pinned/testbed` 로 통과하고 파드가 다시 뜨지 않는다.
 - [ ] 3. 레지스트리에 없는 태그가 `unknown_tag`로 거절된다.
 - [ ] 4. **`dms-agent` 롤아웃**(`dev5` → 새 태그) — DaemonSet 세대 게이트와 4조건 수렴
       판정이 실제로 동작해 `Applied`로 넘어간다. 5노드 순차 롤링이 600초를 정상적으로
@@ -1464,8 +1503,8 @@ dms-k8s 라인의 프로덕션 사고(호스트 이름 변경 뒤 옛 이름이 
    않는다(이벤트 `agent_node_forget_skipped` — `k8s_list_failed` 가 403 이면 ClusterRoleBinding `dms-controller-nodes-readonly` 가 아직
    없다), 2 에 걸리면 `agent_node_forget_in_use`(payload 에 막는 요청 id). `0 < 값 < DMS_AGENT_REPORT_STALE_SECONDS` 는 기동 거부.
    켜는 법 — 사이트마다 다르다(값을 넣는 파일은 그 사이트 오버레이의 `patch-config.yaml`):
-   - **testbed**: `deploy/overlays/testbed/patch-config.yaml` 에 값 → §4 의 가드(`guard-images.sh deploy/overlays/testbed --context
-     dms`) → `kubectl --context dms apply -k deploy/overlays/testbed`.
+   - **testbed**: `deploy/overlays/testbed/patch-config.yaml` 에 값 → §4/§5 의 세 줄(`D=$(sh deploy/overlays/pin-images.sh deploy/overlays/testbed
+     --context dms)` → `guard-images.sh "$D" --context dms` → `kubectl --context dms apply -k "$D"`).
    - **프로덕션(prod)**: `deploy/overlays/prod/patch-config.yaml` 에 값 → `sh deploy/overlays/prod/render.sh` 로 미리 본 뒤 `sh
      deploy/install.sh`(§2c 킬 스위치와 같은 경로). **SSC 사이트**: `deploy/overlays/ssc/patch-config.yaml` 에 값 → `sh
      deploy/overlays/ssc/install.sh`. prod·ssc 오버레이는 `REPLACE_*` 가 든 **틀**이라 `kubectl apply -k deploy/overlays/prod` 처럼
@@ -1700,6 +1739,54 @@ LDAP: 생략 자식의 LDAP 재확인 지점은 preflight·exec_preflight·execu
   건드리지 않아 그대로 남는다 — 바인딩은 이 길을 막지 못한다). 새 코드의 낡은 칸 정리는 새 PATCH 에서만 돈다.
 - 되돌린 옛 코드는 남은 생략 배치를 「미리보기 후 자동 실행」으로 돌린다(새 열 셋은 남지만 옛 코드는 읽지 않는다 — 덧붙이기만의 스키마).
   이미 승인돼 Executing 인 자식은 옛 코드에서도 정상 Executing 이라 끝까지 돈다.
+
+---
+
+## 12g. 배치 일시중단 운영 (2026-12-12, dms-k8s 이식)
+
+굴러가는 배치(미리보기 중·확인 대기·실행 중)를 멈췄다가 이어서 돌린다. 진행 중이던 자식은 **끄고** 항목을 `Stopped`(화면 「중단」)로 두며,
+「재시작」하면 멈춘 항목은 새 자식으로 **처음부터** 다시 돈다. 끝난 항목의 결과와 대기 항목은 그대로다. 지금 동작의 원문은
+`src/dms/batch_cancel.py` 모듈 docstring 「일시중단」, 불변식은 `docs/ARCHITECTURE.md` §4 「일시중단·재시작」이다. 새 env·설정 키·DB 칸은 없다.
+
+### 12g-1. 멈추기·재시작
+
+- **일시중단**(`POST /api/admin/batches/{id}:pause`): 관리자면 된다(`require_admin` — 실행을 줄이기만 한다), 유지보수 중에도 된다. 마친 미리보기와 받은 확인은
+  버려진다. 이미 쓴 파일은 되돌리지 않는다.
+- **재시작**(`:resume`): 실행을 다시 일으키므로 전체 재실행과 같은 게이트다 — 특권 세션 관리자만(공유 토큰 403), 유지보수 중 503. sync·rm 은 미리보기부터
+  다시 하고(미리보기 생략·자동 실행이 켜져 있고 유효하면 그 규칙대로), scan 은 곧바로 돈다. 새 회차가 아니다.
+- **누구 권한으로 도나**(ssc): 재시작을 누른 사람이 아니라 **배치 요청자의 지금 자격**이다. 중단해 둔 사이 요청자가 강등되거나 root 자격을 잃었으면 남은 항목은
+  요청자의 LDAP 신원으로 돌고(앞부분은 root 로 쓴 뒤라 덮거나 지우지 못할 수 있다), 비활성화됐거나 LDAP 에 없거나 실행 신원을 따로 지정한 배치면 남은 항목이
+  모두 거부된 채 끝난다. 재시작은 막히지 않는다 — 재시작 창의 주황 줄(배치 상세 `requester_problem`)을 읽고 누른다.
+- 중단 중에도 대기·중단 항목을 고치고 지우고 더할 수 있다(끄는 중만 409 `batch_pausing`). 실패분·선택 재실행은 배치가 끝난 뒤에 한다(409 `batch_paused`).
+
+### 12g-2. 「일시중단 중」(Pausing)에 머물 때
+
+끈 자식의 파드와 vcjob 이 클러스터에서 **실제로 사라진 뒤에만** 「일시중단됨」이 된다(보통 몇 초). 종료가 실패했으면 컨트롤러가 60초 유예 뒤 다시 지운다. 클러스터를
+조회하지 못하거나 노드가 죽어 파드가 Terminating 에 걸려 있으면 계속 머문다(의도 — 아직 목적지에 쓰고 있을 수 있다). 볼 곳은 요청 활동의 `terminate_failed`
+이벤트와 `kubectl --context dms -n dms get pods,vcjob -l dms.io/job-id`. 그 노드의 파드를 정리하면 다음 틱에 넘어간다. 그동안 재시작은 409
+`batch_pausing`, 취소는 된다. 클러스터 조회 자체가 실패하는 것은 요청 활동에 나오지 않는다 — `events` 테이블의
+`batch_pause_pod_check_failed`(그물의 다른 예외는 `pause_sweep_failed`; payload 에 `batch_id`, 10분에 한 번)로 본다.
+
+### 12g-3. 중단해 둔 동안 막히는 것
+
+- 그 배치의 항목이 가리키는 스토리지의 경로 변경·삭제는 409 `storage_in_use` 다(요청이 하나도 돌지 않아도). 재시작해 끝내거나 취소하면 풀린다.
+- 배치 요청자 계정의 삭제는 409 `account_has_active_requests` 다.
+- 스케줄은 켜진 채 그 회차만 건너뛴다(`batch_schedule_batch_paused`). 파괴적 스케줄(rm·delete sync)은 중단 중에 항목을 고치면 다음 슬롯에
+  `batch_schedule_batch_changed` 로 일시정지되고 스케줄 화면에서 다시 확인해야 이어진다. 배치 요청자가 자격을 잃었으면 scan 이라도 건너뛰지 않고 일시정지된다
+  (`batch_schedule_requester_not_privileged`) — 재시작해도 저절로 켜지지 않는다.
+- **막히지 않는 것**: 요청자의 강등·root 자격 회수·비활성화와 스토리지 비활성화(`enabled=false`)는 중단 중에도 그대로 된다. 그 영향은 재시작한 뒤의 자식에게 나타난다.
+
+### 12g-4. 롤아웃·되돌리기
+
+- **첫 도입**: `dms-controller` 까지 `Applied` 되고 **옛 컨트롤러 파드가 사라진 뒤에** 쓴다. 그 전에 누른 배치는 「일시중단 중」에 머물 뿐 아니라, 아직 계획되지 않은
+  자식을 옛 컨트롤러가 그대로 계획해 작업이 돌 수 있다. 새 컨트롤러가 이어받으면 멈춘다.
+- **이 기능보다 앞선 이미지로 되돌리기 전에** 일시중단된 배치를 0건으로 만든다. 옛 이미지(d212)로 연 일시중단 배치는 취소 409 `batch_not_cancelable`·재시작 405·
+  전체 재실행 409·배치 삭제 409 이고 그 스토리지의 경로 변경도 계속 막히며, `Pausing` 배치의 계획 전 자식은 옛 컨트롤러가 그대로 실행한다(sqlite 시험으로 확인 —
+  실 클러스터에서는 미검증). 포탈에서 하나씩 재시작하거나 취소하고 확인한다(`dmsdb`):
+  ```sql
+  SELECT batch_id, status FROM batches WHERE status IN ('Pausing', 'Paused');
+  ```
+  이어 §9 7) 의 digest 고정 주의를 따르고, `dms-api` 와 `dms-controller` 를 함께 되돌린다.
 
 ---
 

@@ -187,6 +187,17 @@ test("배치 대기의 미리보기 마친 자식(held)·실행 전 재점검을
   expect(screen.getByText("실행 전 재점검")).toBeInTheDocument();
 });
 
+test("일시중단한 배치의 자식은 확인·실행 차례 대기가 아니라 「배치 일시중단 중」으로 말한다 (2026-12-12)", async () => {
+  renderQueue({ ...FULL, waiting: [
+    entry({ stage: "confirm", batch_id: "batch-0000000000dd", operation: "sync", priority: null,
+            detail: { jobs: 2, batch_status: "Pausing", batch_name: "이관" } }),
+    entry({ stage: "batch", batch_id: "batch-0000000000ee", operation: "sync", priority: null,
+            detail: { queued: 3, max_concurrency: 4, batch_status: "Paused", batch_name: "정리" } }),
+  ] });
+  expect(await screen.findByText("배치 일시중단 중 · 자식 2건")).toBeInTheDocument();
+  expect(screen.getByText("대기 항목 3건 · 동시 실행 상한 4 · 배치 일시중단됨")).toBeInTheDocument();
+});
+
 test("드레인·유지보수가 꺼져 있으면(또는 모르면) 배지를 내지 않는다", async () => {
   renderQueue({ ...FULL, control: null });
   expect(await screen.findByText("Open")).toBeInTheDocument();

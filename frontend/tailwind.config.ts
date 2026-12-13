@@ -40,6 +40,10 @@ export default {
         // warn 의 어두운 단계(흰 바탕 4.77:1 -- 비글자 그래픽 3:1 이상): 「거부」 상태 아이콘. attn 을 다시 쓰지 않는다 -- attn 은 「운영자
         // 행동 필요」 하나의 색이라 거부 아이콘이 확인 대기 배지와 같은 색이면 행동 필요로 읽힌다. 글자에는 쓰지 않는다(ink·muted).
         warnink: "#946c00",
+        // 「중단」 상태 채움·아이콘(2026-12-12 배치 사유 요약 -- 일시중단으로 멈춘 항목). 같은 막대의 다섯 채움과 모두 갈려야 해 색상환의
+        // 빈 자리(보라)에서 골랐다: dataviz 검증기 실측 흰 바탕 4.23:1, 가장 가까운 짝이 busy(적록 색약 ΔE 13.0·정상 시각 19.2),
+        // 나머지는 20 이상. 글자에는 쓰지 않는다(4.5:1 미만 -- ink·muted).
+        stopped: "#8b5cf6",
         // bg-stage-planning · text-stage-planning-ink … (위 STAGE 주석)
         stage: Object.fromEntries(Object.entries(STAGE).flatMap(([k, v]) => [
           [k, v], [`${k}-ink`, STAGE_INK[k as keyof typeof STAGE_INK]]])),

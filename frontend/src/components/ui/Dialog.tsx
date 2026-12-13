@@ -8,14 +8,16 @@ const SIZES = { md: "max-w-md", lg: "max-w-2xl", xl: "max-w-5xl" } as const;
 // 늘 있는 다른 자리로 직접 옮긴다(2026-10-09).
 // busy(선택): 창이 서버 응답을 기다리는 동안 aria-busy -- 진행 중 Esc·X 를 무시하는 창(작업 삭제)이 보조기기에
 // 「반응 없이 안 닫히는 창」으로만 보이지 않게(2026-10-09 검증 지적). 진행 문구(role=status)는 창 내용이 직접 그린다.
+// trigger 생략(2026-12-12 dms-k8s 와 같은 계약): open 으로만 여닫는 창(배치 일시중단·재시작·취소). Radix 가 돌려줄 포커스 자리를 모르므로
+// 그런 창은 onCloseAutoFocus 로 직접 옮긴다.
 export function Dialog({ trigger, title, children, open, onOpenChange, size = "md", onCloseAutoFocus, busy }: {
-  trigger: React.ReactNode; title: string; children: React.ReactNode;
+  trigger?: React.ReactNode; title: string; children: React.ReactNode;
   open?: boolean; onOpenChange?: (o: boolean) => void; size?: keyof typeof SIZES;
   onCloseAutoFocus?: (e: Event) => void; busy?: boolean;
 }) {
   return (
     <D.Root open={open} onOpenChange={onOpenChange}>
-      <D.Trigger asChild>{trigger}</D.Trigger>
+      {trigger !== undefined && <D.Trigger asChild>{trigger}</D.Trigger>}
       <D.Portal>
         <D.Overlay className="fixed inset-0 bg-black/30" />
         {/* max-h+overflow: 필드가 많은 다이얼로그(정책 9필드)가 낮은 화면에서

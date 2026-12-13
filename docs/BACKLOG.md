@@ -48,7 +48,8 @@
   - 📝 PG 동시성(정리 청크 ↔ 배치 단위 삭제 ↔ 발사 ↔ 정리 둘 ↔ 스케줄 삭제·배치 기록 삭제): 이 라인엔 PG 테스트 하네스가 없어
     잠금 순서는 PG 흉내 스파이(문장 순서)로 고정하고, 실 행 잠금 테스트 `test_pg_*`(`tests/test_batch_round_prune.py`)는 dialect 가
     postgresql 일 때만 돈다 — 평소 sqlite 스위트에선 건너뛴다. 2026-11-17 리뷰가 sqlite 접속을 PG 스키마로 돌리는 플러그인으로 PG16 에서
-    돌려 통과를 확인했다(교착·무한 대기 없음). conftest 에 PG 갈래(dms-k8s 의 `DMS_TEST_DB=postgresql`)를 들이면 상시 돈다.
+    돌려 통과를 확인했다(교착·무한 대기 없음). 2026-12-12 에 conftest 에 PG 갈래(`DMS_TEST_DB=postgresql` + `DMS_TEST_PG_URL`, dms-k8s 이식)를
+    들였다 — 켜지 않으면 전처럼 sqlite 다. 켜면 기존 시험 11건이 시험 쪽 이유(sqlite URL 로 다시 연결·`sqlite_master`·SQL 글자 속 콜론)로 실패한다.
 - 🔧 **사용량 지표 정렬의 쪽 넘김 비용**(같은 날). bytes·files·hot 정렬은 쪽마다 창(최근 스캔 순 1만)을 다시 정렬한다(데운 캐시
   1만 대상 ~1.3초/쪽). 프로세스 내 메모(키 = 필터·정렬·창 job_id 집합 해시 — 요약이 불변이라 키가 같으면 값도 같다)는 선택.
 - 🔧 **배치 상세 view=items 의 깨진 payload**(같은 날, 낮음 — DB 변조). 깨진 항목이 든 쪽과 view=payloads 는 500(그 밖 쪽·검색·
@@ -598,6 +599,45 @@ CHANGELOG 「7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄�
   모바일 「메뉴」 접기 미이식.
 - 💡 **e2e 1024 폭 점검**(선택): 노드 표는 1240 미만 데스크톱에서도 꺾였다. 같은 nowrap 이 빠지면 375 가 먼저 무니 그물로는 지금도 충분하다.
 
+### 배치 일시중단·같은 태그 재배포 후속 — 2026-12-12 (dms-k8s 29378462 이식)
+
+- 📝 **레지스트리 장애 중에는 릴리스 화면에서 태그를 고를 수 없다** — 목록이 비어, 이력 digest 로 고정하는 되돌림
+  (`routes_releases._digest_from_history`)은 API 직접 호출로만 쓰인다. 처방: 태그 목록이 None 인 리포는 이력의 Applied·digest 있는 태그를 내놓는다.
+- 📝 **같은 태그 재빌드가 일부 이미지만 push 하고 실패한 뒤의 릴리스** — 활성 빌드가 아니라서 409 `release_tag_building` 이 걸리지 않고, 태그 하나에 새
+  리포와 옛 리포가 섞인 채 릴리스가 통과한다(이미지마다 digest 로 고정되지만 소스가 다를 수 있다). 처방 후보: 그 태그의 마지막 빌드가 실패했으면
+  릴리스 화면이 경고.
+- 📝 **배치를 취소한 직후의 재실행은 파드 종료를 기다리지 않는다** — 일시중단은 끈 자식의 파드가 사라진 뒤에만 Paused 가 되지만
+  (`batch_cancel.finish_pause`), 취소는 기존대로 자식이 모두 끝난 것으로 기록되면 Cancelled 다(`finish_cancel_if_settled` 는 파드를 보지 않는다).
+  처방: 같은 확인(`execution.jobs_still_in_cluster`)을 `finish_cancel_if_settled` 앞에.
+- 📝 **취소 커밋 뒤 회수(`api/cancel.sweep_after_cancel`)는 기록된 ref 만 본다** — ref 기록이 끊긴 작업을 취소에서도 곧바로 지우려면 라벨 조회
+  (`unrecorded_refs`)를 더해야 한다(dms-k8s 의 B3). 일시중단은 유예 뒤 그물이 한다.
+- 📝 **중단 → 취소 → 전체 재실행한 배치의 옛 자식은 다시 「Stopped」로 보인다** — 표기는 배치의 지금 상태에서 파생한다
+  (`RequestsRepository.stopped_by_pause_ids`). 표기·안내뿐이고 DB 상태는 Cancelled 그대로다.
+- 📝 **파드가 사라지지 않으면 일시중단이 Pausing 에 머문다**(의도) — 노드가 죽어 Terminating 에 걸린 파드는 실제로 쓰고 있을 수 있어 모름으로 둔다.
+  그동안 재시작은 409 `batch_pausing` 이고 취소는 된다. 사람이 그 노드의 파드를 정리하면 다음 틱에 Paused 가 된다.
+- 📝 **TLS 전용 레지스트리에서는 digest 고정이 되지 않는다** — 레지스트리 조회(`registry.py`·`pin-images.sh`·`verify.sh`)가 모두 `http://` 다(전부터). 응답하지
+  않으면 새 태그 릴리스는 태그만으로 나가고(`release_unpinned`) 같은 태그 재배포는 늘 409 `release_digest_unavailable` 이다. 처방: 사이트 설정 하나로 https·사내 CA.
+- 📝 **자동 실행만 켠 배치는 요청자가 강등돼도 보류되지 않는다** — 강등을 보류로 보는 것은 미리보기 생략뿐이다(`skip_preview_requester_not_privileged`). 자동 확인은 켠
+  사람만 보고 자식은 요청자 LDAP 신원으로 돈다. 화면은 2026-12-13 부터 사실대로 말한다(`requester_problem`). 2026-12-13 사용자 결정: 이번에는 동작을 그대로 두고 여기 남긴다.
+- 📝 **중단과 겹친 실행 제출의 응답이 끊기면 그 vcjob 은 재시작·취소 때까지 돈다**(2026-12-13 이식 검토, 스텁 재현; dms-k8s 는 해당 없음) — 배치 정지 확인을
+  통과한 자식이 spec 을 만드는 사이 일시중단이 Paused 까지 끝나고, 이어진 create 가 만들어졌지만 응답을 못 받으면 ref 가 기록되지 않는다. 이 라인의
+  `_finalize` 에는 라벨 회수가 없고 그물은 Paused 배치의 클러스터를 다시 보지 않는다. 재시작·취소·마지막 항목 삭제는 라벨로 다시 확인하므로 같은 목적지를
+  겹쳐 쓰지는 않는다. 처방: `_submit_execution` 의 오류 분기에서 잡이 이미 종단이면 `unrecorded_refs` 로 한 번 찾아 지운다.
+  같은 처방이 다음도 닫는다: 제출 한 번이 걸리는 사이(수 초) 일시중단과 **재시작까지** 끝났고 늦게 생긴 객체의 삭제도 실패하면, 배치가 이미 Running 이라 그물이
+  그 객체를 찾지 않고 새 자식과 같은 목적지에서 겹친다(스텁 재현, dms-k8s 도 같다). 삭제가 성공하면 겹침은 파드 종료 유예(5초)뿐이다.
+- 📝 **만료와 겹친 일시중단의 사유**(같은 검토, 표기뿐·dms-k8s 도 같다) — `expire_previews` 가 잡만 만료시키고 요청을 끝내기 전에 일시중단이 들어오면 그 항목은
+  사유 `orphan_recovery` 인 Rejected 가 된다(`preview_expired` 가 맞다).
+- 📝 **중단 직전에 진짜 실패로 끝난 자식의 파드는 기다리지 않는다**(같은 검토, dms-k8s 도 같다) — 항목은 Stopped 인데 잡 행은 Failed 라
+  `stopped_job_ids` 에 없다. 겹치는 시간은 파드 종료 유예(5초) 정도다. 처방: 감시 대상에 Stopped 항목이 가리키는 요청의 잡을 합친다.
+- 📝 **라이브를 읽지 못한 순간의 이미지 삭제**(같은 검토, 전부터·dms-k8s 도 같다) — `routes_registry._in_use_refs` 는 워크로드 관측이 실패하면 그 컴포넌트의
+  태그·digest 보호를 빼고 진행한다. 처방: 관측이 실패한 컴포넌트는 `releases.current()` 의 마지막 이미지로 보호하거나 502 로 거절한다.
+- 🔧 **배치 확인 창과 머리 배지가 요청자 자격과 무관하게 「관리자 특권(root)」이라고 말한다**(같은 검토, 전부터·이 라인만) — 강등된 요청자의 배치는 자식이 그
+  사람의 LDAP 신원으로 도는데 확인 창(소유권 문장·rm 동의 문구 포함)은 root 로 단정한다. 재시작 창·자동 실행 배너는 이미 `requester_problem` 으로 가른다.
+  처방: `ConfirmBatchBody` 와 배지도 같은 조건으로.
+- 📝 **에이전트를 재배포한 직후 만든 작업이 거부될 수 있다**(기존 동작, dmsk8s 실증에서 관찰) — 새로 뜬 에이전트의 첫 보고는 스토리지·신원 프로브 목록을
+  받기 전이라 마운트와 신원이 비어 있고 다음 보고(60초)에서 채워진다. 세 노드의 마운트가 노드 화면에 다시 보인 뒤 새 작업을 낸다. 처방 후보: 첫 설정을
+  받은 에이전트가 곧바로 한 번 더 보고한다.
+
 ## 2. 의도적 보류 (결정 — "미구현"이 아님)
 
 - ⏸ **회원가입 메일 인증** — 더미(email 기록만, 검증 없음, `routes_auth.py::signup`).
@@ -608,7 +648,7 @@ CHANGELOG 「7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄�
   `registry.py` 가 `http://{registry}/v2/{repo}/…` 로 URL 을 만들고(`pkg-01:5000/k8s` 면 `/k8s/v2/…` 로 깨진다)
   `manifest_tags.image_registry` 는 첫 경로 조각만 레지스트리로 봐 `site_image` 가 늘 None(배지 「모름」)이 된다. 그래서 두
   클러스터(ssc = 이 브랜치, k8s = dms-k8s)는 같은 VM 에 **포트(프로세스)를 나눴다**(ssc :5000, k8s :5001) — 레지스트리를 같이 쓰면 「사용 중」 보호
-  (`routes_registry._in_use_tags`)가 자기 클러스터만 봐 상대의 라이브 태그를 지울 수 있고 태그 제안이 경합한다. 필요해지면
+  (`routes_registry._in_use_refs`)가 자기 클러스터만 봐 상대의 라이브 태그를 지울 수 있고 태그 제안이 경합한다. 필요해지면
   고칠 곳: `registry.py` URL 분해, `manifest_tags.image_registry`, 빌드 스탬프 정규식, `_registry_host`.
 - ⏸ **이미지 태그 동기화 템플릿 계층** — 5파일 수기(`deploy/README.md`). 슬라이스 16 이
   드리프트 배지 + initContainer/본체 이미지 계약 테스트로 완화. "매니페스트 안 고치고
@@ -766,8 +806,9 @@ CHANGELOG 「7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄�
 - 📝 **CI 없음** — e2e(슬라이스 23)·전체 스위트는 **수기 게이트**다(`deploy/README` 의
   "이미지 빌드 전" 단계). 기술적 강제 수단 부재 — 러너 상주·브라우저 캐시·시크릿 관리가
   얽힌 별도 작업.
-- 📝 **`imagePullPolicy: IfNotPresent` + 태그 재사용 = 노드 캐시 stale** — 고유 태그
-  관례(dNN 단조 증가)로만 완화. 같은 태그 재빌드는 노드가 옛 이미지를 쓸 수 있다.
+- 📝 **`imagePullPolicy: IfNotPresent` + 태그 재사용 = 노드 캐시 stale** — 2026-12-12 부터 **포탈 릴리스는 해소**(모든 릴리스를 digest 로
+  고정, 같은 태그 재배포 허용). 남는 곳: 태그만 쓰는 첫 설치·오버레이 apply(라이브가 고정돼 있지 않을 때)·비상 빌드·digest 를 읽지 못했고
+  이력에도 없는 릴리스(응답·이벤트 `release_unpinned`). 고유 태그 관례(dNN 단조 증가)는 그대로 권장이다.
 - 📝 **`/cephfs` hostPath `type: Directory`** — 비-cephfs 노드가 스케줄 풀에 들어오면
   파드 admission 실패.
 - 🔧 **러너 root 쓰기가 심링크를 따라간다**(`src/dms_job_runner/runner.py` `_write_text` → `open(path, "w")`; 2026-09-09 root

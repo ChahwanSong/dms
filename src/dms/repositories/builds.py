@@ -12,8 +12,9 @@ LOG_TEXT_MAX = 64 * 1024
 
 def build_tag(build_id: str) -> str:
     """빌드마다 유일한 **기본** 태그(builds.tag 가 NULL 일 때의 파생값). 매니페스트가
-    전부 imagePullPolicy: IfNotPresent 라 같은 태그를 다시 push 하면 클러스터가 영영
-    집어오지 않는다 -- 그래서 커밋 SHA 가 아니라 빌드 고유 id 에서 뽑는다(같은 커밋을
+    전부 imagePullPolicy: IfNotPresent 라 같은 태그를 다시 push 하는 것만으로는 클러스터가
+    집어오지 않는다(포탈에서 그 태그를 다시 릴리스하면 digest 로 고정해 집어온다 -- 2026-12-12,
+    routes_releases). 그래서 커밋 SHA 가 아니라 빌드 고유 id 에서 뽑는다(같은 커밋을
     두 번 빌드하는 건 정상 행위다). 운영자가 태그를 지정하면(예: d73) 그 위험을 알고
     쓰는 것이다 -- 최종 태그는 effective_tag() 가 정한다."""
     return "b" + build_id[:8]

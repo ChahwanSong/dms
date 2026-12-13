@@ -10,7 +10,7 @@ from ..domain import DataJobState, TERMINAL_DATA_JOB_STATES
 # 종단 상태의 뜻별 묶음(2026-10-27 d192). 예전엔 「실패 = 종단 - Succeeded」 하나라 사람이 취소한 잡·확인을 기다리다
 # 만료된 미리보기·점검 거부가 모두 「실패」로 세졌다 -- 실패가 아닌 것을 실패율에 섞으면 대시보드가 거짓 경보를 낸다.
 # 실패 = 도구·시스템이 끝내지 못함(Failed·TimedOut), 거부 = 점검이 막음(Rejected), 취소 = 사람이 멈췄거나 확인하지 않음
-# (Cancelled·PreviewExpired). 넷의 합집합이 종단 - Succeeded 와 같다(test_repo_metrics 가 고정). sorted 로 고정해
+# (Cancelled·PreviewExpired -- 배치 일시중단이 끈 자식도 여기다: 재시작은 새 잡을 만들고 그 결과는 새 잡이 센다). 넷의 합집합이 종단 - Succeeded 와 같다(test_repo_metrics 가 고정). sorted 로 고정해
 # 플레이스홀더 순서(파라미터 이름)가 실행마다 흔들리지 않게 한다.
 _FAILED_STATES = tuple(sorted((DataJobState.FAILED.value, DataJobState.TIMED_OUT.value)))
 _REJECTED_STATES = (DataJobState.REJECTED.value,)
@@ -38,8 +38,8 @@ _LIVE_JOB_STATES = tuple(sorted(
 _CONFIRM = DataJobState.CONFIRM_PENDING.value
 _SUBMITTED_JOB_STATES = tuple(sorted((
     DataJobState.PREVIEW_RUNNING.value, DataJobState.EXECUTING.value, DataJobState.RUNNING.value)))
-# 배치 오케스트레이터가 굴리는(또는 기록하러 도는) 배치 상태 = batch_orchestrator._BATCH_DRIVEN 의 거울. 취소·완료된 배치에
-# 남은 Queued 항목은 아무도 집지 않으므로 「기다리는」 것이 아니다 -- 세지 않는다.
+# 배치 오케스트레이터가 굴리는(또는 기록하러 도는) 배치 상태 = batch_orchestrator._BATCH_DRIVEN 의 거울. 취소·완료된 배치와
+# 일시중단된 배치(Pausing·Paused, 2026-12-12)에 남은 Queued 항목은 아무도 집지 않으므로 「기다리는」 것이 아니다 -- 세지 않는다.
 _DRIVEN_BATCH_STATES = ("PreviewReady", "Previewing", "Running")
 # 계획 유예·오류 이벤트(planner._record_defer_event · run_once 의 plan_error) -- 요청이 Pending 에 머무는 이유를 남기는 유일한
 # 흔적이다. 고르는 것은 요청마다 가장 최근 하나(MAX(id)).

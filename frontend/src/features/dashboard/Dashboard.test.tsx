@@ -152,6 +152,28 @@ test("라이브가 동봉 매니페스트와 다르면 드리프트 배지와 �
   )).toBeInTheDocument();
 });
 
+test("digest 로 고정된 배포본은 태그가 같으면 드리프트가 아니다 — 태그가 다르면 digest 를 뗀 글자로 말한다 (2026-12-12)", async () => {
+  const D = `sha256:${"ab".repeat(32)}`;
+  // 매니페스트엔 digest 가 없다 -- 글자 그대로 비교하면 포탈로 릴리스한 모든 컴포넌트가 늘 드리프트였다.
+  renderDash({ infra: {
+    components: DRIFTED.components.map((c) => c.component === "dms-agent"
+      ? { ...c, image: `reg.example:5000/dms-agent:dev6@${D}`, manifest_image: "reg.example:5000/dms-agent:dev6" } : c),
+    job_image: { live: `reg.example:5000/dms-mpifileutils:job5@${D}`, manifest: "reg.example:5000/dms-mpifileutils:job5" },
+  } });
+  // 칸 글자는 digest 없이, 전체는 title
+  expect(await screen.findByText("reg.example:5000/dms-agent:dev6")).toHaveAttribute("title", `reg.example:5000/dms-agent:dev6@${D}`);
+  expect(screen.queryByText("드리프트")).toBeNull();
+  expect(screen.queryByText(/되돌립니다/)).toBeNull();
+});
+
+test("digest 로 고정돼도 태그가 다르면 잡 이미지 되돌림 경고가 뜬다(digest 는 글자에서 뺀다)", async () => {
+  renderDash({ infra: { ...DRIFTED, job_image: {
+    live: `reg.example:5000/dms-mpifileutils:job4@sha256:${"ab".repeat(32)}`, manifest: "reg.example:5000/dms-mpifileutils:job5" } } });
+  expect(await screen.findByText(
+    "잡 이미지 reg.example:5000/dms-mpifileutils:job4 · 매니페스트 reg.example:5000/dms-mpifileutils:job5 — 다음 kubectl apply가 매니페스트 값으로 되돌립니다",
+  )).toBeInTheDocument();
+});
+
 test("잡 이미지 소스가 db(릴리스 오버라이드)면 되돌림 대신 우선을 말한다", async () => {
   // 슬라이스 35: DB 오버라이드는 apply 로 되돌아가지 않는다 -- env 시절 문구를
   // 그대로 쓰면 거짓 경고가 된다.

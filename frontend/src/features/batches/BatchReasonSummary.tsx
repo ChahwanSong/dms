@@ -4,7 +4,7 @@
 // 서버 ?view=reasons(batch_reasons -- 집계만, 경로 없음) 하나다.
 //
 // 모양(dataviz 규칙):
-//  - 머리 = 상태별 수 타일(성공·실패·거부·취소·진행 중 -- 수 + 전체 대비 %) + 얇은 분할 막대(8px, 조각 사이 2px 틈, 조각마다 마우스
+//  - 머리 = 상태별 수 타일(성공·실패·거부·취소·(있으면)중단·진행 중 -- 수 + 전체 대비 %) + 얇은 분할 막대(8px, 조각 사이 2px 틈, 조각마다 마우스
 //    툴팁, 막대 전체의 접근 이름이 모든 조각의 수·비율을 말한다). 타일이 범례다(색 견본 + 상태 아이콘 + 라벨 -- 색만으로 가르지 않는다).
 //  - 상태(실패·거부·취소)마다 사유 순위 가로 막대: 한 차트 = 한 색(그 상태의 채움), 10px·끝 4px 둥글게·바닥 쪽 각지게, 막대 길이 =
 //    그 상태 안의 비율. 행 전체가 버튼(맞히기 쉬운 크기)이고 마우스·포커스 툴팁이 전체 사유 문장·코드·예시 항목을 보인다 -- 툴팁은
@@ -18,11 +18,12 @@
 // 성공·실패의 적록 색약 ΔE 6.7 은 6~8 하한대라 2px 틈 + 아이콘 + 라벨이 함께 간다(합법 조건), 취소의 회색(채도 0)은 일부러 중립이다.
 // attn 은 bad 와 정상 시각 ΔE 6.1 이라 채움에서 뺐고, 아이콘에도 쓰지 않는다(attn 은 「운영자 행동 필요」 하나의 색 -- 머리 배지
 // 「확인 대기」와 같은 앰버가 「거부」 아이콘에 오면 행동 필요로 읽힌다, 2026-12-09 리뷰). 거부 아이콘은 warn 의 어두운 단계 warnink.
+// 중단(stopped, 2026-12-12)은 보라: 나머지 다섯 채움과의 최소 ΔE 가 적록 색약 13.0·정상 시각 19.2(busy), 흰 바탕 4.23:1(tailwind.config).
 // 이 요약의 상태색은 **분할 막대 조각을 가르는 한 벌**이라 항목 목록 StatusPill(jobState.pillVariant -- 거부·취소 빨강, 대기 회색)과
 // 다르다: 붙은 조각인 실패·거부·취소가 한 빨강이면 막대에서 갈리지 않는다. 그래서 색만으로 상태를 말하지 않고 늘 라벨·아이콘이
 // 함께 가며, 카드 안에 「색은 이 요약의 구분용」이라고 적는다(LEGEND_NOTE).
 import { useId, useLayoutEffect, useMemo, useState } from "react";
-import { Ban, CheckCircle2, CircleHelp, Hourglass, MinusCircle, XCircle, type LucideIcon } from "lucide-react";
+import { Ban, CheckCircle2, CircleHelp, Hourglass, MinusCircle, PauseCircle, XCircle, type LucideIcon } from "lucide-react";
 import { Card } from "../../components/ui/Card";
 import { Segmented } from "../../components/ui/Segmented";
 import { HoverTip, useHoverAnchor } from "../../components/ui/HoverTip";
@@ -44,6 +45,8 @@ export const STATUS_PARTS: readonly StatusPart[] = [
   { key: "Failed", label: "실패", statuses: ["Failed"], icon: XCircle, fill: "bg-bad", iconCls: "text-bad" },
   { key: "Rejected", label: "거부", statuses: ["Rejected"], icon: Ban, fill: "bg-warn", iconCls: "text-warnink" },
   { key: "Cancelled", label: "취소", statuses: ["Cancelled"], icon: MinusCircle, fill: "bg-muted", iconCls: "text-muted" },
+  // 일시중단으로 멈춘 항목(2026-12-12) -- 실패가 아니라 아래 사유 막대(REASON_PARTS)에는 넣지 않는다(재시작하면 다시 돈다).
+  { key: "Stopped", label: "중단", statuses: ["Stopped"], icon: PauseCircle, fill: "bg-stopped", iconCls: "text-stopped" },
   { key: "Active", label: "진행 중", statuses: ["Queued", "Materialized"], icon: Hourglass, fill: "bg-busy",
     iconCls: "text-busy" },
 ];
@@ -80,9 +83,13 @@ function fullReason(code: string | null): string {
 const barPct = (n: number, total: number): number =>
   (n <= 0 || total <= 0 ? 0 : Math.min(100, Math.max(1.5, (n / total) * 100)));
 
-export function statusPartsOf(r: BatchReasons): { part: StatusPart; count: number }[] {
+// batchStatus(2026-12-12): 일시중단된 배치(Paused)에서 남은 항목은 도는 것이 없다 -- 「진행 중」이 아니라 「대기」라고 부른다. 「중단」
+// 조각은 있을 때만 낸다: 일시중단한 적 없는 배치(대부분)의 요약에 늘 0인 타일이 하나 더 서지 않게.
+export function statusPartsOf(r: BatchReasons, batchStatus?: string): { part: StatusPart; count: number }[] {
   const rows = STATUS_PARTS.map((part) => ({
-    part, count: part.statuses.reduce((acc, s) => acc + (r.status_counts[s] ?? 0), 0) }));
+    part: part.key === "Active" && batchStatus === "Paused" ? { ...part, label: "대기" } : part,
+    count: part.statuses.reduce((acc, s) => acc + (r.status_counts[s] ?? 0), 0) }))
+    .filter((x) => x.part.key !== "Stopped" || x.count > 0);
   const known = rows.reduce((acc, x) => acc + x.count, 0);
   if (r.item_total > known) rows.push({ part: OTHER_PART, count: r.item_total - known });
   return rows;
@@ -161,7 +168,7 @@ export function BatchReasonSummary({ batchId, batchStatus, activeStatus, activeR
         {`실패·거부·취소 항목 ${n0(counted)}개 — 전체 ${n0(data.item_total)}개의 ${pctText(counted, data.item_total)}`}
         {view === "chart" && " · 사유 막대를 누르면 아래 항목 목록이 그 사유로 걸러집니다"}
       </p>
-      <StatusOverview r={data} />
+      <StatusOverview r={data} batchStatus={batchStatus} />
       {view === "chart"
         ? REASON_PARTS.map((part) => (
             <ReasonChart key={part.key} part={part} r={data} activeStatus={activeStatus} activeReason={activeReason}
@@ -172,8 +179,8 @@ export function BatchReasonSummary({ batchId, batchStatus, activeStatus, activeR
 }
 
 // --- 머리: 상태별 타일 + 얇은 분할 막대 ---
-function StatusOverview({ r }: { r: BatchReasons }) {
-  const parts = statusPartsOf(r);
+function StatusOverview({ r, batchStatus }: { r: BatchReasons; batchStatus: string | undefined }) {
+  const parts = statusPartsOf(r, batchStatus);
   const tip = useHoverAnchor<string>();
   const shown = parts.filter((x) => x.count > 0);
   const label = `항목 상태 구성: ${parts.map((x) =>
@@ -181,7 +188,7 @@ function StatusOverview({ r }: { r: BatchReasons }) {
   const active = shown.find((x) => x.part.key === tip.active?.key);
   return (
     <div className="mt-3">
-      <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5" aria-label="상태별 항목 수">
+      <ul className={`grid grid-cols-2 gap-2 sm:grid-cols-3 ${parts.length > 5 ? "lg:grid-cols-6" : "lg:grid-cols-5"}`} aria-label="상태별 항목 수">
         {parts.map(({ part, count }) => {
           const Icon = part.icon;
           return (

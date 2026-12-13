@@ -27,6 +27,7 @@ raise하는 경우)까지는 못 잡는다 -- 그건 이 테스트의 목적이 
 """
 import ast
 import json
+import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -133,3 +134,15 @@ def test_execution_marker_reasons_are_in_the_checked_in_list():
 
     known = set(json.loads(REASON_CODES_FILE.read_text()))
     assert sorted(EXECUTION_REASONS - known) == []
+
+
+def test_batch_stop_reasons_are_registered_on_both_sides():
+    """배치가 자식을 멈춘 사유(취소 cancelled_by_batch·일시중단 stopped_by_batch_pause, 2026-12-12)는 batch_cancel 의 상수로 넘어가
+    AST 그물(리터럴만 읽는다) 밖이다. 요청·잡·항목 사유로 그대로 남으므로 목록과 한국어 문구(api.ts REASON_MESSAGES)가 다 있어야 한다."""
+    from dms.batch_cancel import CANCEL_REASON, PAUSE_REASON
+
+    known = set(json.loads(REASON_CODES_FILE.read_text()))
+    messages = (REASON_CODES_FILE.parent / "api.ts").read_text()
+    for code in (CANCEL_REASON, PAUSE_REASON):
+        assert code in known, code
+        assert re.search(rf'^\s*{re.escape(code)}: "', messages, re.M), f"api.ts REASON_MESSAGES 에 {code} 가 없다"

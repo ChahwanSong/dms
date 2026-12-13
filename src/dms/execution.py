@@ -75,6 +75,14 @@ class StubExecutionAdapter:
     def read_summary(self, ref: str):
         return self._summaries.get(ref, {"files": 0, "bytes": 0})
 
+    def unrecorded_refs(self, job_id: str, recorded) -> list:
+        # 스텁엔 ref 밖에 남는 객체가 없다(execution_volcano.unrecorded_refs 의 짝).
+        return []
+
+    def jobs_still_in_cluster(self, job_ids) -> set:
+        # 스텁의 종료는 즉시다(execution_volcano.jobs_still_in_cluster 의 짝).
+        return set()
+
     def terminate(self, ref: str) -> None:
         if ref in self._fail_terminate_refs:
             raise ExecutionError("terminate_failed", ref)

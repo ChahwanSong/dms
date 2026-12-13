@@ -14,6 +14,8 @@ export const requestStateHelp = (state: string): string | null => pick(HELP.requ
 export function jobStateHelp(state: string, { batchChild = false }: { batchChild?: boolean } = {}): string | null {
   return (batchChild ? pick(HELP.job_batch_child, state) : null) ?? pick(HELP.job, state);
 }
+/** 배치 일시중단으로 꺼진 자식(2026-12-12)의 설명 -- 요청·잡 상태 값은 Cancelled 그대로라 위 두 표(키 = 서버 상태)에 넣지 않고 따로 둔다. */
+export const stoppedChildHelp = (kind: "request" | "job"): string => HELP.stopped_child[kind];
 export const batchStateHelp = (state: string): string | null => pick(HELP.batch, state);
 /** 요청 상세 단계 머리(사전 점검·미리보기 / 실행)와 컨펌 관문의 설명. flow 는 stageModel 의 흐름("scan" | 그 밖 = 미리보기 있음).
  *  previewOmitted = 미리보기 생략 승인 잡(stageModel.isPreviewOmitted) -- 구획 ① 은 사전 점검만 돌았다(머리 「사전 점검(미리보기 생략)」). */

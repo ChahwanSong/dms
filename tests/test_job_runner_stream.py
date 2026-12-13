@@ -1076,15 +1076,19 @@ def test_a_reader_left_blocked_keeps_its_pipe_fd_open_after_return(monkeypatch):
         seen[s.name] = source if isinstance(source, int) else source.fileno()
         return real(source, s, read_size)
     monkeypatch.setattr(stream, "_read_loop", spy)
-    child = ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)']); "
-             "print('c', flush=True)")
+    # 손자는 시험이 끝날 때까지 쥔다(끝에서 죽인다) -- 3초만 쥐게 했더니 전수 실행 뒤쪽에선 힙이 커 gc.collect 한 번이 2.5초라 먼저 끝났다.
+    child = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
+             "print(p.pid, flush=True)")
     cap = stream.run_streaming(_py(child), sink=stream.NullSink(), tracker=None, join_seconds=0.3)
-    gc.collect()
-    assert cap.returncode == 0 and stream.threads_left()          # 리더는 아직 막혀 있다(손자가 3초 쥔다)
-    fd = seen["stdout.log"]
-    assert stat.S_ISFIFO(os.fstat(fd).st_mode)                    # 반환 뒤에도 그 리더의 파이프 그대로
-    with open(os.devnull, "rb") as f:
-        assert f.fileno() not in (seen["stdout.log"], seen["stderr.log"])
+    try:
+        gc.collect()
+        assert cap.returncode == 0 and stream.threads_left()      # 리더는 아직 막혀 있다
+        fd = seen["stdout.log"]
+        assert stat.S_ISFIFO(os.fstat(fd).st_mode)                # 반환 뒤에도 그 리더의 파이프 그대로
+        with open(os.devnull, "rb") as f:
+            assert f.fileno() not in (seen["stdout.log"], seen["stderr.log"])
+    finally:
+        os.kill(int(cap.stdout), signal.SIGKILL)
 
 
 def test_exit_process_uses_sys_exit_when_no_thread_is_left(monkeypatch):

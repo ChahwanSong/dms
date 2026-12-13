@@ -301,6 +301,7 @@ def test_empty_batch_is_skipped(repos, db):
 @pytest.mark.parametrize("status,code", [
     ("Previewing", "batch_schedule_batch_running"), ("Running", "batch_schedule_batch_running"),
     ("PreviewReady", "batch_schedule_awaiting_confirm"), ("Cancelling", "batch_schedule_batch_cancelling"),
+    ("Pausing", "batch_schedule_batch_paused"), ("Paused", "batch_schedule_batch_paused"),
     ("Weird", "batch_not_rescannable"),
 ])
 def test_non_terminal_batch_skips_with_status_specific_reason(repos, db, status, code):

@@ -78,7 +78,7 @@ _PREVIEW_PHASE = {DataJobState.PENDING.value, DataJobState.PREFLIGHT.value, Data
 
 
 class _ClaimLost(Exception):
-    """자식 요청 INSERT 뒤 항목 claim 이 0 행 -- 트랜잭션을 롤백시키는 신호(밖으로 새지 않는다)."""
+    """자식 요청 INSERT 뒤 항목 claim 이 0 행이거나 배치가 더는 굴러가지 않는다 -- 트랜잭션을 롤백시키는 신호(밖으로 새지 않는다)."""
 
 
 def _preview_expired(job, now) -> bool:
@@ -349,6 +349,9 @@ class BatchOrchestrator:
                 if not self._repos.batches.claim_queued_item(batch["batch_id"], item["seq"], rid,
                                                              payload_raw=raw):
                     raise _ClaimLost()
+                # 일시중단은 Queued 항목을 막지 않으므로 claim 만으로는 멈추지 않는다 -- 배치 행을 잠가 다시 본다(2026-12-12).
+                if not self._repos.batches.still_active_locked(batch["batch_id"]):
+                    raise _ClaimLost()
         except _ClaimLost:
             return
 
@@ -371,6 +374,11 @@ class BatchOrchestrator:
                 terminal += 1; continue
             if st == "Queued":
                 queued.append(item); continue
+            if st == "Stopped":
+                # 일시중단이 끈 항목은 재시작이 모두 Queued 로 되돌리므로 굴러가는 배치엔 없다. 남았으면 되돌리고 다음 틱이 새 목록으로
+                # 판정한다 -- 아래로 흘리면 옛 자식의 종단을 이 항목의 종단으로 세어 배치가 영영 끝나지 않는다.
+                self._repos.batches.requeue_stopped_items(bid)
+                return
             kind, info = self._child_state(item["request_id"])
             if kind == "terminal":
                 self._record_terminal(bid, item, info); terminal += 1

@@ -599,7 +599,7 @@ def test_real_client_pod_briefs_carry_the_pod_status_reason():
     from dms.execution_volcano import KubernetesClient
 
     def pod(name, phase, **status):
-        return SimpleNamespace(metadata=SimpleNamespace(name=name, deletion_timestamp=None),
+        return SimpleNamespace(metadata=SimpleNamespace(name=name, deletion_timestamp=None, labels=None),
                                spec=SimpleNamespace(node_name="w1", containers=[]),
                                status=SimpleNamespace(phase=phase, container_statuses=[], **status))
 

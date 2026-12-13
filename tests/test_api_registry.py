@@ -3,6 +3,14 @@ import pytest
 ADMIN = {"Authorization": "Bearer tok-shared"}
 
 
+def _patch_digests(monkeypatch, fn, *, absent=None):
+    """대상 태그 조회(manifest_digest_lookup)와 사용 중 태그 대조(manifest_digest)가 같은 digest 표를 보게 한다.
+    absent = None 일 때 대상 태그 조회가 「없음 확정」이냐(2026-11-11 -- 404 와 무응답 502 를 가르는 값)."""
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest", fn)
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest_lookup",
+                        lambda registry, repo, tag: (fn(registry, repo, tag), bool(absent)))
+
+
 class _FakeRunner:
     def __init__(self, images):
         self._images = images
@@ -77,6 +85,8 @@ def test_delete_refuses_in_use_tag_before_touching_registry(reg_client, monkeypa
     called = {"digest": 0, "delete": 0}
     monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest",
                         lambda *a: called.__setitem__("digest", called["digest"] + 1))
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest_lookup",
+                        lambda *a: called.__setitem__("digest", called["digest"] + 1))
     monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
                         lambda *a: called.__setitem__("delete", called["delete"] + 1))
     r = reg_client.delete("/api/admin/registry/images/dms/d74")
@@ -92,8 +102,8 @@ def test_delete_unknown_repo_is_422(reg_client):
 
 def test_delete_unused_tag_resolves_digest_then_deletes(reg_client, monkeypatch):
     seen = {}
-    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest",
-                        lambda registry, repo, tag: "sha256:" + "a" * 64)
+    # 태그마다 다른 digest(사용 중 d74 와 공유하지 않음 — 공유는 test_delete_refuses_unused_tag_sharing_a_digest_… 가 본다).
+    _patch_digests(monkeypatch, lambda registry, repo, tag: "sha256:" + ("a" if tag == "b99d97238" else "c") * 64)
     def _del(registry, repo, digest):
         seen["digest"] = digest
         return "ok"
@@ -105,8 +115,7 @@ def test_delete_unused_tag_resolves_digest_then_deletes(reg_client, monkeypatch)
 
 
 def test_delete_maps_registry_delete_disabled_to_409(reg_client, monkeypatch):
-    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest",
-                        lambda *a: "sha256:" + "b" * 64)
+    _patch_digests(monkeypatch, lambda registry, repo, tag: "sha256:" + ("b" if tag == "b99d97238" else "c") * 64)
     monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
                         lambda *a: "disabled")
     r = reg_client.delete("/api/admin/registry/images/dms/b99d97238")
@@ -114,10 +123,22 @@ def test_delete_maps_registry_delete_disabled_to_409(reg_client, monkeypatch):
 
 
 def test_delete_missing_tag_is_404(reg_client, monkeypatch):
-    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest",
-                        lambda *a: None)
+    # 레지스트리가 그 태그는 없다고 답했다 -- 이미 없음(같은 digest 의 별칭과 함께 지워졌을 수 있다).
+    _patch_digests(monkeypatch, lambda *a: None, absent=True)
     r = reg_client.delete("/api/admin/registry/images/dms/b99d97238")
     assert r.status_code == 404 and r.json()["detail"] == "registry_tag_not_found"
+
+
+def test_delete_with_unresponsive_registry_is_502_not_already_gone(reg_client, monkeypatch):
+    # 2026-11-11 리뷰: 무응답·5xx·인증 실패도 digest 가 None 이다 -- 이를 404 registry_tag_not_found 로 내면 화면이 아무것도
+    # 못 지운 삭제를 「이미 없음」(성공 쪽)으로 센다. 지웠는지 모르는 것은 레지스트리 오류(502)다.
+    deleted = []
+    _patch_digests(monkeypatch, lambda *a: None, absent=False)
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
+                        lambda registry, repo, digest: deleted.append(digest) or "ok")
+    r = reg_client.delete("/api/admin/registry/images/dms/b99d97238")
+    assert r.status_code == 502 and r.json()["detail"] == "registry_error"
+    assert deleted == []
 
 
 def test_list_and_delete_are_admin_only(client):
@@ -125,3 +146,100 @@ def test_list_and_delete_are_admin_only(client):
     client.post("/api/auth/login", json={"username": "u1", "password": "p"})
     assert client.get("/api/admin/registry/images").status_code in (401, 403)
     assert client.delete("/api/admin/registry/images/dms/x").status_code in (401, 403)
+
+
+
+def test_effective_db_job_image_tag_is_in_use(reg_client):
+    # T4(2026-11-03): 포탈로 릴리스한 잡 이미지(control_state.job_image)는 동봉 매니페스트와 달라도 지금 잡이 쓰는 태그다 —
+    # 「안 쓰는 태그」로 보여 지울 수 있으면 다음 잡이 ImagePullBackOff.
+    reg_client.app.state.repos.control.set_job_image("pkg-01:5000/dms-mpifileutils:b99d97238", actor="t")
+    body = reg_client.get("/api/admin/registry/images", headers=ADMIN).json()
+    mfu = {t["tag"]: t["in_use"] for r in body["repositories"] if r["repository"] == "dms-mpifileutils" for t in r["tags"]}
+    assert mfu["b99d97238"] is True and mfu["d53"] is True       # DB 실효값 + 동봉값 둘 다 보호
+    r = reg_client.delete("/api/admin/registry/images/dms-mpifileutils/b99d97238")
+    assert r.status_code == 409 and r.json()["detail"] == "registry_tag_in_use"
+
+
+def test_delete_refuses_unused_tag_sharing_a_digest_with_an_in_use_tag(reg_client, monkeypatch):
+    # 레지스트리 삭제는 digest 단위 — 안 쓰는 별칭(b99d97238)이 사용 중 d74 와 같은 digest 면 지우면 d74 도 사라진다.
+    digests = {("dms", "b99d97238"): "sha256:same", ("dms", "d74"): "sha256:same"}
+    deleted = []
+    _patch_digests(monkeypatch, lambda registry, repo, tag: digests.get((repo, tag)))
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
+                        lambda registry, repo, digest: deleted.append(digest) or "ok")
+    r = reg_client.delete("/api/admin/registry/images/dms/b99d97238")
+    assert r.status_code == 409 and r.json()["detail"] == "registry_digest_in_use"
+    assert deleted == []
+    # digest 가 다르면 그대로 지운다.
+    digests[("dms", "b99d97238")] = "sha256:other"
+    r = reg_client.delete("/api/admin/registry/images/dms/b99d97238")
+    assert r.status_code == 200 and deleted == ["sha256:other"]
+
+
+# --- digest 로 고정된 이미지(2026-12-12) ---
+
+PINNED = "sha256:" + "d" * 64
+
+
+def test_pinned_live_and_job_images_mark_their_tag_not_the_digest_hex(reg_client):
+    # 「마지막 콜론 뒤」로 읽으면 고정 이미지의 태그가 64자리 hex 로 나와, 라이브가 쓰는 태그가 「안 쓰는 태그」로 보인다.
+    reg_client.app.state.rollout_runner._images[("Deployment", "dms-api")] = {"api": f"pkg-01:5000/dms:b99d97238@{PINNED}"}
+    reg_client.app.state.repos.control.set_job_image(f"pkg-01:5000/dms-mpifileutils:b99d97238@{PINNED}", actor="t")
+    body = reg_client.get("/api/admin/registry/images", headers=ADMIN).json()
+    by = {r["repository"]: {t["tag"]: t["in_use"] for t in r["tags"]} for r in body["repositories"]}
+    assert by["dms"]["b99d97238"] is True and by["dms-mpifileutils"]["b99d97238"] is True
+    for repo in ("dms", "dms-mpifileutils"):
+        r = reg_client.delete(f"/api/admin/registry/images/{repo}/b99d97238")
+        assert r.status_code == 409 and r.json()["detail"] == "registry_tag_in_use"
+
+
+@pytest.mark.parametrize("repo,where", [("dms", "live"), ("dms-mpifileutils", "job")])
+def test_delete_refuses_a_tag_whose_digest_is_pinned(reg_client, monkeypatch, repo, where):
+    # 같은 태그로 다시 빌드한 뒤: 라이브는 옛 digest 에 고정돼 있고 그 태그(d74)는 새 digest 로 옮겨 갔다. 옛 digest 를
+    # 가리키는 다른 태그를 지우면 라이브 이미지가 사라진다 -- 사용 중 태그의 지금 digest 만 대조해서는 안 잡힌다.
+    if where == "live":
+        reg_client.app.state.rollout_runner._images[("Deployment", "dms-api")] = {"api": f"pkg-01:5000/dms:d74@{PINNED}"}
+    else:
+        reg_client.app.state.repos.control.set_job_image(f"pkg-01:5000/{repo}:d53@{PINNED}", actor="t")
+    digests = {"b99d97238": PINNED}
+    deleted = []
+    _patch_digests(monkeypatch, lambda registry, r, tag: digests.get(tag, "sha256:" + "e" * 64))
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
+                        lambda registry, r, digest: deleted.append(digest) or "ok")
+    r = reg_client.delete(f"/api/admin/registry/images/{repo}/b99d97238")
+    assert r.status_code == 409 and r.json()["detail"] == "registry_digest_in_use" and deleted == []
+    digests["b99d97238"] = "sha256:" + "f" * 64
+    assert reg_client.delete(f"/api/admin/registry/images/{repo}/b99d97238").status_code == 200
+
+
+def test_rolling_release_protects_its_target_tag_and_digest(reg_client, monkeypatch):
+    # 진행 중 릴리스의 목표는 아직 라이브에 안 보인다 -- 지우면 롤아웃 도중 pull 이 실패한다. 끝나면(여기선 실패) 풀린다.
+    repos = reg_client.app.state.repos
+    row = repos.releases.create_batch(
+        items=[{"component": "dms-agent", "image": f"pkg-01:5000/dms-agent:b99d97238@{PINNED}",
+                "tag": "b99d97238", "digest": PINNED, "redeploy": False}], actor="t")[0]
+    body = reg_client.get("/api/admin/registry/images", headers=ADMIN).json()
+    agent = next(r for r in body["repositories"] if r["repository"] == "dms-agent")
+    assert {t["tag"]: t["in_use"] for t in agent["tags"]}["b99d97238"] is True
+    r = reg_client.delete("/api/admin/registry/images/dms-agent/b99d97238")
+    assert r.status_code == 409 and r.json()["detail"] == "registry_tag_in_use"
+    _patch_digests(monkeypatch, lambda registry, repo, tag: PINNED if tag == "alias" else "sha256:" + "e" * 64)
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest", lambda *a: "ok")
+    r = reg_client.delete("/api/admin/registry/images/dms-agent/alias")          # 같은 digest 의 별칭
+    assert r.status_code == 409 and r.json()["detail"] == "registry_digest_in_use"
+    repos.releases.finish(row["id"], state="Failed", reason_code="rollout_timeout")
+    assert reg_client.delete("/api/admin/registry/images/dms-agent/alias").status_code == 200
+
+
+def test_delete_refuses_when_an_in_use_tag_cannot_be_looked_up(reg_client, monkeypatch):
+    # 2026-12-13 이식 검토: 사용 중 태그의 조회가 실패하면 그 태그가 같은 digest 를 쓰는지 **모르는** 것이다. 「공유 안 함」으로 접으면
+    # 아직 고정되지 않은 라이브 이미지(포탈 첫 릴리스 전·손 apply)가 별칭과 함께 지워진다. 레지스트리가 없다고 답한 것만 건너뛴다.
+    deleted, other = [], {"answer": (None, False)}
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest_lookup",
+                        lambda registry, repo, tag: ("sha256:" + "a" * 64, False) if tag == "b99d97238" else other["answer"])
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
+                        lambda registry, repo, digest: deleted.append(digest) or "ok")
+    r = reg_client.delete("/api/admin/registry/images/dms/b99d97238")
+    assert r.status_code == 502 and r.json()["detail"] == "registry_error" and deleted == []
+    other["answer"] = (None, True)
+    assert reg_client.delete("/api/admin/registry/images/dms/b99d97238").status_code == 200 and len(deleted) == 1

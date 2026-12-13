@@ -40,7 +40,7 @@ import time
 
 from .artifact_base import (PROCESS_RUNNER, availability_check, identity_job_ids, resolve_artifact_base,
                             static_base_problem, strip_scheme)
-from .batch_cancel import CANCEL_MARK_EVENT, CANCEL_REASON
+from .batch_cancel import stop_reached, stop_reason
 from .db import iso_epoch, iso_plus, utc_now_iso
 from .domain import DataJobState, TERMINAL_DATA_JOB_STATES, chown_problem, managed_abs_path, skip_previewable
 from .execution import ExecStatus, ExecutionError, JobSpec
@@ -912,42 +912,36 @@ class JobStepper:
         # 종단 잡은 다시 스텝되지 않아 박제 기회가 영영 사라진다.
         if diag is not None:
             self._archive_diag(job, *diag)
-        # 배치 취소가 지운 vcjob·파드를 실패로 본 것이면 Cancelled 로 기록한다(2026-10-16 검증 지적: 취소가 죽인 자식이
-        # Failed·Rejected 로 실패 수에 들어가 「실패분 재실행」 대상이 됐다). **증거**가 있을 때만: 배치가 취소 중·취소됐고
-        # 취소가 이 자식의 객체를 지우러 왔다(CANCEL_MARK_EVENT -- 라우트·그물이 지우기 **전에** 남긴다). 취소가 아직 닿지 않은
+        # 배치 멈춤(취소·일시중단)이 지운 vcjob·파드를 실패로 본 것이면 Cancelled 로 기록한다(2026-10-16 검증 지적: 취소가 죽인 자식이
+        # Failed·Rejected 로 실패 수에 들어가 「실패분 재실행」 대상이 됐다). **증거**가 있을 때만: 배치가 멈추는 상태이고
+        # 멈춤이 이 자식의 객체를 지우러 왔다(batch_cancel.stop_reached -- 라우트·그물이 지우기 **전에** 남긴다). 취소가 아직 닿지 않은
         # 자식의 진짜 실패는 그대로 실패다(거짓 취소 금지). Rejected 는 폴링 결과(사전 점검·실행 전 재점검 파드가 사라짐)만 --
         # 제출 시 검증·fail-closed 거부는 취소와 무관하다. 진단 박제는 위에서 그대로 했다.
         if ((job_state in (DataJobState.FAILED, DataJobState.TIMED_OUT)
              or (job_state == DataJobState.REJECTED and polled))
-                and self._batch_cancelling(job) and self._cancel_reached(job)):
-            job_state, reason_code = DataJobState.CANCELLED, CANCEL_REASON
+                and (stopped := self._batch_stop_reason(job)) is not None and stop_reached(self._repos, job["request_id"])):
+            job_state, reason_code = DataJobState.CANCELLED, stopped
         self._repos.data_jobs.set_job_state(job["job_id"], job_state,
                                             reason_code=reason_code, actor="stepper")
         self._repos.requests.finalize_from_job(
             job["request_id"], job_state, reason_code=reason_code, summary=summary,
             actor="stepper")
 
-    def _stop_for_batch_cancel(self, job) -> bool:
-        """취소 중·취소된 배치의 자식은 다음 단계(사전 점검·미리보기·실행 전 재점검·실행)를 제출하지 않고 Cancelled 로 끝낸다
+    def _stop_for_batch(self, job) -> bool:
+        """멈추는(취소 중·취소됨·일시중단) 배치의 자식은 다음 단계(사전 점검·미리보기·실행 전 재점검·실행)를 제출하지 않고 Cancelled 로 끝낸다
         (2026-10-16 검증 지적: 종료가 실패해 Cancelling 에 머문 배치의 자식이 사전 점검을 마치자 실행 vcjob 을 제출했다 --
         사용자 보고 증상 「Cancel 했는데 launcher/worker pod 가 돈다」의 재현). 지금 단계는 끝났으므로 지울 객체가 없다."""
-        if not self._batch_cancelling(job):
+        reason = self._batch_stop_reason(job)
+        if reason is None:
             return False
-        self._finalize(job, DataJobState.CANCELLED, reason_code=CANCEL_REASON)
+        self._finalize(job, DataJobState.CANCELLED, reason_code=reason)
         return True
 
-    def _cancel_reached(self, job) -> bool:
-        return self._repos.db.query_one(
-            "SELECT 1 AS x FROM events WHERE request_id = :r AND event_type = :t LIMIT 1",
-            {"r": job["request_id"], "t": CANCEL_MARK_EVENT}) is not None
-
-    def _batch_cancelling(self, job) -> bool:
+    def _batch_stop_reason(self, job) -> "str | None":
+        """이 잡의 배치가 멈추는 상태면 그 사유(취소·일시중단 -- batch_cancel.stop_reason), 아니면 None."""
         req = self._repos.requests.get(job["request_id"])
         bid = req.get("batch_id") if req is not None else None
-        if not bid:
-            return False
-        batch = self._repos.batches.get(bid)
-        return batch is not None and batch["status"] in ("Cancelling", "Cancelled")
+        return stop_reason(self._repos.batches.get(bid)) if bid else None
 
     def _record_submit_failure(self, job, phase, exc):
         """제출 실패 원문 보존(2026-09-15 프로덕션 사고: apiserver 422 의 causes --
@@ -1067,7 +1061,7 @@ class JobStepper:
             return promoted
         if fallback is None:
             return reason_code
-        if self._batch_cancelling(job) and self._cancel_reached(job):
+        if self._batch_stop_reason(job) is not None and stop_reached(self._repos, job["request_id"]):
             return reason_code
         entries = list(raw or ())
         failed_workers = [e[0] for e in entries if "-launcher-" not in str(e[0])]
@@ -1352,7 +1346,7 @@ class JobStepper:
 
     def _submit_preflight(self, job):
         jid = job["job_id"]
-        if self._stop_for_batch_cancel(job):
+        if self._stop_for_batch(job):
             return "Cancelled"
         try:
             ref = self._exec.submit(self._build_spec(job, "preflight", dryrun=False))
@@ -1388,7 +1382,7 @@ class JobStepper:
         if status in (ExecStatus.PENDING, ExecStatus.RUNNING):
             return "Preflight"
         if status == ExecStatus.SUCCEEDED:
-            if self._stop_for_batch_cancel(job):
+            if self._stop_for_batch(job):
                 return "Cancelled"
             # scan: 바로 execution. (sync/rm preview는 Task 7)
             if job["operation"] == "scan":
@@ -1429,7 +1423,7 @@ class JobStepper:
           4) 저장소 원자 승인(DataJobsRepository.enter_execution_skipping_preview -- batches FOR SHARE 아래 한 문장 CAS: 잡 Preflight·
              요청의 유일한 잡·(ssc) 요청 비종단 + 같은 배치·연산과 도구 짝·Materialized 연결·배치 Running·두 칸 같은 사람·계정 자격).
              통과하면 "Executing".
-          5) 0 행이면 먼저 취소를 다시 본다(_stop_for_batch_cancel -- 취소가 승인 트랜잭션과 겹쳐 커밋됐으면 FOR SHARE 가 그 커밋을
+          5) 0 행이면 먼저 취소를 다시 본다(_stop_for_batch -- 취소가 승인 트랜잭션과 겹쳐 커밋됐으면 FOR SHARE 가 그 커밋을
              기다린 뒤 0 행이다; 여기서 Cancelled 로 끝내지 않으면 취소 200 직후 미리보기 vcjob 이 생긴다). 아니면 잡을 다시 읽어 아직
              Preflight 면 정보 이벤트 batch_child_skip_preview_fallback 을 남기고 None(미리보기로 -- 물러서는 방향이 늘 안전 쪽이다;
              생략은 「더 빠른 길」이고 막히면 원래 길이 있다), 다른 상태면(겹친 stepper) 그 상태.
@@ -1452,7 +1446,7 @@ class JobStepper:
                 job["job_id"], request_id=job["request_id"], batch_id=bid, operation=job["operation"], by=by,
                 env_listed=env_listed):
             return DataJobState.EXECUTING.value
-        if self._stop_for_batch_cancel(job):
+        if self._stop_for_batch(job):
             return DataJobState.CANCELLED.value
         current = self._repos.data_jobs.get_job(job["job_id"])
         if current is None:
@@ -1659,7 +1653,7 @@ class JobStepper:
         # 파드 이름이 phase를 포함하므로, 초기 preflight 파드가 아직 남아 있어도 이름이
         # 충돌하지 않는다(안 그러면 create가 AlreadyExists→submit_failed로 실패).
         if "exec_preflight" not in refs:
-            if self._stop_for_batch_cancel(job):
+            if self._stop_for_batch(job):
                 return "Cancelled"
             try:
                 ref = self._exec.submit(self._build_spec(job, "exec_preflight", dryrun=False))
@@ -1680,7 +1674,7 @@ class JobStepper:
         if status in (ExecStatus.PENDING, ExecStatus.RUNNING):
             return "Executing"
         if status == ExecStatus.SUCCEEDED:
-            if self._stop_for_batch_cancel(job):
+            if self._stop_for_batch(job):
                 return "Cancelled"
             return self._submit_execution(job, DataJobState.EXECUTING)
         if status == ExecStatus.TIMED_OUT:

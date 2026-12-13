@@ -5,7 +5,8 @@
 import { readSummary, summaryTool } from "../../lib/toolSummary";
 import type { Batch, BatchDirectTools, BatchItem, BatchItemsPage, BatchPayloadItem, BatchSummary } from "../../lib/types";
 
-// 항목 종단 중 「실행되지 않은 것」(거부·실패·취소) -- 확인 창의 미실행 원인·direct 안내의 「미정」 제외가 같은 한 벌을 쓴다.
+// 항목 종단 중 「실행되지 않은 것」(거부·실패·취소) -- 확인 창의 미실행 원인·direct 안내의 「미정」 제외가 같은 한 벌을 쓴다
+// (서버 routes_batches._ITEM_NOT_RUN 의 거울). Stopped(일시중단으로 멈춤, 2026-12-12)는 종단이 아니다 -- 재시작하면 돈다.
 export const ITEM_NOT_RUN = ["Rejected", "Failed", "Cancelled"];
 
 // 배치의 failed_count 를 부르는 이름(2026-12-09, dms-k8s 77486025 이식 -- k8s d57 실증: 머리 「실패 2」, 사유 카드 「실패 1·거부 1」).

@@ -2,9 +2,8 @@ import { useId, useState, type ReactNode } from "react";
 import { ChevronDown, History } from "lucide-react";
 import { Card } from "../../components/ui/Card";
 import { StatusPill } from "../../components/ui/StatusPill";
-import { jobStateHelp } from "../../lib/stateHelp";
 import { CancelButton } from "../../components/ui/CancelButton";
-import { isTerminal } from "../../lib/jobState";
+import { isTerminal, jobPill } from "../../lib/jobState";
 import { ApiError, reasonText } from "../../lib/api";
 import { toolSummary } from "../../lib/jobTool";
 import type { DataJob } from "../../lib/types";
@@ -55,11 +54,13 @@ function JobTransitionsDisclosure({ job, trailing = null }: { job: DataJob; trai
 }
 
 export function JobCard({ job, model, cancel, events, requestTerminal = false, jobCount, refIso, batchChild,
-                          confirmOnGate }: {
+                          confirmOnGate, stopped = false }: {
   job: DataJob; model: JobStagesModel;
   cancel: ReturnType<typeof useCancelJob>;
   events: unknown; requestTerminal?: boolean; jobCount: number; refIso?: string | null; batchChild: boolean;
   confirmOnGate: boolean;
+  // 배치 일시중단으로 꺼진 잡(2026-12-12 -- jobState.stoppedByPause, 판정은 요청의 값이라 부모가 한다): 「Stopped」·「멈춤」·중립 글자.
+  stopped?: boolean;
 }) {
   // 끝나지 않은 잡은 모두 「취소」(2026-10-12 사용자 요청 -- 「Pending 과 ConfirmPending 에 취소 버튼이 필요해」): 예전엔
   // 컨펌 대기를 숨겨 미리보기를 보고 「안 하겠다」를 화면에서 할 길이 없었다(만료 24시간 동안 같은 대상은 Conflict). 서버는
@@ -82,7 +83,7 @@ export function JobCard({ job, model, cancel, events, requestTerminal = false, j
           {jobCount > 1 && <ToolLabel job={job} />}
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <StatusPill state={job.state} help={jobStateHelp(job.state, { batchChild })} />
+          <StatusPill {...jobPill(job.state, { stopped, batchChild })} />
           {canCancel && (
             <CancelButton disabled={cancel.isPending}
                           onClick={() => cancel.mutate(job.job_id)}>취소</CancelButton>
@@ -97,13 +98,13 @@ export function JobCard({ job, model, cancel, events, requestTerminal = false, j
       {/* 사유는 실패 단계 행이 싣는다. 실패 지점이 없는데 사유가 있으면(비종단·성공에 실린 경우) 여기서 말한다 --
           받은 사실을 조용히 버리지 않는다. */}
       {!model.failure && job.reason_code && (
-        <p className="text-bad text-sm mt-1">{reasonText(job.reason_code)}</p>
+        <p className={`${stopped ? "text-ink/70" : "text-bad"} text-sm mt-1`}>{reasonText(job.reason_code)}</p>
       )}
       {!model.known && (
         <p className="mt-2 text-sm text-ink/70 break-keep">{`알 수 없는 상태 ${job.state} — 단계 표시는 대략적입니다.`}</p>
       )}
       <JobStages job={job} events={events} requestTerminal={requestTerminal} jobCount={jobCount} refIso={refIso}
-                 batchChild={batchChild} confirmOnGate={confirmOnGate} />
+                 batchChild={batchChild} confirmOnGate={confirmOnGate} stopped={stopped} />
       {/* 아티팩트 경로는 잡별 사실이라 잡 카드 맨 아래 줄에(스킴 없는 경로가 실 값이다 -- stepper). px-2 = 버튼의 안쪽
           여백 -- 좁은 폭에서 버튼 아래로 접혀도 버튼 아이콘과 같은 세로선에서 시작한다. sm 이상은 왼쪽 구분선 -- 같은
           크기·색의 글자가 버튼 옆에 붙으면 버튼의 일부로 읽힌다. */}

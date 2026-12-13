@@ -22,6 +22,8 @@ $EDITOR deploy/overlays/prod/values.env          # REPLACE_* 를 실값으로
 #    push 는 install.sh 1b 단계가 이 호스트의 podman/docker 에서 REGISTRY 로 자동 수행한다
 #    (실패·로컬 이미지 없음은 WARN — 노드에 반입된 이미지면 파드 구동 무관, 포탈
 #     레지스트리/릴리스/빌드만 영향). 평문 레지스트리면 values.env REGISTRY_TLS_VERIFY=false.
+#     단, 「파드 구동 무관」은 포탈로 릴리스하기 전까지만이다 — 그 뒤로는 <태그>@sha256 참조라 모든 노드(잡 노드 포함)가 레지스트리에서
+#     pull 할 수 있어야 한다. 첫 포탈 릴리스 전에 노드마다 `crictl pull <REGISTRY>/dms:<태그>` 로 확인한다(2026-12-12).
 
 # 4) 시크릿·TLS (out-of-band — git 밖, 오버레이가 만들지 않는다)
 kubectl -n dms create secret generic dms-secrets \
@@ -60,7 +62,8 @@ PORTAL_DOMAIN=<도메인> CACERT=<사내CA> sh deploy/verify.sh
 deploy/dms-controller`, 이 스위치가 덮지 않는 변경은 `deploy/README.md` §2c 표.
 
 `render.sh` 가 이 값을 오버레이 템플릿에 넣어 `deploy/overlays/.prod-rendered/`
-(git 밖)를 만들고, `install.sh` 가 거기서 `kubectl apply -k` 한다. 오버레이
+(git 밖)를 만들고, `install.sh` 가 거기서 `kubectl apply -k` 한다(포탈 릴리스가 이미지를 digest 로
+고정해 두었으면 그 digest 를 얹은 래퍼 `overlays/.pinned/prod-rendered` 로 — `overlays/pin-images.sh`, 2026-12-12). 오버레이
 템플릿 자체(kustomization·patch-*)는 손대지 않는다. LDAP URI 콤마 목록(페일오버)
 처럼 값 하나로 안 되는 건 렌더 후 `.prod-rendered/patch-config.yaml` 에서 직접
 편집하면 된다.

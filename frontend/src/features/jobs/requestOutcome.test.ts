@@ -697,3 +697,47 @@ test("Succeeded 부제는 끝난 시각만(단계 나열은 단계 구획이 말
     .toBe("2026-10-08 12:15:40 KST 완료");
   expect(outcome({}, [job({ state: "Succeeded" })]).subtitle).toBeNull();
 });
+
+// 배치 일시중단으로 꺼진 자식(2026-12-12): DB 상태는 Cancelled 지만 사람의 취소가 아니다 -- 다시 돌리는 길은 배치 「재시작」이라
+// 「새 작업 제출」을 권하면 나중에 같은 대상을 두 번 돌린다.
+test("일시중단으로 멈춘 자식: 잡 모름·잡 0개·잡 Cancelled 세 자리 모두 「멈췄습니다」 + 배치로 가기(새 작업 제출 없음)", () => {
+  const NEXT = "배치를 재시작하면 이 항목은 새 작업으로 처음부터 다시 실행됩니다 — 이미 재시작했다면 배치에서 새 작업을 확인하세요.";
+  const paused = { state: "Cancelled", stopped_by_pause: true, batch_id: "b".repeat(32), reason_code: "stopped_by_batch_pause" };
+  const unknown = outcome(paused, null);
+  expect([unknown.title, unknown.tone, unknown.icon]).toEqual(["배치 일시중단으로 멈췄습니다", "neutral", "ban"]);
+  expect(unknown.next).toMatchObject({ text: NEXT, actions: ["openBatch"] });
+  const none = outcome(paused, []);
+  expect(none.title).toBe("작업이 만들어지기 전에 배치 일시중단으로 멈췄습니다");
+  expect(none.next).toMatchObject({ text: NEXT, actions: ["openBatch"] });
+
+  const refs = { preflight: "a", preview: "b", exec_preflight: "c", execution: "v" };
+  const stopped = (over: Partial<DataJob>) => job({ state: "Cancelled", reason_code: "stopped_by_batch_pause", ...over });
+  const running = outcome(paused, [stopped({ phase_refs: refs, transitions: [...SYNC_OK_TR.slice(0, 6), t("Executing", "Cancelled", 30)] })]);
+  expect(running.title).toBe("실행 중에 배치 일시중단으로 멈췄습니다");
+  expect(running.next?.text).toBe(
+    `실행 중에 멈춰 일부 항목이 이미 복사·삭제됐거나 형식이 바뀌어 교체됐을 수 있습니다. ${NEXT}`);
+  expect(running.next?.actions).toEqual(["openBatch"]);
+  const gate = outcome(paused, [stopped({ transitions: [...SYNC_OK_TR.slice(0, 4), t("ConfirmPending", "Cancelled", 20)] })]);
+  expect(gate.title).toBe("컨펌 전에 배치 일시중단으로 멈췄습니다");
+  expect(gate.next?.text).toBe(`실행 전에 멈춰 데이터는 변경되지 않았습니다. ${NEXT}`);
+  // rm·scan 도 무엇이 바뀌었을 수 있는지는 취소와 같은 사실을 말한다
+  const rm = outcome({ ...paused, operation: "rm" }, [stopped({ operation: "rm", phase_refs: refs,
+    transitions: [...SYNC_OK_TR.slice(0, 6), t("Executing", "Cancelled", 30)] })]);
+  expect(rm.next?.text).toMatch(/^실행 중에 멈춰 일부 파일이 이미 삭제됐을 수 있습니다\./);
+  for (const o of [unknown, none, running, gate, rm]) expect(`${o.title}${o.next?.text}`).not.toMatch(/취소/);
+});
+
+test("일시중단 뒤 배치를 취소하면(서버 stopped_by_pause=false) 예전 취소 문구다 — 사유 글자가 남아 있어도", () => {
+  const o = outcome({ state: "Cancelled", stopped_by_pause: false, batch_id: "b".repeat(32), reason_code: "stopped_by_batch_pause" },
+    [job({ state: "Cancelled", reason_code: "stopped_by_batch_pause", transitions: [t(null, "Pending", 0), t("Pending", "Cancelled", 2)] })]);
+  expect(o.title).toBe("시작 전에 취소되었습니다");
+  expect(o.next?.actions).toEqual(["newJob"]);
+});
+
+test("제출 대기 칸: 배정 전에 일시중단으로 멈춘 요청은 「배정 전 멈춤」", () => {
+  const tr = [t(null, "Pending", 0), t("Pending", "Cancelled", 5)];
+  const tile = (over: Partial<RequestDetail>) =>
+    kpi({ state: "Cancelled", transitions: tr, ...over }, []).find((x) => x.key === "submit_wait");
+  expect(tile({ stopped_by_pause: true })).toMatchObject({ value: "—", sub: "배정 전 멈춤" });
+  expect(tile({})?.sub).toBe("플래너 배정까지");                  // 사람이 취소한 요청은 ssc 종전 그대로
+});

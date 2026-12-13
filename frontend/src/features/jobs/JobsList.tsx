@@ -9,11 +9,10 @@ import { useMe } from "../auth/useAuth";
 import { Table } from "../../components/ui/Table";
 import { Card } from "../../components/ui/Card";
 import { StatusPill } from "../../components/ui/StatusPill";
-import { requestStateHelp } from "../../lib/stateHelp";
 import { Button } from "../../components/ui/Button";
 import { ApiError, reasonText } from "../../lib/api";
 import { kstStampBare } from "../../lib/datetime";
-import { REQUEST_TERMINAL_STATES } from "../../lib/jobState";
+import { REQUEST_TERMINAL_STATES, requestPill, stoppedByPause } from "../../lib/jobState";
 import { pathSummary } from "../../lib/storagePaths";
 import type { DeleteRequestsResult, PurgeStatus, RequestRow } from "../../lib/types";
 import { BATCH_BLOCK_LABEL, BATCH_ID_RE, MAX_DELETE_BATCHES, groupBatches, pickable as isPickable, splitBatchName } from "./batchGroups";
@@ -28,6 +27,8 @@ const field = "h-10 rounded-lg border border-line px-3 py-2 text-sm";
 // 필터 select 값(빈 문자열 = 전체). 연산·상태는 도메인 열거의 미러 -- 서버는
 // 미지 값에 0건을 주므로 여기 목록이 곧 사용자에게 유효한 값 집합이다. 상태는 **요청** 상태(domain.RequestState
 // 8종)다 -- 잡 상태인 Previewing·ConfirmPending 이 섞여 있어 고르면 늘 0건이던 결함을 2026-10-08 에 뺐다.
+// 배치 일시중단으로 꺼진 작업(배지 「Stopped」, 2026-12-12)은 DB 상태가 Cancelled 라 따로 고르는 선택지가 없다 -- 「Cancelled」로
+// 거르면 함께 나온다(「Stopped」를 넣으면 서버 정확 일치라 늘 0건이다).
 const OPERATIONS = ["sync", "scan", "rm"];
 const STATES = ["Pending", "Planned", "Running", "Succeeded", "Failed", "Rejected", "Cancelled", "Conflict"];
 
@@ -91,6 +92,8 @@ const BATCH_UNKNOWN_HINT = "배치 정보를 확인할 수 없어 선택할 수 
 const BATCH_ACTIVE_HINT = "진행 중인 배치입니다 — 배치가 끝난 뒤에(필요하면 배치 상세에서 먼저 취소) 배치 단위로 삭제하세요";
 // 확인 대기(PreviewReady)는 스스로 끝나지 않는다 -- 「끝난 뒤에」를 기다리라고 하지 않고 할 일(확인·취소)을 말한다.
 const BATCH_AWAITING_HINT = "확인 대기 중인 배치입니다 — 배치 상세에서 확인하거나 취소한 뒤 끝나면 배치 단위로 삭제하세요";
+// 일시중단(Pausing·Paused, 2026-12-12)도 스스로 끝나지 않는다.
+const BATCH_PAUSED_HINT = "일시중단한 배치입니다 — 배치 상세에서 재시작하거나 취소한 뒤 끝나면 배치 단위로 삭제하세요";
 const BATCH_LIVE_HINT = "끝나지 않은 작업이 남은 배치입니다 — 모두 끝난 뒤 배치 단위로 삭제하세요";
 // 체크박스 표적(BatchesList 와 같은 20px). **td 안 래퍼 금지**(e2e L2)라 크기는 input 자신에게 준다.
 const BOX = "h-5 w-5 cursor-pointer align-middle";
@@ -102,6 +105,7 @@ function batchBlockHint(g: BatchGroup): string | undefined {
     case "ok": return undefined;
     case "active": return BATCH_ACTIVE_HINT;
     case "awaiting": return BATCH_AWAITING_HINT;
+    case "paused": return BATCH_PAUSED_HINT;
     case "live": return BATCH_LIVE_HINT;
     // 상한 초과(2026-11-19): 고를 수는 있다(조용히 잠그지 않는다) -- 이유와 숫자를 서버 값으로(「삭제 불가 — 작업 N개가 …」).
     case "too_large": return g.over ? blockText(g.over.reason, g.over) : reasonText("batch_delete_too_large");
@@ -591,7 +595,7 @@ export function JobsList() {
                       넘었다(2026-10-09 검증 지적) -- 최소 폭을 지키고 넘치는 만큼은 표의 가로 스크롤(Table)에 맡긴다. */}
                   <td className="text-muted break-all min-w-[8rem]">{pathSummary(r.operation, r.payload)}</td>
                   <td className="text-muted">{r.priority}</td>
-                  <td><StatusPill state={r.state} help={requestStateHelp(r.state)} /></td>
+                  <td><StatusPill {...requestPill(r.state, stoppedByPause(r))} /></td>
                   <td className="text-muted whitespace-nowrap pr-2">{kstStampBare(r.created_at)}</td>
                   <td className="text-muted whitespace-nowrap">{kstStampBare(r.updated_at)}</td>
                 </tr>

@@ -214,7 +214,7 @@ def test_item_overview_counts_every_known_status_with_zeros_and_reads_min_seq(db
     db.execute("UPDATE batch_items SET status = 'Weird' WHERE batch_id = :b AND seq = 0", {"b": bid})
     ov = repos.batches.item_overview(bid)
     assert ov["item_total"] == 3
-    assert ov["status_counts"] == {"Queued": 0, "Materialized": 0, "Succeeded": 1, "Failed": 1, "Rejected": 0,
+    assert ov["status_counts"] == {"Queued": 0, "Materialized": 0, "Stopped": 0, "Succeeded": 1, "Failed": 1, "Rejected": 0,
                                    "Cancelled": 0, "Weird": 1}
     assert ov["first_payload"] == {"storage": "s1", "target": "a"}
     repos.batches.delete_item(bid, 0, only_queued=False)
@@ -310,10 +310,10 @@ def test_detail_without_view_is_unchanged_and_all_is_the_same_response(client):
     for key in ("item_total", "status_counts", "first_payload", "executing_count", "direct_tools", "storage"):
         assert key not in body
     assert client.get(f"/api/admin/batches/{bid}?view=all").json() == body
-    # 키 순서까지 지금과 같다 -- 2026-12-09 미리보기 생략 이식으로 skip_preview_hold 한 키만 끝에 더해졌다(덧붙이기라 옛 탭은 모른 채
-    # 무시한다; 꺼진 배치는 null).
-    assert list(body)[-3:] == ["items", "auto_confirm_hold", "skip_preview_hold"]
-    assert body["skip_preview_hold"] is None
+    # 키 순서까지 지금과 같다 -- 끝에 더해지기만 했다(덧붙이기라 옛 탭은 모른 채 무시한다): 2026-12-09 skip_preview_hold(꺼진 배치는 null),
+    # 2026-12-13 requester_problem(배치 요청자가 지금 root 자격을 잃은 이유 -- 있으면 null).
+    assert list(body)[-4:] == ["items", "auto_confirm_hold", "skip_preview_hold", "requester_problem"]
+    assert body["skip_preview_hold"] is None and body["requester_problem"] is None
 
 
 def test_view_all_reads_the_batch_row_before_the_items(client, monkeypatch):
@@ -338,7 +338,7 @@ def test_view_summary_shape(client):
     assert "items" not in s
     assert s["batch_id"] == bid and s["status"] == "Previewing" and s["preview_round"] == 0
     assert s["item_total"] == 3
-    assert s["status_counts"] == {"Queued": 2, "Materialized": 0, "Succeeded": 0, "Failed": 0, "Rejected": 0,
+    assert s["status_counts"] == {"Queued": 2, "Materialized": 0, "Stopped": 0, "Succeeded": 0, "Failed": 0, "Rejected": 0,
                                   "Cancelled": 1}
     assert s["first_payload"] == dict(SYNC, source="src/f0", destination="dst/F0")
     assert (s["storage"], s["source_storage"], s["destination_storage"]) == (None, "s1", "s2")
@@ -631,7 +631,7 @@ def test_reasons_on_an_empty_batch_is_all_zero_not_unknown(client):
     repos.batches.delete_item(bid, 0, only_queued=False)
     r = _reasons(client, bid)
     assert r["item_total"] == 0 and r["groups"] == [] and r["groups_omitted"] == {}
-    assert r["status_counts"] == {s: 0 for s in ("Queued", "Materialized", "Succeeded", "Failed", "Rejected",
+    assert r["status_counts"] == {s: 0 for s in ("Queued", "Materialized", "Stopped", "Succeeded", "Failed", "Rejected",
                                                  "Cancelled")}
     d = r["failed_detail"]
     # 0 은 정상값(실패 항목이 없다) -- null(모름)이 아니다
@@ -657,7 +657,7 @@ def test_reasons_groups_by_status_then_count_with_smallest_seqs(client):
     repos.batches.set_item_status(bid, 12, "Succeeded")
     r = _reasons(client, bid)
     assert r["item_total"] == 14
-    assert r["status_counts"] == {"Queued": 2, "Materialized": 0, "Succeeded": 1, "Failed": 9, "Rejected": 1,
+    assert r["status_counts"] == {"Queued": 2, "Materialized": 0, "Stopped": 0, "Succeeded": 1, "Failed": 9, "Rejected": 1,
                                   "Cancelled": 1}
     assert r["groups"] == [
         {"status": "Failed", "reason_code": "destination_full", "count": 7, "seqs": [2, 4, 6, 8, 9]},  # 작은 seq 5개

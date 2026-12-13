@@ -73,6 +73,14 @@ describe("순수 도우미", () => {
     const rows = statusPartsOf(r).map((x) => [x.part.label, x.count]);
     expect(rows).toEqual([["성공", 4], ["실패", 1], ["거부", 0], ["취소", 0], ["진행 중", 3], ["기타 상태", 2]]);
   });
+  test("statusPartsOf: 멈춘 항목은 「중단」 조각(「기타 상태」 아님) -- 있을 때만, 일시중단된 배치의 남은 항목은 「대기」 (2026-12-12)", () => {
+    const r = reasonsOf(body({ item_total: 9, status_counts: { Queued: 2, Materialized: 0, Stopped: 3, Succeeded: 3, Failed: 1 } }))!;
+    const rows = (st?: string) => statusPartsOf(r, st).map((x) => [x.part.label, x.count]);
+    expect(rows("Paused")).toEqual([["성공", 3], ["실패", 1], ["거부", 0], ["취소", 0], ["중단", 3], ["대기", 2]]);
+    // 끄는 중에는 아직 도는 작업이 있다 -- 「진행 중」 그대로
+    expect(rows("Pausing")).toEqual([["성공", 3], ["실패", 1], ["거부", 0], ["취소", 0], ["중단", 3], ["진행 중", 2]]);
+    expect(rows()).toEqual(rows("Running"));
+  });
   test("reasonsOf: 이상한 칸은 빼고(지어내지 않는다), 전체 배치 응답(옛 파드)은 null", () => {
     const r = reasonsOf(body({ groups: [{ status: "Failed", reason_code: 7, count: 1, seqs: [] },
                                         { status: "Failed", reason_code: "x", count: -1, seqs: [] },
@@ -106,6 +114,24 @@ test("실패·거부·취소가 하나도 없으면 카드를 그리지 않는�
   await waitFor(() => expect(hits).toBe(1));
   await act(() => new Promise((r) => setTimeout(r, 20)));
   expect(container).toBeEmptyDOMElement();
+});
+
+test("일시중단된 배치의 요약: 「중단」 타일(보라 채움 + 아이콘)이 서고, 멈춘 사유는 실패·거부·취소 사유로 세지 않는다 (2026-12-12)", async () => {
+  server.use(http.get("/api/admin/batches/b1", () => HttpResponse.json(body({
+    item_total: 1318, status_counts: { Queued: 0, Materialized: 0, Stopped: 2, Succeeded: 1077, Failed: 237, Rejected: 0, Cancelled: 2 } }))));
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={qc}>
+    <BatchReasonSummary batchId="b1" batchStatus="Paused" activeStatus={null} activeReason={null} onPick={() => {}}
+                        onClear={() => {}} />
+  </QueryClientProvider>);
+  const tiles = await screen.findByRole("list", { name: "상태별 항목 수" });
+  const tile = within(tiles).getByText("중단").closest("li")!;
+  expect(tile).toHaveTextContent("2");
+  expect(tile.querySelector(".bg-stopped")).not.toBeNull();
+  expect(tile.querySelector("svg")).toHaveClass("text-stopped");
+  expect(within(tiles).getByText("대기")).toBeInTheDocument();
+  expect(within(tiles).queryByText("진행 중")).toBeNull();
+  expect(screen.getByText("실패·거부·취소 항목 239개 — 전체 1,318개의 18.1%", { exact: false })).toBeInTheDocument();
 });
 
 test("옛 파드(view 를 모른다 -- 전체 배치 응답)·직전 파드(view 패턴 밖 422)면 카드를 그리지 않는다", async () => {

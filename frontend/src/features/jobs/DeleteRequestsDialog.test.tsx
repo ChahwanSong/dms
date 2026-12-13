@@ -100,6 +100,14 @@ test("실패·취소 scan 만이면 사용량 경고가 없다", async () => {
   expect(within(dlg).queryByText(/사용량 분석/)).toBeNull();
 });
 
+test("배치 일시중단으로 멈춘 작업은 목록·상세와 같은 「Stopped」로 보인다(사람이 취소한 것과 다르다)", async () => {
+  renderDialog([{ ...scan(1, "Cancelled"), stopped_by_pause: true }, scan(2, "Cancelled")]);
+  const items = within(await open()).getAllByRole("listitem");
+  expect(items[0]).toHaveTextContent("Stopped");
+  expect(items[0]).not.toHaveTextContent("Cancelled");
+  expect(items[1]).toHaveTextContent("Cancelled");
+});
+
 test("확인 체크 전에는 주 버튼이 잠겨 있고, 체크하면 풀린다", async () => {
   renderDialog([req(1), req(2)]);
   const dlg = await open();

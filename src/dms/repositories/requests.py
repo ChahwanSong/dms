@@ -450,4 +450,27 @@ class RequestsRepository:
             f"""SELECT 1 AS x FROM requests
                 WHERE requester_id = :req AND state NOT IN ({placeholders})
                 LIMIT 1""", params)
+        if row is None:
+            # 일시중단된 배치(2026-12-12)는 재시작하면 이 요청자의 새 자식을 만든다 -- 소유자를 지우면 전부 거부된다.
+            row = self._db.query_one(
+                "SELECT 1 AS x FROM batches WHERE requester_id = :req AND status IN ('Pausing', 'Paused') LIMIT 1",
+                {"req": requester_id})
         return row is not None
+
+    def stopped_by_pause_ids(self, request_ids) -> "set[str]":
+        """이 요청들 가운데 배치 일시중단이 끈 자식(화면 표기 「Stopped」): Cancelled + 결과 사유 stopped_by_batch_pause 이고 그 배치가 아직
+        있고 취소되지 않았다. 중단 뒤 배치를 취소했거나 배치가 지워졌으면(지우는 중 포함) 빠진다 -- 재시작할 수 없으니 「Cancelled」로 보여야
+        한다(취소된 배치의 기록을 지운다고 자식이 「Stopped」로 돌아가지 않게). DB 의 사유는 고쳐 쓰지 않고 여기서 파생한다."""
+        out = set()
+        ids = list(dict.fromkeys(request_ids))
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            names = ", ".join(f":r{n}" for n in range(len(chunk)))
+            out.update(r["request_id"] for r in self._db.query(
+                f"""SELECT r.request_id FROM requests r JOIN results x ON x.request_id = r.request_id
+                      JOIN batches b ON b.batch_id = r.batch_id
+                     WHERE r.request_id IN ({names}) AND r.state = 'Cancelled'
+                       AND x.reason_code = 'stopped_by_batch_pause'
+                       AND b.status NOT IN ('Cancelling', 'Cancelled', 'Deleting')""",
+                {f"r{n}": v for n, v in enumerate(chunk)}))
+        return out

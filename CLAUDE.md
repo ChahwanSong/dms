@@ -48,14 +48,15 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
   k8s 빌드 체크아웃까지 cron 으로 따라간다). 두 라인 사이는 **골라서 하는 cherry-pick** 만이고, dms-k8s 로 무엇을 가져갈지는
   그 라인(그 세션)이 정한다.
 - **공용 파일 — 바이트 동일로 두는 것이 목표**: `deploy/k8s/**`(base — ssc 라인을 위해 LDAP 키·env 를 그대로 싣고, dms-k8s 는
-  오버레이에서 지운다), `deploy/overlays/guard-images.sh`, `deploy/docker/**`(`registry-setup.sh` 포함),
+  오버레이에서 지운다), `deploy/docker/**`(`registry-setup.sh` 포함),
   `deploy/testbed/dms-shared-fs.yml`, `tests/overlay_render.py`, `tests/test_overlay_render_contract.py`,
-  `tests/test_guard_images_context.py`, `tests/test_release_manifest_contract.py`. 이 라인에서는 main 에서 고치고 dms-ssc 로
+  `tests/test_release_manifest_contract.py`. 이 라인에서는 main 에서 고치고 dms-ssc 로
   cherry-pick 한다. dms-k8s 는 그 라인이 골라 가져간다(이 라인이 dms-k8s 에 cherry-pick·push 하지 않는다) — base 에 LDAP
   키·env 를 더하는 커밋은 커밋 메시지에 「dms-k8s 는 오버레이 삭제도 필요」 라고 적어 둔다.
 - **브랜치별 파일 — 손으로 옮긴다**(그대로 cherry-pick 하지 마라): `deploy/overlays/prod/*`·`deploy/install.sh`·
   `deploy/verify.sh`·`deploy/preflight-cluster.sh`·`tests/test_prod_render_switch.py`(여기는 LDAP 설치기 — 무 LDAP 설치기는
-  dms-k8s 라인 소관), 테스트베드 오버레이와 그 계약(여기는 `deploy/overlays/testbed` + `tests/test_testbed_overlay.py` 만 —
+  dms-k8s 라인 소관), `deploy/overlays/guard-images.sh` 와 `tests/test_guard_images_context.py`(2026-12-13 사용자 결정 — 이미 갈라져
+  있다: k8s 에는 hostPath 검사·SSA·설치기 층이, 여기에는 `deploy/overlays/pin-images.sh` 짝이 있다), 테스트베드 오버레이와 그 계약(여기는 `deploy/overlays/testbed` + `tests/test_testbed_overlay.py` 만 —
   각 브랜치는 자기 클러스터 오버레이만 싣고, 이 라인의 테스트가 testbed-k8s 의 재유입을 막는다), dms-ssc 의 SSC 사이트
   설치기(위), 문서(`CLAUDE.md`·`deploy/README.md`·`docs/{ARCHITECTURE,BACKLOG,CHANGELOG}.md` — 각자 자기 라인을 서술한다).
 
@@ -111,6 +112,11 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
   날의 「rm 은 늘 사람 확인」을 뒤집었다): sync 와 같은 게이트에 켤 때 「되돌릴 수 없음」 동의(`acknowledge_irreversible:
   true`, 없으면 422 `batch_rm_auto_confirm_ack_required`, 감사 행에 남는다)가 더 붙는다. 연산 집합은 `domain.auto_confirmable`
   하나(켜는 라우트·PreviewReady 분기·`auto_confirm_hold` 공용 — scan·미지 연산은 자동 확인 없음)다 — 세 곳에 따로 쓰지 마라.
+  **배치 일시중단**(2026-12-12, dms-k8s 29378462 이식 — `batch_cancel` 모듈 docstring 「일시중단」): 상태는 배치 `Pausing`·`Paused`, 항목
+  `Stopped` — 셋 다 비종단이다. `Paused` 배치와 `Stopped` 항목에는 살아 있는 자식이 없다(`Pausing` 은 끄는 중이라 남아 있을 수 있다). 배치 상태를 가르는 새 코드는 「비종단 = 굴러간다」로 쓰지 말고 `repositories.batches` 의
+  `DRIVEN_STATES`·`PAUSE_STATES` 를 쓴다. `:pause` 는 줄이기만 하므로 `require_admin`(유지보수 중에도), `:resume` 은 실행(root, 요청자가 자격을
+  잃었으면 요청자 LDAP 신원)을 다시 일으키므로 `:rescan` 과 같은 특권 게이트다. 재시작은 새 회차가 아니고(`batch_rounds` 를 쓰지 않는다)
+  sync·rm 은 Previewing 으로만 간다.
 - **새 DB 컬럼은 CREATE TABLE 과 `_ensure_columns` 양쪽**(구형 DB 업그레이드 경로).
   전수 열거 그물(`test_migrations.py`)이 테이블·인덱스 추가·삭제를 잡는다.
 - **배치(batch_id)를 가리키는 새 테이블은 배치 삭제 목록에도**(2026-11-16). `repositories/batches.py` 의 `BATCH_DELETE_TABLES`
@@ -137,10 +143,14 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
   `dmsk8s`, pkg-01:5001)는 **dms-k8s 브랜치 소관**이라 그 오버레이가 여기 없다 — 이 브랜치 매니페스트를 raw 든
   오버레이든 거기에 적용하지 마라. 두 클러스터가 같은 네임스페이스(dms)라 **kubectl 은 늘 `--context` 를
   명시**한다(current-context 는 dms; dmsk8s 를 current 로 만들지 마라). 적용은
-  항상 `kubectl --context <ctx> apply -k deploy/overlays/<site>` — raw `kubectl apply -f deploy/k8s` 는
+  항상 오버레이로(`kubectl --context <ctx> apply -k <아래 pin-images.sh 가 낸 디렉터리>`) — raw `kubectl apply -f deploy/k8s` 는
   pull 에서 실패하도록 돼 있다. apply 전
   `deploy/overlays/guard-images.sh <dir> --context <ctx>` 가 "렌더 이미지 != 라이브" 면 거부하고(exit 3 — 포탈 릴리스 뒤
-  오버레이 태그를 안 맞춘 재적용이 되돌리는 사고 방지; 의도한 변경은 `ALLOW_IMAGE_CHANGE=1`), 오버레이의
+  오버레이 태그를 안 맞춘 재적용이 되돌리는 사고 방지; 의도한 변경은 `ALLOW_IMAGE_CHANGE=1`). **포탈 릴리스는 digest 로 고정된다**
+  (2026-12-12 — `<reg>/<repo>:<tag>@sha256:…`): 태그만 같은 렌더도 exit 3 이다(`ALLOW_UNPIN=1` 로만 열림). 손 apply 는 늘
+  `D=$(sh deploy/overlays/pin-images.sh deploy/overlays/<site> --context <ctx>)` → 가드 `"$D"` → `apply -k "$D"` 순서로 해 라이브 고정을
+  유지한다(prod·ssc 설치기는 스스로 부른다). 오버레이·values 에는 태그만 적는다. 이미지 글자에서 태그를 읽을 때는
+  `image_ref.split_image_ref`·`lib/imageRef.ts` 만 쓴다(마지막 콜론 뒤는 digest 의 hex 다). 가드는 또 오버레이의
   `kube-context` 파일과 다른 컨텍스트면 거부한다(exit 4). 포탈 빌드는 이미지에 COPY 되는 사본만 스탬프하므로
   (`build_manifests`) 포탈에서 태그를 지정해 빌드·릴리스하면 live == 동봉 매니페스트라
   드리프트 배지가 안 뜨고, 동봉값이 자리표시자·타 레지스트리면 배지는 "모름"(None) 이다.
@@ -197,6 +207,9 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 
 ## 테스트·검증
 
-- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~7분 — 디스크 TMPDIR 이 테스트베드 VM IO 와 겹치면 수십 분이라 tmpfs basetemp 를 새로 만들고 끝나면 지운다(~1.1G), 5131+ passed — 2026-12-10 summary 신뢰 경계 이식(d212) 기준)
-- 프론트: `cd frontend && npx vitest run` (2104+ passed, 112 파일 — 2026-12-10 7434e1c5 나머지 넷 이식 기준) · `npx tsc -b`
-- e2e(실 브라우저): `cd frontend && npm run test:e2e` (35 passed, ~4분 — 2026-12-10 기준) — **CI 없음, 수기 게이트**
+- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~7분 — 디스크 TMPDIR 이 테스트베드 VM IO 와 겹치면 수십 분이라 tmpfs basetemp 를 새로 만들고 끝나면 지운다(~1.1G), 5303+ passed — 2026-12-13 배치 일시중단·같은 태그 재배포 이식(d213) 기준)
+- 백엔드 PG 갈래(경합·교착 시험 `test_pg_*` 는 sqlite 에서 건너뛴다): 일회용 PostgreSQL 에 `DMS_TEST_DB=postgresql DMS_TEST_PG_URL=…` 로
+  `test_batch_pause·test_batch_cancel_race·test_repo_batches·test_api_batch_cancel` (159 passed, 건너뜀 0 — 2026-12-13 기준). 공용 venv 에 psycopg 가 없다 —
+  임시 디렉터리에 `pip install --target` 하고 PYTHONPATH 에 더한다. 컨테이너는 `docker rm -f -v`(볼륨까지)
+- 프론트: `cd frontend && npx vitest run` (2178+ passed, 115 파일 — 2026-12-13 배치 일시중단 이식 기준) · `npx tsc -b`
+- e2e(실 브라우저): `cd frontend && npm run test:e2e` (37 passed, ~4분 — 2026-12-13 기준) — **CI 없음, 수기 게이트**

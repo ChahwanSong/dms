@@ -12,8 +12,9 @@
 # 이름(dms)을 쓰므로 컨텍스트를 늘 명시한다. 가드는 kube-context 파일(dms)과 다른 컨텍스트를 겨누면 거부한다(exit 4).
 # 태그 bump: dms-ssc 에서 이 파일을 고쳐 커밋한다(2026-10-25~ 이 라인은 dms-ssc 에서 직접 개발 — 10-22~24 는 main → cherry-pick).
 #
-# 적용:  sh deploy/overlays/guard-images.sh deploy/overlays/testbed --context dms
-#        kubectl --context dms apply -k deploy/overlays/testbed      (raw `apply -f deploy/k8s` 금지)
+# 적용:  D=$(sh deploy/overlays/pin-images.sh deploy/overlays/testbed --context dms)   # 포탈 릴리스의 digest 고정 유지(2026-12-12)
+#        sh deploy/overlays/guard-images.sh "$D" --context dms
+#        kubectl --context dms apply -k "$D"                         (raw `apply -f deploy/k8s` 금지)
 # 확인:  kubectl kustomize deploy/overlays/testbed | grep image:
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization

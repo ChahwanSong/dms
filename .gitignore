@@ -25,4 +25,6 @@ frontend/test-results/
 deploy/overlays/.prod-rendered/
 deploy/overlays/prod/values.env
 deploy/overlays/.ssc-rendered/
+# pin-images.sh 가 만드는 래퍼(오버레이·렌더 + 라이브의 digest 고정)
+deploy/overlays/.pinned/
 deploy/overlays/ssc/values.env

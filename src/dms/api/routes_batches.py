@@ -1,18 +1,17 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, StrictBool
 from ..batch_orchestrator import auto_confirm_hold, direct_tool_counts, preview_files
+from ..batch_cancel import (CANCEL_REASON, PAUSE_REASON, clear_leftovers, finish_pause, leftovers, reterminate_jobs,
+                            stop_children)
 from ..batch_reasons import reason_matches
-from ..batch_cancel import mark_cancel_reached, record_item_terminal, settle_child
 from ..batch_scheduler import is_destructive, item_storage_names, storage_binding
 from ..domain import (DataJobState, DomainValidationError, Operation, auto_confirmable, build_data_payload,
                       confirm_gated, skip_previewable, validate_batch, validate_batch_controls,
                       validate_batch_options, validate_owner_username)
-from ..execution import ExecutionError
-from ..privileged import privileged_names
-from ..repositories.batches import DELETING, SETTINGS_CHANGED
+from ..privileged import batch_requester_problem, privileged_names
+from ..repositories.batches import DELETING, DRIVEN_STATES, PAUSE_STATES, PAUSING, SETTINGS_CHANGED
 from ..skip_preview import binding_names, skip_preview_hold
 from .auth import Identity, audit_actor, require_admin
-from .cancel import terminate_job
 from .routes_requests import reject_when_maintenance
 
 router = APIRouter()
@@ -462,18 +461,22 @@ _ITEM_PAGE_MAX = 500
 _PREVIEW_STATES = ("Previewing", "PreviewReady")
 # view=items 의 검색 대상 payload 키(경로만 -- 스토리지 이름은 배치에 한 종류라 거를 뜻이 없다).
 _ITEM_SEARCH_KEYS = ("target", "source", "destination")
+# 자동 확인 보류를 계산하는 상태: 미리보기 단계 + 일시중단(2026-12-12). 중단된 배치에서는 「지금 재시작하면」의 답이다 -- 재시작 확인 창이
+# 사람의 확인을 기다리는지 곧바로 실행되는지를 이 값으로 말한다. null 이면 화면은 「유효」로 읽으므로 비워 두면 거짓이 된다.
+_AUTO_HOLD_STATES = _PREVIEW_STATES + PAUSE_STATES
 
 
 def _auto_confirm_hold_for(request, b):
     """자동 확인이 켜진 진행 중 sync·rm 배치가 지금 확인하면 보류될 사유(없으면 null) -- orchestrator 와 같은 술어라 화면이
     「곧 자동 실행」과 「보류 — 직접 확인 필요」를 실제 동작대로 말한다. 꺼졌거나 끝난 배치는 null(판정할 확인이 없다)."""
     return (auto_confirm_hold(request.app.state.repos, request.app.state.settings, b)
-            if b["auto_confirm"] and b["status"] in _PREVIEW_STATES else None)
+            if b["auto_confirm"] and b["status"] in _AUTO_HOLD_STATES else None)
 
 
 # 미리보기 생략 판정이 화면에 뜻을 갖는 상태(2026-12-09 dms-k8s 이식): 넘김(Previewing)·확인 대기(PreviewReady -- 생략이 보류돼
 # 미리보기로 물러선 회차)·Running(새 Queued 항목의 넘김·자식 승인). 종단·취소 중은 판정할 다음 자식이 없다.
-_SKIP_HOLD_STATES = ("Previewing", "PreviewReady", "Running")
+# 일시중단(2026-12-12)은 _AUTO_HOLD_STATES 와 같은 이유로 계산한다(지금 재시작하면 어떻게 되나).
+_SKIP_HOLD_STATES = ("Previewing", "PreviewReady", "Running") + PAUSE_STATES
 
 
 def _skip_preview_hold_for(request, b):
@@ -482,6 +485,16 @@ def _skip_preview_hold_for(request, b):
     끝난 배치는 null(skip_preview_off 는 화면에 나오지 않는다)."""
     return (skip_preview_hold(request.app.state.repos, request.app.state.settings, b)
             if b["skip_preview"] and b["status"] in _SKIP_HOLD_STATES else None)
+
+
+def _requester_problem_for(request, b):
+    """(ssc) 배치 **요청자**가 지금 root 자격을 잃은 이유(privileged.batch_requester_problem 의 값 -- null = 자격 있음), 끝난 배치는
+    null. 누른 사람이 아니라 요청자의 신원으로 자식을 계획하므로(PRIVILEGE_IF_ELIGIBLE -- 자격을 잃었으면 거부가 아니라 LDAP 신원으로
+    강등), 화면이 「root 로 실행」이라고 말해도 되는지는 이 값이 정한다. 미리보기 생략·자동 확인과 무관하게 싣는다 -- 생략 보류 사유
+    (skip_preview_requester_not_privileged)는 생략을 켠 배치에만 나와, 자동 실행만 켠 배치와 scan 은 강등을 알 길이 없었다(2026-12-13
+    이식 검토 -- 일시중단은 며칠 묵혀 두므로 그 사이의 강등이 드물지 않다). 판정일 뿐 아무것도 막지 않는다."""
+    return (batch_requester_problem(request.app.state.settings, request.app.state.repos, b)
+            if b["status"] in _SKIP_HOLD_STATES else None)
 
 
 def _item_matches(head, q, status, reason=None) -> bool:
@@ -539,6 +552,10 @@ def get_batch(batch_id: str, request: Request,
                 reject_queued_item 의 DomainValidationError 코드가 코드 그대로 그룹이 된다 -- 화면 문구는 포탈 REASON_MESSAGES.
       payloads  {items: [{seq, payload, status}]} 전 항목(상세 조인 없음) -- CSV 내보내기·rm 겹침 미리 검사가 열 때 1회.
                 행 payload 라 list_items 그대로 읽는다(깨진 JSON 이면 view 없음과 같이 실패 -- CSV 왕복에 None 을 섞지 않는다).
+    auto_confirm_hold·skip_preview_hold(없음·all·summary)는 일시중단된 배치(Pausing·Paused, 2026-12-12)에서도 싣는다 -- 지금 재시작하면
+    어떻게 되는가다(재시작 확인 창의 재료).
+    requester_problem(2026-12-13, 없음·all·summary): 배치 요청자가 지금 root 자격이 없으면 그 이유, 아니면 null -- _requester_problem_for.
+    pause(2026-12-12, view 공통): Pausing·Paused 면 {by, at}(누가 언제 멈췄나 -- 감사 행을 못 찾으면 null), 그 밖 null.
     모두 읽기라 require_admin 이다(공유 토큰 GET 도 받는다 -- 변경 라우트가 아니다). 항목 행에는 실패 근거 원문(failure_evidence)을
     싣지 않는다(저장소 _strip_internal -- 검증·집계를 거친 reasons 로만 화면에 간다)."""
     repo = request.app.state.repos.batches
@@ -549,6 +566,8 @@ def get_batch(batch_id: str, request: Request,
     # deleted_request_count, last_error, blocked_request_id, updated_at}, 아니면 null -- 상세의 진행 카드 재료.
     b["deleting"] = (request.app.state.repos.request_purges.batch_deletions_for([batch_id]).get(batch_id)
                      if b["status"] == DELETING else None)
+    # 일시중단(2026-12-12): Pausing·Paused 면 {by, at}(누가 언제 -- 마지막 batch/pause 감사 행), 아니면 null.
+    b["pause"] = repo.last_pause(batch_id) if b["status"] in PAUSE_STATES else None
     if view == "items":
         size = _ITEM_PAGE_DEFAULT if limit is None else max(1, min(_ITEM_PAGE_MAX, limit))
         if q is None or q == "":
@@ -573,6 +592,7 @@ def get_batch(batch_id: str, request: Request,
     if view == "summary":
         b["auto_confirm_hold"] = _auto_confirm_hold_for(request, b)
         b["skip_preview_hold"] = _skip_preview_hold_for(request, b)
+        b["requester_problem"] = _requester_problem_for(request, b)
         b.update(repo.item_overview(batch_id))
         b["executing_count"] = (repo.count_executing_items(batch_id)
                                 if confirm_gated(b["operation"]) and b["status"] in _PREVIEW_STATES else None)
@@ -585,6 +605,7 @@ def get_batch(batch_id: str, request: Request,
     b["items"] = repo.list_items_detail(batch_id)
     b["auto_confirm_hold"] = _auto_confirm_hold_for(request, b)
     b["skip_preview_hold"] = _skip_preview_hold_for(request, b)
+    b["requester_problem"] = _requester_problem_for(request, b)
     return b
 
 
@@ -630,10 +651,11 @@ def disable_batch_skip_preview(batch_id: str, request: Request,
 # --- 항목 편집(수정·삭제·추가) ---------------------------------------------
 # 허용 조건(fail-closed): 종단 배치(Completed/Cancelled)는 전 항목 — 전 item 종단
 # ⇒ 살아있는 자식 없음(rescan 과 같은 정합 논리)이라 "편집 후 재실행" 흐름이
-# 안전하다. 활성 배치는 **Queued 항목만** — Materialized/종단 항목을 바꾸면 이미
-# 실행됐(거나 실행 중인) 기록의 위조다. Queued 판정은 읽고-쓰기가 아니라 repo 의
-# SQL 원자 가드(WHERE status='Queued')다 — orchestrator materialize(5s 틱)와의
-# 경합에서 영향 행 0 이면 409.
+# 안전하다. 비종단 배치는 **자식이 없는 항목만** — Queued 와, 일시중단된(Paused) 배치의
+# Stopped(2026-12-12 — 고치면 Queued 가 된다). Materialized/종단 항목을 바꾸면 이미
+# 실행됐(거나 실행 중인) 기록의 위조다. 판정은 읽고-쓰기가 아니라 repo 의 SQL 원자 가드
+# (status IN batches._IDLE_ITEMS)다 — orchestrator materialize(5s 틱)와의 경합에서 영향 행 0 이면
+# 409. 끄는 중(Pausing)이면 추가·수정·삭제 모두 409 batch_pausing.
 #
 # 특권 게이트(2026-10-07 적대적 조사, 예전 "편집엔 불요" 결정을 뒤집는다): 자식은 배치 행의 requester_id·
 # auth_method(세션)를 물려받아 planner 에서 root 자격을 얻는다(orchestrator._materialize). 그래서 **새 경로를
@@ -686,6 +708,24 @@ def _reject_frozen(b, *, cancelling: bool = True) -> None:
         raise HTTPException(status_code=409, detail="batch_cancelling")
 
 
+def _reject_pausing(b, *, rerun: bool = False) -> None:
+    """일시중단(2026-12-12) 중의 항목 변경. 끄는 중(Pausing)이면 추가·수정·삭제도 받지 않는다(409 batch_pausing -- 보통 몇 초다, 저장소의
+    PAUSING sentinel 과 같은 사유). 꺼진(Paused) 배치는 추가·수정·삭제를 받는다 -- 재시작할 때 함께 돈다. 실패분·선택 재실행(rerun=True)은
+    Paused 에서도 받지 않는다(409 batch_paused): 「재실행」을 눌렀는데 아무것도 돌지 않는 배치가 된다 -- 먼저 재시작한다."""
+    if b["status"] == PAUSING:
+        raise HTTPException(status_code=409, detail="batch_pausing")
+    if rerun and b["status"] == "Paused":
+        raise HTTPException(status_code=409, detail="batch_paused")
+
+
+def _reject_frozen_while_resetting(done) -> None:
+    """재실행의 저장소 sentinel(원자 가드 -- 읽은 뒤 묘비가 섰거나 일시중단이 시작됐다) → 위 두 함수와 같은 409."""
+    if done == DELETING:
+        raise HTTPException(status_code=409, detail="batch_deleting")
+    if done in PAUSE_STATES:
+        raise HTTPException(status_code=409, detail="batch_pausing" if done == PAUSING else "batch_paused")
+
+
 def _reopen_after_new_queued(request, batch, *, reactivate: bool = True) -> str:
     """Queued 항목을 새로 만든 변경(추가·수정·재실행)이 **커밋된 뒤** 배치 상태를 맞추고, 지금 상태를 돌려준다.
 
@@ -709,6 +749,8 @@ def _reopen_after_new_queued(request, batch, *, reactivate: bool = True) -> str:
     전이는 CAS(set_status_if)다 -- 앞에서 읽은 batch 이후 다른 쓰기가 끼었을 수 있다:
     - 읽을 때 종단이었으면 그 종단 상태에서만 되살린다(취소·완료된 배치에 추가 = 의도한 재활성화. 활성 배치에만
       걸리는 취소와는 경합하지 않는다). reactivate=False(종단 배치의 항목 수정 -- 재실행이 아니다)면 손대지 않는다.
+    - 일시중단된 배치(Paused, 2026-12-12)는 되살리지 않는다 -- 새 Queued 는 사람이 재시작할 때 함께 돈다. 읽은 뒤 다른 상태가 됐으면
+      아래 「읽을 때 활성」과 같다.
     - 읽을 때 활성(또는 PreviewReady)이었으면 Completed 도 되살린다 -- 새 항목 커밋 전 스냅샷으로 orchestrator 가
       완료시켰으면 새 항목이 종단 배치에 갇힌다. Cancelled 는 되살리지 않는다(그 사이 취소는 운영자 의도).
     - sync·rm 은 Running·PreviewReady 를 늘 포함한다: 그 사이 확인(PreviewReady→Running)이나 orchestrator 의
@@ -716,6 +758,11 @@ def _reopen_after_new_queued(request, batch, *, reactivate: bool = True) -> str:
     repos = request.app.state.repos
     repo = repos.batches
     observed = batch["status"]
+    if observed == "Paused":
+        # 커밋 뒤에 다시 읽는다: 그 사이 남은 마지막 항목이 지워져 Completed 가 됐거나(새 항목이 갇힌다) 재시작됐을 수 있다.
+        now_p = repo.get(batch["batch_id"])
+        if now_p is None or now_p["status"] == "Paused":
+            return observed
     if observed in _TERMINAL_BATCH:
         if not reactivate:
             return observed
@@ -805,6 +852,7 @@ def update_batch_item(batch_id: str, seq: int, body: dict, request: Request,
     repo = request.app.state.repos.batches
     b = _get_batch_or_404(request, batch_id)
     _reject_frozen(b, cancelling=False)
+    _reject_pausing(b)
     if repo.get_item(batch_id, seq) is None:
         raise HTTPException(status_code=404, detail="batch_item_not_found")
     only_queued = b["status"] not in _TERMINAL_BATCH
@@ -817,6 +865,8 @@ def update_batch_item(batch_id: str, seq: int, body: dict, request: Request,
         raise HTTPException(status_code=422, detail=e.reason_code)
     if updated == DELETING:
         raise HTTPException(status_code=409, detail="batch_deleting")       # 읽은 뒤 묘비가 섰다(원자 가드)
+    if updated == PAUSING:
+        raise HTTPException(status_code=409, detail="batch_pausing")        # 읽은 뒤 일시중단이 시작됐다(원자 가드)
     if not updated:
         # 존재는 위에서 확인했으니 영향 행 0 = Queued 가드 패배(materialize 경합
         # 포함) — 종단 배치 경로(가드 없음)에선 동시 삭제의 극소 창뿐이다.
@@ -834,6 +884,7 @@ def delete_batch_item(batch_id: str, seq: int, request: Request,
     repo = request.app.state.repos.batches
     b = _get_batch_or_404(request, batch_id)
     _reject_frozen(b, cancelling=False)
+    _reject_pausing(b)
     if repo.get_item(batch_id, seq) is None:
         raise HTTPException(status_code=404, detail="batch_item_not_found")
     only_queued = b["status"] not in _TERMINAL_BATCH
@@ -842,8 +893,14 @@ def delete_batch_item(batch_id: str, seq: int, request: Request,
     done = repo.delete_item(batch_id, seq, only_queued=only_queued)
     if done == DELETING:
         raise HTTPException(status_code=409, detail="batch_deleting")       # 읽은 뒤 묘비가 섰다(원자 가드)
+    if done == PAUSING:
+        raise HTTPException(status_code=409, detail="batch_pausing")        # 읽은 뒤 일시중단이 시작됐다(원자 가드)
     if not done:
         raise HTTPException(status_code=409, detail="batch_item_not_editable")
+    if only_queued and (repo.get(batch_id) or {}).get("status") == "Completed":
+        # 마지막 남은 항목을 지워 일시중단이 끝났다(Paused → Completed) -- 이 뒤로는 재시작도 취소도 그물도 끈 잡을 다시 보지 않는다(cancel_batch
+        # 와 같은 한 번 더 보기 -- clear_leftovers).
+        clear_leftovers(request.app.state.repos, request.app.state.execution_adapter, batch_id, component="api")
     return {"deleted": seq}
 
 
@@ -897,6 +954,7 @@ def add_batch_item(batch_id: str, body: dict, request: Request,
     repo = request.app.state.repos.batches
     b = _get_batch_or_404(request, batch_id)
     _reject_frozen(b)
+    _reject_pausing(b)
     try:
         # 검증은 저장소 트랜잭션 안, 배치 잠금 뒤의 목록으로(_item_validator docstring).
         seq = repo.add_item(batch_id, body, validate=_item_validator(body), queued_audit_actor=audit_actor(identity))
@@ -904,6 +962,8 @@ def add_batch_item(batch_id: str, body: dict, request: Request,
         raise HTTPException(status_code=422, detail=e.reason_code)
     if seq == DELETING:
         raise HTTPException(status_code=409, detail="batch_deleting")       # 읽은 뒤 묘비가 섰다(원자 가드)
+    if seq == PAUSING:
+        raise HTTPException(status_code=409, detail="batch_pausing")        # 읽은 뒤 일시중단이 시작됐다(원자 가드)
     if seq is None:
         # 위에서 읽은 뒤 INSERT 전에 배치가 지워졌다(배치 단위 삭제·배치 기록 삭제) -- repo 가 아무것도 쓰지 않았다.
         raise HTTPException(status_code=404, detail="batch_not_found")
@@ -954,6 +1014,7 @@ def rerun_batch_items(batch_id: str, body: RerunItemsBody, request: Request,
     repo = request.app.state.repos.batches
     b = _get_batch_or_404(request, batch_id)
     _reject_frozen(b)
+    _reject_pausing(b, rerun=True)
     _reject_stale_options(b)
     # 빈 선택은 422 — empty_batch("배치에 항목이 없습니다")를 재사용하지 않는 이유:
     # 배치엔 항목이 있고 비어 있는 건 **선택**이라, 그 문구는 화면에서 거짓이 된다.
@@ -974,8 +1035,7 @@ def rerun_batch_items(batch_id: str, body: RerunItemsBody, request: Request,
         else:
             candidates.append(seq)
     requeued = repo.reset_items_to_queued(batch_id, candidates, queued_audit_actor=audit_actor(identity))
-    if requeued == DELETING:
-        raise HTTPException(status_code=409, detail="batch_deleting")       # 읽은 뒤 묘비가 섰다(원자 가드)
+    _reject_frozen_while_resetting(requeued)
     # 위 스냅샷에선 종단이었는데 UPDATE 가 못 잡은 항목 = 그 사이 상태가 바뀐
     # 경합 패배(또는 동시 삭제) — 성공으로 셀 수 없으니 같은 사유로 보고한다.
     lost = set(candidates) - set(requeued)
@@ -1062,10 +1122,10 @@ def rerun_failed(batch_id: str, request: Request, identity: Identity = Depends(r
     if b is None:
         raise HTTPException(status_code=404, detail="batch_not_found")
     _reject_frozen(b)
+    _reject_pausing(b, rerun=True)
     _reject_stale_options(b)
     n = repo.reset_failed_items(batch_id, queued_audit_actor=audit_actor(identity))
-    if n == DELETING:
-        raise HTTPException(status_code=409, detail="batch_deleting")       # 읽은 뒤 묘비가 섰다(원자 가드)
+    _reject_frozen_while_resetting(n)
     if n == 0:
         raise HTTPException(status_code=409, detail="no_failed_items")
     # 상태 분기는 items:rerun 과 같다(_reopen_after_new_queued): scan 은 활성이 아니면 Running, sync·rm 은 언제나
@@ -1108,7 +1168,7 @@ def rescan_batch(batch_id: str, request: Request, identity: Identity = Depends(r
     return {"status": done["status"], "requeued": done["requeued"]}
 
 
-_CANCELABLE = ("Previewing", "PreviewReady", "Running")
+_CANCELABLE = DRIVEN_STATES + PAUSE_STATES
 
 
 @router.post("/api/admin/batches/{batch_id}:cancel")
@@ -1124,6 +1184,8 @@ def cancel_batch(batch_id: str, request: Request, identity: Identity = Depends(r
          500 이 거짓이 됐다(검증 지적).
       2) 끝낸 자식마다 기록(settle_child)하고 항목은 자식의 결과로 CAS 기록(record_item_terminal -- 취소 전에 성공한 형제는
          Succeeded, 취소가 죽인 자식은 Cancelled). 남은 게 없으면 Cancelled 로(finish_cancel_if_settled).
+    일시중단된 배치(Pausing·Paused, 2026-12-12)도 받는다: 멈춘(Stopped) 항목과 대기 항목이 0) 에서 한꺼번에 Cancelled 가 되고, 아직 끄는
+    중이던 자식은 1)·2) 가 마저 끝낸다.
     응답 status: Cancelled(다 끝남) | Cancelling(종료 실패 자식이 남아 그물이 마저 끝낸다 -- pending 수)."""
     repos = request.app.state.repos
     repo = repos.batches
@@ -1135,30 +1197,11 @@ def cancel_batch(batch_id: str, request: Request, identity: Identity = Depends(r
     adapter = request.app.state.execution_adapter
     if not repo.begin_cancel(batch_id, from_states=_CANCELABLE):
         raise HTTPException(status_code=409, detail="batch_not_cancelable")    # 그 사이 종단(완료·다른 취소)
-    items = repo.list_items(batch_id)
-    pending = 0
-    for it in items:
-        rid = it.get("request_id")
-        if not rid or it["status"] != "Materialized":     # 이미 기록된 항목(종단 자식)은 손대지 않는다
-            continue
-        repo.touch_cancelling(batch_id)                   # 생존 신호 -- 그물이 유예 안에서 겹치지 않게
-        jobs = repos.data_jobs.list_jobs(request_id=rid)
-        if jobs:
-            mark_cancel_reached(repos, rid, batch_id, component="api")
-        try:
-            for job in jobs:
-                terminate_job(adapter, job)
-        except ExecutionError as exc:
-            pending += 1
-            repos.observability.record_event(
-                component="api", severity="error", event_type="terminate_failed",
-                message=f"{exc.reason_code}: batch cancel child {rid} -- left to the controller sweep"[:500],
-                payload={"batch_id": batch_id, "after_cancel": True}, request_id=rid)
-            continue
-        state, why = settle_child(repos, adapter, rid, jobs, actor=identity.actor, component="api",
-                                  batch_id=batch_id)
-        if state is not None:
-            record_item_terminal(repos, batch_id, it["seq"], rid, state, reason_code=why)
+    pending = stop_children(repos, adapter, batch_id, reason=CANCEL_REASON, actor=identity.actor, component="api")
+    # 일시중단이 끈 자식의 파드·vcjob 이 아직 남았을 수 있다(2026-12-12) -- 취소 뒤엔 그물이 이 잡들을 다시 보지 않으므로 한 번 더 지운다.
+    # 일시중단한 적이 없는 배치는 끈 잡이 없어 클러스터에 묻지 않는다.
+    clear_leftovers(repos, adapter, batch_id, component="api")
+    repo.bar_queued_if_cancelling(batch_id)               # 장벽 뒤 경합으로 끼어든 Queued·Stopped -- 그물의 유예를 기다리지 않는다
     if repo.finish_cancel_if_settled(batch_id):
         return {"status": "Cancelled"}
     # CAS 를 졌으면 다시 읽는다 -- 그 사이 그물이 마저 끝냈으면(오래 걸린 취소) 실제 상태를 말한다.
@@ -1166,3 +1209,57 @@ def cancel_batch(batch_id: str, request: Request, identity: Identity = Depends(r
     if now_b is not None and now_b["status"] == "Cancelled":
         return {"status": "Cancelled"}
     return {"status": "Cancelling", "pending": pending}
+
+
+@router.post("/api/admin/batches/{batch_id}:pause")
+def pause_batch(batch_id: str, request: Request, identity: Identity = Depends(require_admin)):
+    """일시중단(2026-12-12 사용자 요청: 「기존 진행되고 있던 것들은 끄고 (표시는 stopped) 재시작 버튼 눌리면 stopped 잡들은 처음부터 다시
+    시작」 -- batch_cancel 모듈 docstring 「일시중단」). 순서는 :cancel 과 같다: 배치를 Pausing 으로 쓴 뒤(begin_pause -- 이제 새 자식이 생기지
+    않는다) 자식마다 k8s 를 끝내고 기록한다(stop_children). 진행 중이던 항목은 Stopped, 대기 항목은 Queued 그대로, 끝난 항목은 결과
+    그대로다. 미리보기를 마치고 확인을 기다리던 자식도 끈다 -- 재시작까지 며칠이 걸리면 미리보기가 만료돼 실패로 세어진다.
+
+    실행을 줄이기만 하므로 :cancel 과 같은 규칙이다: require_admin, 유지보수 중에도 받는다. 스케줄은 그대로 두고 회차만 건너뛴다
+    (batch_schedule_batch_paused). 응답 status: Paused | Pausing(파드·vcjob 이 아직 사라지지 않았거나 종료가 실패했다 -- 컨트롤러 그물이
+    유예 뒤 다시 지우며 마저 끝낸다) | Completed(모든 항목이 이미 끝나 멈출 것이 없었다). stopped = 지금 Stopped 인 항목 수, pending = 종료가
+    실패해 아직 기록하지 않은 자식 수(0 이어도 Pausing 일 수 있다)."""
+    repos = request.app.state.repos
+    repo = repos.batches
+    b = _get_batch_or_404(request, batch_id)
+    _reject_frozen(b, cancelling=False)
+    if b["status"] not in DRIVEN_STATES or not repo.begin_pause(batch_id, actor=audit_actor(identity)):
+        raise HTTPException(status_code=409, detail="batch_not_pausable")
+    adapter = request.app.state.execution_adapter
+    pending = stop_children(repos, adapter, batch_id, reason=PAUSE_REASON, actor=identity.actor, component="api")
+    status = finish_pause(repos, adapter, batch_id, component="api")
+    if status is None:                                    # 아직 끄는 중이거나 그 사이 그물·취소가 먼저 넘겼다
+        status = _get_batch_or_404(request, batch_id)["status"]
+    return {"status": status, "stopped": repo.item_overview(batch_id)["status_counts"]["Stopped"], "pending": pending}
+
+
+@router.post("/api/admin/batches/{batch_id}:resume")
+def resume_batch(batch_id: str, request: Request, identity: Identity = Depends(require_admin)):
+    """재시작(2026-12-12): 일시중단된(Paused) 배치의 Stopped 항목을 모두 대기열로 되돌려 처음부터 다시 돌리고 남은 항목을 이어서 돈다
+    (resume_if_paused -- sync·rm 은 미리보기부터, 자동 확인·미리보기 생략은 재시작 순간이 아니라 실행 순간에 다시 판정한다). root 실행을
+    다시 일으키므로 :rescan 과 같은 게이트다: 유지보수 거부 + 특권 세션 + 옵션 재검증. 끄는 중(Pausing)이면 409 batch_pausing.
+
+    Paused 라도 클러스터를 한 번 더 본다(batch_cancel.leftovers): 끈 작업이 뒤늦게 나타나 남아 있으면 지우고 409 batch_pausing 이다 -- 새 자식이
+    같은 목적지를 함께 쓰지 않게. 조회하지 못해도 같다(모름)."""
+    reject_when_maintenance(request)
+    _require_batch_privilege(request, identity)
+    b = _get_batch_or_404(request, batch_id)
+    _reject_frozen(b)
+    _reject_pausing(b)
+    if b["status"] != "Paused":
+        raise HTTPException(status_code=409, detail="batch_not_resumable")
+    _reject_stale_options(b)
+    repos, adapter = request.app.state.repos, request.app.state.execution_adapter
+    live = leftovers(repos, adapter, batch_id, component="api")
+    if live is None or live:
+        reterminate_jobs(repos, adapter, live or (), component="api")
+        raise HTTPException(status_code=409, detail="batch_pausing")
+    done = repos.batches.resume_if_paused(batch_id, actor=audit_actor(identity))
+    if done == PAUSING:
+        raise HTTPException(status_code=409, detail="batch_pausing")
+    if done is None:                                      # 읽은 뒤 다른 재시작·취소가 먼저 했다
+        raise HTTPException(status_code=409, detail="batch_not_resumable")
+    return done

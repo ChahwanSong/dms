@@ -34,9 +34,19 @@ _live_tag() {   # $1=사람이 읽는 이름  $2..=kubectl get 인자(이미지 
         return 1 ;;
     *set-by-overlay*) echo "FAIL: $_human 라이브가 아직 자리표시자입니다($_img) — 오버레이 미적용(첫 설치) 상태라 'live' 를 쓸 수 없습니다. 명시 태그를 쓰세요" >&2
         return 1 ;;
-    *:*) printf '%s' "${_img##*:}" ;;
+  esac
+  # 포탈 릴리스는 <reg>/<repo>:<tag>@sha256:… 로 고정한다(2026-12-12) -- '@' 뒤(digest)를 떼고 마지막 '/' 뒤에서 태그를 뽑는다(떼지
+  # 않으면 64자리 hex 가, 태그 없는 참조면 레지스트리 포트가 태그로 렌더된다). 고정 자체는 pin-images.sh 가 라이브에서 읽어 유지한다.
+  _t=${_img%%@*}; _t=${_t##*/}
+  case "$_t" in
+    *:*) _t=${_t#*:} ;;
     *) echo "FAIL: $_human 라이브 이미지 '$_img' 에 태그(:) 가 없습니다" >&2; return 1 ;;
   esac
+  case "$_t" in
+    ""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-]*)
+      echo "FAIL: $_human 라이브 이미지 '$_img' 의 태그가 이미지 태그 문법([A-Za-z0-9_.-]) 밖입니다" >&2; return 1 ;;
+  esac
+  printf '%s' "$_t"
 }
 if [ "${DMS_TAG:-}" = "live" ]; then
   DMS_TAG=$(_live_tag "dms(api·controller)" deploy dms-api -o 'jsonpath={.spec.template.spec.containers[0].image}') || exit 2

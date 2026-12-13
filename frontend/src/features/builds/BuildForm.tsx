@@ -7,6 +7,7 @@ import { InfoPanel } from "../../components/ui/InfoPanel";
 import { Button } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
 import { ApiError, REASON_MESSAGES } from "../../lib/api";
+import { splitImageRef } from "../../lib/imageRef";
 import { isTerminal } from "../../lib/jobState";
 import { useControlState } from "../control/useControlState";
 import { useInfraMetrics } from "../dashboard/useMetrics";
@@ -41,12 +42,10 @@ const DEFAULT_IMAGES = ["dms"];
 
 const HISTORY_PATH = "/admin/builds/history";
 
-// 이미지 참조(pkg-01:5000/dms:d74)에서 태그만 뽑는다. 콜론이 레지스트리 포트에도
-// 있으므로 **마지막** 콜론 뒤가 태그다. 파싱 불가면 null(모름 -- 지어내지 않는다).
+// 이미지 참조(<reg>:5000/dms:d74, 2026-12-12 부터 뒤에 @sha256:…)에서 태그만 뽑는다(공용 lib/imageRef). 파싱 불가면
+// null(모름 -- 지어내지 않는다).
 function tagOf(image: string | null | undefined): string | null {
-  if (typeof image !== "string" || image === "") return null;
-  const at = image.lastIndexOf(":");
-  return at === -1 ? null : image.slice(at + 1) || null;
+  return typeof image === "string" ? splitImageRef(image).tag : null;
 }
 
 // dNN 관례 태그의 N. 자동 태그(b+8hex)·임의 문자열은 null.

@@ -12,7 +12,7 @@ import { Dialog } from "../../components/ui/Dialog";
 import { Button } from "../../components/ui/Button";
 import { StatusPill } from "../../components/ui/StatusPill";
 import { pathSummary } from "../../lib/storagePaths";
-import { batchPillVariant, batchStatusLabel } from "../../lib/jobState";
+import { batchPillVariant, batchStatusLabel, requestPill, stoppedByPause } from "../../lib/jobState";
 
 // 작업(요청) 선택 삭제 확인 창(2026-10-08, 관리자 전용). 트리거(「선택 삭제」)를 이 컴포넌트가 함께 그린다 -- 툴바에
 // 늘 렌더되는 버튼이 곧 창의 트리거다(자리 예약, BatchesList 관례).
@@ -311,7 +311,8 @@ export function DeleteRequestsDialog({ rows, batches = [], disabled, del, onDele
                 <span aria-hidden>·</span><span>{r.operation}</span>
                 <span aria-hidden>·</span>
                 <span className="min-w-0 [overflow-wrap:anywhere]">{pathSummary(r.operation, r.payload)}</span>
-                <StatusPill state={r.state} />
+                {/* 설명(help)은 뺀다 -- 붙이면 배지가 포커스를 받아 창을 열자마자 툴팁이 뜨고 Esc 가 창 대신 그것을 닫는다. */}
+                <StatusPill {...requestPill(r.state, stoppedByPause(r))} help={null} />
               </li>
             ))}
             {rest > 0 && <li>{`외 ${rest}개`}</li>}

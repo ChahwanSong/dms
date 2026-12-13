@@ -17,6 +17,7 @@ tests/test_release_manifest_contract.py 에 있던 파서를 승격했다. PyYAM
   조용히 통과하는 대신 테스트가 빨간불이 되어야 한다."""
 from pathlib import Path
 
+from .image_ref import split_image_ref
 from .repositories.releases import COMPONENTS
 
 # 롤아웃 대상 3종의 매니페스트 파일. kind/workload/container 좌표는 COMPONENTS 가
@@ -398,7 +399,7 @@ PLACEHOLDER_TAG = "set-by-overlay"
 def is_placeholder_image(image) -> bool:
     if not isinstance(image, str):
         return False
-    return image.startswith(PLACEHOLDER_REGISTRY + "/") or image.endswith(":" + PLACEHOLDER_TAG)
+    return image.startswith(PLACEHOLDER_REGISTRY + "/") or split_image_ref(image)[1] == PLACEHOLDER_TAG
 
 
 def image_registry(image: str) -> "str | None":

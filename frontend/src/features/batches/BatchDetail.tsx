@@ -2,7 +2,7 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { Search, X } from "lucide-react";
 import { useBatch, useBatchAll, useBatchItems, useBatchPayloads, useConfirmBatch, useRerunFailed, useRequestScanStats,
-         useCancelBatch, useRescanBatch, useUpdateBatch, useDeleteBatch,
+         useCancelBatch, usePauseBatch, useResumeBatch, useRescanBatch, useUpdateBatch, useDeleteBatch,
          useUpdateBatchItem, useDeleteBatchItem, useDeleteBatchItems,
          useAddBatchItem, useReplaceBatchItems, useRerunBatchItems,
          useDisableAutoConfirm, useDisableSkipPreview, needsBatchConfirm, autoConfirmable, isSkipPreview,
@@ -29,7 +29,7 @@ import { absSummary, pathSummary, relativePathProblem } from "../../lib/storageP
 import { rmTargetOverlaps, type RmTargetEntry } from "../../lib/rmTargets";
 import { toolSummary } from "../../lib/jobTool";
 import { useStorageRoots } from "../storages/useUserStorages";
-import { batchPillVariant, batchStatusLabel } from "../../lib/jobState";
+import { batchPillVariant, batchStatusLabel, PAUSE_STOP_REASON } from "../../lib/jobState";
 import { chownHasName, syncOwnership } from "../../lib/syncOwnership";
 import { kstStampBare, kstStampEpoch, kstStampOrDash, untilText } from "../../lib/datetime";
 import { useNow } from "../../lib/useNow";
@@ -66,16 +66,22 @@ const PANEL_TITLE = "font-semibold text-sm mb-2";
 // 섹션이 늘어도 기준이 한 곳에 남는다(ITEM_INDENT·PANEL_SECTION 과 같은 규약).
 const PANEL_DL = "grid grid-cols-[9rem_1fr] gap-y-1 text-sm";
 // 반복 스케줄이 켜진 배치의 취소 안내(버튼 title + 버튼 줄 아래 한 줄).
-const REPEAT_CANCEL_NOTE = "이번 회차만 중단합니다 — 다음 예정 시각에 다시 실행됩니다. 반복을 멈추려면 스케줄을 끄세요.";
+const REPEAT_CANCEL_NOTE = "이번 회차만 취소합니다 — 다음 예정 시각에 다시 실행됩니다. 반복을 멈추려면 스케줄을 끄세요.";
 // 선택 불가 체크박스에 다는 사유(목록 화면 ACTIVE_HINT 관례 — disabled 로 끝내지
 // 않고 이유와 동선을 남긴다). 표시 게이트일 뿐이고 진짜 차단은 서버 409 다.
-const ITEM_LOCK_HINT = "진행 중인 배치에선 대기(Queued) 항목만 삭제할 수 있습니다";
+const ITEM_LOCK_HINT = "끝나지 않은 배치에선 대기(Queued)·중단(Stopped) 항목만 고르거나 고칠 수 있습니다";
+// 일시중단하는 중(2026-12-12): 종료가 끝날 때까지 대기 항목도 잠긴다(서버 409 batch_pausing).
+const PAUSING_LOCK_HINT = "일시중단이 끝난 뒤(Paused) 대기·중단 항목을 고르거나 고칠 수 있습니다";
 // 항목 카드의 id -- 사유 요약의 막대를 누르면 거른 목록으로 스크롤하는 닻(2026-12-09 dms-k8s 이식). 상세는 한 화면에 하나다.
 const ITEMS_CARD_ID = "batch-items";
 // 재실행 가능 항목 = 서버 routes_batches._TERMINAL_ITEM 의 거울(표시 게이트일
 // 뿐이고 진짜 판정은 서버의 SQL 원자 가드다 — 화면은 폴링 스냅샷을 본다).
 const RERUNNABLE_ITEM = new Set(["Succeeded", "Failed", "Rejected", "Cancelled"]);
 const RERUN_LOCK_HINT = "완료·실패·취소된 항목만 재실행할 수 있습니다";
+// 일시중단(2026-12-12)된 배치의 「선택 재실행」: 서버는 종단 배치에서만 재실행한다. 멈춘 항목(Stopped)은 재시작이 다시 돌린다.
+const PAUSED_RERUN_HINT = "멈춘 항목은 「재시작」으로 다시 실행합니다 — 실패한 항목은 배치가 끝난 뒤 재실행하세요";
+// 일시중단하는 중이거나 일시중단된 배치(서버 상태 그대로 -- 둘 다 종단이 아니다).
+const isPaused = (status: string): boolean => status === "Pausing" || status === "Paused";
 
 // 항목 payload 조립: 스토리지는 입력받지 않는다 — 배치는 단일 스토리지 동질성
 // 계약이라 기존 payload(수정) 또는 첫 항목 payload(추가·교체)에서 물려받는 것이
@@ -134,19 +140,19 @@ function SyncPreviewRow({ summary, jobTool }: { summary: unknown; jobTool?: stri
     const n = s.files ?? sumKinds(s.planned);
     return (<>
       <dt className="text-muted">변경 예정(미리보기)</dt>
-      <dd>{n === null ? "모름" : `${nf(n)}개${s.planned !== null ? ` — ${kindsText(s.planned)}` : ""}`}</dd>
+      <dd>{n === null ? "모름" : `${n0(n)}개${s.planned !== null ? ` — ${kindsText(s.planned)}` : ""}`}</dd>
     </>);
   }
   if (tool === "dsync") {
     const n = s.sourceItems ?? s.files;
     return (<>
       <dt className="text-muted">소스 전체(미리보기)</dt>
-      <dd>{n === null ? "모름" : `${nf(n)}개(변경 수는 실행 후 확정)`}</dd>
+      <dd>{n === null ? "모름" : `${n0(n)}개(변경 수는 실행 후 확정)`}</dd>
     </>);
   }
   return (<>
     <dt className="text-muted">미리보기 수</dt>
-    <dd className="tabular-nums">{s.files === null ? "모름" : nf(s.files)}</dd>
+    <dd className="tabular-nums">{s.files === null ? "모름" : n0(s.files)}</dd>
   </>);
 }
 // 기존 항목의 rm 대상 → 겹침 즉답 재료(lib/rmTargets). 대상이 문자열이 아니면(DB 변조) 판정에서 뺀다 — 서버도 형식이
@@ -559,6 +565,7 @@ function AddItemDialog({ batchId, isSync, firstPayload, chown, status, auto, req
   // rm 배치면 기존 대상과의 겹침을 즉답한다(재료는 창을 열 때 받는다 -- 아래).
   isRm: boolean;
 }) {
+  const paused = isPaused(status);
   const [open, setOpen] = useState(false);
   const add = useAddBatchItem(batchId);
   const [path, setPath] = useState("");
@@ -610,6 +617,14 @@ function AddItemDialog({ batchId, isSync, firstPayload, chown, status, auto, req
         {isRm && payloads.isError && (
           <p className="text-xs text-muted">기존 항목을 읽지 못해 겹침은 추가할 때 서버가 판정합니다.</p>
         )}
+        {/* 일시중단된 배치(2026-12-12): 추가한 항목은 재시작까지 대기로 남는다 -- 아래 자동·생략·확인 문장은 재시작 뒤의 일로 말한다.
+            끄는 중(Pausing)엔 서버가 받지 않는다(409 batch_pausing) -- 창을 닫지 않고(적던 경로를 지우지 않게) 제출만 잠근다. */}
+        {paused && (
+          <p className="text-xs text-muted">일시중단된 배치입니다 — 추가한 항목은 재시작할 때까지 실행되지 않습니다.</p>
+        )}
+        {status === "Pausing" && (
+          <p role="status" className="text-xs text-attn">아직 일시중단하는 중입니다 — 진행 중이던 작업이 모두 꺼지면 추가할 수 있습니다.</p>
+        )}
         {/* 확인 흐름 안내는 연산 모양(쌍/대상 하나)과 무관하다 -- sync·rm 둘 다(rm 2026-10-21, 문구는 그대로 참이다:
             삭제도 「실행」이다). scan 은 확인 단계가 없어 안내가 없다. */}
         {confirmFlow && (<>
@@ -620,19 +635,22 @@ function AddItemDialog({ batchId, isSync, firstPayload, chown, status, auto, req
           {/* 미리보기 생략(2026-12-09 이식): 자동 실행 문구(「미리보기가 끝나면」)도 거짓이 된다 -- 대신 이 사실을 말한다. rm 은 빨강. */}
           {skip && (
             <p className={`text-xs ${isRm ? "text-bad" : "text-muted"}`}>
+              {paused ? "재시작하면 " : "미리보기 생략 배치입니다 — "}
               {isRm
-                ? "미리보기 생략 배치입니다 — 추가한 경로는 미리보기 없이 사전 점검 뒤 곧바로 삭제(root)됩니다 — 되돌릴 수 없습니다."
-                : "미리보기 생략 배치입니다 — 추가한 항목은 미리보기 없이 사전 점검 뒤 곧바로 실행(root)됩니다."}
+                ? "추가한 경로는 미리보기 없이 사전 점검 뒤 곧바로 삭제(root)됩니다 — 되돌릴 수 없습니다."
+                : "추가한 항목은 미리보기 없이 사전 점검 뒤 곧바로 실행(root)됩니다."}
             </p>
           )}
           {auto && !skip && (
             <p className={`text-xs ${isRm ? "text-bad" : "text-muted"}`}>
+              {paused ? "재시작하면 " : "자동 실행이 켜진 배치입니다 — "}
               {isRm
-                ? `자동 실행이 켜진 배치입니다 — 추가한 경로도 미리보기가 끝나면 「배치 확인」 없이 삭제${
-                    requesterHeld ? "" : "(root)"}됩니다. 되돌릴 수 없습니다.`
-                : `자동 실행이 켜진 배치입니다 — 추가한 항목도 미리보기가 끝나면 「배치 확인」 없이 실행${
-                    requesterHeld ? "" : "(root)"}됩니다.`}
+                ? `추가한 경로도 미리보기가 끝나면 「배치 확인」 없이 삭제${requesterHeld ? "" : "(root)"}됩니다. 되돌릴 수 없습니다.`
+                : `추가한 항목도 미리보기가 끝나면 「배치 확인」 없이 실행${requesterHeld ? "" : "(root)"}됩니다.`}
             </p>
+          )}
+          {paused && !auto && !skip && (
+            <p className="text-xs text-muted">재시작하면 미리보기 뒤 「배치 확인」을 거쳐 실행됩니다.</p>
           )}
           {!auto && !skip && status === "PreviewReady" && (
             <p className="text-xs text-muted">
@@ -653,7 +671,7 @@ function AddItemDialog({ batchId, isSync, firstPayload, chown, status, auto, req
         )}
         <div className="flex justify-end gap-2 pt-1">
           <Button variant="ghost" onClick={() => setOpen(false)}>닫기</Button>
-          <Button disabled={add.isPending || rmProblems.length > 0 || rmLoading}
+          <Button disabled={add.isPending || rmProblems.length > 0 || rmLoading || status === "Pausing"}
                   onClick={() => add.mutate(itemBody(isSync, firstPayload, path, dst),
                     { onSuccess: () => setOpen(false) })}>항목 추가</Button>
         </div>
@@ -938,7 +956,7 @@ function ConfirmBatchBody({ b: header, nonce, confirm, absOf, onClose }: {
                   {totals.nsync.items > 0 && (<>
                     <dt className="text-muted">변경 예정(nsync)</dt>
                     <dd className="min-w-0">
-                      {`${nf(totals.nsync.total)}개`}
+                      {`${n0(totals.nsync.total)}개`}
                       {/* 종류별 합: 0 이 아닌 종류만(kindsText). 종류를 모르는 항목이 섞이면 그 수를 말한다. */}
                       {totals.nsync.kindsUnknown < totals.nsync.items && (
                         <span className="block">{kindsText(totals.nsync.kinds)}</span>
@@ -955,7 +973,7 @@ function ConfirmBatchBody({ b: header, nonce, confirm, absOf, onClose }: {
                   {totals.dsync.items > 0 && (<>
                     <dt className="text-muted">소스 전체(dsync)</dt>
                     <dd className="min-w-0">
-                      {`${nf(totals.dsync.total)}개 — 변경 수는 실행 후 확정`}
+                      {`${n0(totals.dsync.total)}개 — 변경 수는 실행 후 확정`}
                       <span className="block text-xs text-muted">
                         {`${totals.dsync.items}개 항목 합계 · 이미 같은 항목도 셉니다(바뀔 수가 아님)`}
                       </span>
@@ -964,7 +982,7 @@ function ConfirmBatchBody({ b: header, nonce, confirm, absOf, onClose }: {
                   {totals.untyped.items > 0 && (<>
                     <dt className="text-muted">도구 미기록</dt>
                     <dd className="min-w-0">
-                      {`${nf(totals.untyped.total)}개`}
+                      {`${n0(totals.untyped.total)}개`}
                       <span className="block text-xs text-muted">
                         {`${totals.untyped.items}개 항목 합계 — 이전 버전 미리보기라 변경 예정 수인지 소스 전체 수인지 가를 수 없습니다`}
                       </span>
@@ -984,14 +1002,14 @@ function ConfirmBatchBody({ b: header, nonce, confirm, absOf, onClose }: {
       {totals !== null && totals.typeChangeItems > 0 && (
         <p role="note" aria-label="타입 교체 경고"
            className="mt-3 rounded-lg border border-attn/30 bg-attnbg px-3 py-2 text-sm text-attn">
-          {`${totals.typeChangeItems}개 항목에서 ${totals.typeChangeDirs > 0 ? `디렉토리 ${nf(totals.typeChangeDirs)}개가` : "디렉토리가"} `
+          {`${totals.typeChangeItems}개 항목에서 ${totals.typeChangeDirs > 0 ? `디렉토리 ${n0(totals.typeChangeDirs)}개가` : "디렉토리가"} `
             + "파일·링크로 바뀝니다 — 삭제(delete)를 켜지 않으면 비어 있지 않은 디렉토리는 바뀌지 않고 그 항목은 실패로 "
             + "남습니다(나머지는 반영)."}
         </p>
       )}
       {totals !== null && totals.specials > 0 && (
         <p role="note" aria-label="특수 파일" className="mt-2 rounded-lg bg-infobg px-3 py-2 text-sm">
-          {`FIFO·소켓·장치 ${nf(totals.specials)}개(${totals.specialItems}개 항목)는 복사하지 않습니다 — `
+          {`FIFO·소켓·장치 ${n0(totals.specials)}개(${totals.specialItems}개 항목)는 복사하지 않습니다 — `
             + (totals.specialNsyncItems === totals.specialItems
               ? "목적지의 같은 이름 항목은 그대로 둡니다."
               : "노드 간 실행(nsync)은 목적지의 같은 이름 항목을 그대로 두고, 한 노드 실행(dsync)은 그 이름의 목적지 항목이 "
@@ -1044,7 +1062,7 @@ function ConfirmBatchBody({ b: header, nonce, confirm, absOf, onClose }: {
       )}
       {!del && !isRm && totals !== null && (totals.nsync.kinds.remove ?? 0) > 0 && (
         <p className="mt-2 text-xs text-muted">
-          {`delete 는 꺼져 있지만 위 삭제 ${nf(totals.nsync.kinds.remove ?? 0)}개는 타입 교체입니다 — 종류가 바뀐 항목(파일↔`
+          {`delete 는 꺼져 있지만 위 삭제 ${n0(totals.nsync.kinds.remove ?? 0)}개는 타입 교체입니다 — 종류가 바뀐 항목(파일↔`
             + "디렉토리·링크)을 다시 만들려고 목적지 쪽을 먼저 지웁니다."}
         </p>
       )}
@@ -1181,6 +1199,7 @@ function DeletingCard({ d }: { d: BatchDeletionRow | null }) {
 // 행의 상태 배지가 원문 상태(Queued 등)를 그대로 보이므로 칩과 짝이 읽힌다(대기=Queued·진행=Materialized …).
 const ITEM_STATUS_CHIPS: readonly { label: string; status: string | null }[] = [
   { label: "전체", status: null }, { label: "대기", status: "Queued" }, { label: "진행", status: "Materialized" },
+  { label: "중단", status: "Stopped" },      // 배치 일시중단으로 멈춘 항목(2026-12-12) -- 수는 늘 보인다(0 도 값)
   { label: "성공", status: "Succeeded" }, { label: "실패", status: "Failed" }, { label: "거부", status: "Rejected" },
   { label: "취소", status: "Cancelled" },
 ];
@@ -1190,12 +1209,12 @@ const ITEM_STATUS_CHIPS: readonly { label: string; status: string | null }[] = [
 // 바뀐 행만 다시 그린다: 드래프트·저장 상태는 편집 중인 행에만 실리고(다른 행엔 빈 값), 항목 객체(it)는 react-query 구조적
 // 공유로 내용이 같으면 같은 참조다.
 const BatchItemRow = memo(function BatchItemRow({
-  it, operation, isSync, chown, checked, selectable, bulkBusy, open, editing, armed, absPath,
+  it, operation, isSync, chown, checked, selectable, lockHint, bulkBusy, open, editing, armed, absPath,
   deletePending, deleteError, pathDraft, dstDraft, updatePending, updateError,
   onToggleSelect, onToggleOpen, onStartEdit, onArm, onDelete, onSave, onCancelEdit, onPathDraft, onDstDraft,
 }: {
   it: BatchItem; operation: string | undefined; isSync: boolean; chown: string;
-  checked: boolean; selectable: boolean; bulkBusy: boolean;
+  checked: boolean; selectable: boolean; lockHint: string; bulkBusy: boolean;
   open: boolean; editing: boolean; armed: boolean; absPath: string | null;
   deletePending: boolean; deleteError: string | null;
   pathDraft: string; dstDraft: string; updatePending: boolean; updateError: string | null;
@@ -1225,7 +1244,7 @@ const BatchItemRow = memo(function BatchItemRow({
                className="h-5 w-5 shrink-0"
                checked={checked}
                disabled={!selectable || bulkBusy}
-               title={selectable ? undefined : ITEM_LOCK_HINT}
+               title={selectable ? undefined : lockHint}
                onChange={() => onToggleSelect(it.seq)} />
         <button type="button" aria-label={`항목 ${it.seq} 상세`}
                 aria-expanded={open}
@@ -1322,9 +1341,13 @@ const BatchItemRow = memo(function BatchItemRow({
               {/* 요청 상태는 항목 상태(배치 시점 판정)와 다른 축 — 자식 요청의
                   현재 상태다. null = 아직 materialize 안 됨. */}
               <dt className="text-muted">요청 상태</dt>
-              <dd>{it.request_state ?? "—"}</dd>
+              {/* 일시중단으로 멈춘 항목(2026-12-12): 끈 자식의 DB 상태는 Cancelled 다 -- 원문만 보이면 취소된 것으로 읽힌다. */}
+              <dd>{it.status === "Stopped" && it.request_state === "Cancelled"
+                ? "Stopped(배치 일시중단)" : it.request_state ?? "—"}</dd>
               <dt className="text-muted">사유</dt>
-              <dd className="text-bad">{it.reason_code ? reasonText(it.reason_code) : "—"}</dd>
+              {/* 일시중단은 실패가 아니다 -- 빨강으로 칠하지 않는다. */}
+              <dd className={it.reason_code === PAUSE_STOP_REASON ? "text-muted" : "text-bad"}>
+                {it.reason_code ? reasonText(it.reason_code) : "—"}</dd>
               {/* 무엇으로 돌았는지(dscan/dsync/nsync/drm) — sync 는 배치
                   시점에 도구가 갈리므로(공존 노드 없으면 nsync 폴백) 결과를
                   볼 때 화면이 말해 주지 않으면 확인할 길이 없다. */}
@@ -1407,19 +1430,211 @@ function ScheduleLink({ b }: { b: BatchHeader }) {
   );
 }
 
+// 일시중단된 동안의 스케줄(2026-12-12 — 서버 batch_schedule_batch_paused): 회차는 건너뛰고 스케줄은 켜진 채다. 파괴적 배치(rm·delete
+// sync)는 그동안 항목을 바꾸면 동의한 내용이 달라져 스케줄 자체가 꺼진다(batch_hold 가 지문을 배치 상태보다 먼저 본다) — 미리 말한다.
+// 배치 요청자가 자격을 잃었으면(ssc, scheduleHeld) 건너뛰지 않고 다음 회차에 스케줄이 꺼진다(batch_schedule_requester_not_privileged).
+const pausedScheduleText = (destructive: boolean, scheduleHeld = false): string => scheduleHeld
+  ? "배치 요청자가 지금 root 자격이 없어 다음 회차에 스케줄이 일시정지됩니다."
+  : "재시작하거나 취소할 때까지 스케줄 회차를 건너뜁니다."
+  + (destructive ? " 그동안 항목을 바꾸면 스케줄이 일시정지돼 다시 켜야 합니다." : "");
+
+// 머리의 제어형 창(일시중단·재시작·취소·끄기)이 닫힌 뒤의 포커스. 트리거 없는 창은 Radix 가 돌려줄 곳을 몰라 문서 맨 위로 떨어진다 --
+// 그냥 닫으면 연 버튼으로, 보냈으면(상태가 바뀌어 그 버튼이 사라진다) 바뀐 버튼들 바로 앞의 배치 제목으로 보낸다.
+const BATCH_TITLE_ID = "batch-title";
+function useDialogFocus() {
+  const opener = useRef<HTMLElement | null>(null);
+  const sent = useRef(false);
+  return {
+    opened: (e: React.MouseEvent<HTMLElement>) => { opener.current = e.currentTarget; sent.current = false; },
+    markSent: () => { sent.current = true; },
+    onError: () => { sent.current = false; },
+    onCloseAutoFocus: (e: Event) => {
+      e.preventDefault();
+      const back = !sent.current && opener.current?.isConnected ? opener.current : document.getElementById(BATCH_TITLE_ID);
+      back?.focus();
+    },
+  };
+}
+
+// 배치 일시중단(2026-12-12): 확인 창을 거친다 — 도는 작업을 끝내고(되돌리지 않는다) 마친 미리보기·받은 확인까지 버리기 때문이다.
+// 창은 제어형(CancelBatchControl 과 같은 이유). 누르면 서버가 자식마다 종료하느라 길어질 수 있다 — 그 사이 폴링이 「일시중단 중」을
+// 보면 이 버튼과 창은 사라지고 배너가 이어 말하며, 실패 사유는 머리 카드의 오류 줄이 받는다.
+// 재시작 뒤의 일은 배치마다 다르다(ResumeConsequence 와 같은 판정): 미리보기 생략 배치는 버려질 미리보기도, 다시 할 미리보기도 없다.
+function PauseBatchControl({ b, pause, destructive, skipLive, autoLive, scheduleHeld }: {
+  b: BatchHeader; pause: ReturnType<typeof usePauseBatch>; destructive: boolean; skipLive: boolean; autoLive: boolean;
+  scheduleHeld: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const focus = useDialogFocus();
+  const run = b.operation === "rm" ? "삭제" : "실행";
+  return (<>
+    <Button variant="ghost" disabled={pause.isPending} onClick={(e) => { focus.opened(e); pause.reset(); setOpen(true); }}>일시중단</Button>
+    <Dialog open={open} onOpenChange={(o) => { if (!pause.isPending) setOpen(o); }} title="배치 일시중단" busy={pause.isPending}
+            onCloseAutoFocus={focus.onCloseAutoFocus}>
+      <div className="space-y-3 text-sm break-keep">
+        <p>{"새 항목은 시작되지 않고, 진행 중이던 작업을 지금 종료합니다 — "
+          + (b.operation === "scan" ? "스캔은 데이터를 바꾸지 않습니다." : "이미 복사·삭제된 것은 되돌리지 않습니다.")}</p>
+        {!needsBatchConfirm(b.operation) ? <p>재시작하면 멈춘 항목은 처음부터 다시 실행합니다.</p>
+          : skipLive ? (
+            <p>{`재시작하면 멈춘 항목은 미리보기 없이 사전 점검 뒤 곧바로 처음부터 다시 ${run}됩니다 — 결과를 먼저 보려면 재시작 전에 `
+              + "「자동 실행 끄기」를 누르세요."}</p>
+          ) : autoLive ? (
+            <p>{`마친 미리보기는 버려집니다 — 재시작하면 미리보기부터 다시 하고, 자동 실행이 켜져 있어 「배치 확인」 없이 ${run}됩니다.`}</p>
+          ) : <p>마친 미리보기와 받은 확인도 버려집니다 — 재시작하면 미리보기부터 다시 합니다.</p>}
+        {b.schedule != null && scheduleEnabled(b.schedule.enabled) && (
+          <p className="text-attn">{pausedScheduleText(destructive, scheduleHeld)}</p>
+        )}
+        {pause.isError && <p role="alert" className="text-bad">{(pause.error as ApiError).message}</p>}
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" disabled={pause.isPending} onClick={() => setOpen(false)}>닫기</Button>
+          <CancelButton disabled={pause.isPending}
+                        onClick={() => { focus.markSent(); pause.mutate(undefined, { onSuccess: () => setOpen(false), onError: focus.onError }); }}>
+            지금 멈추기
+          </CancelButton>
+        </div>
+      </div>
+    </Dialog>
+  </>);
+}
+
+// 재시작하면 남은 항목이 어떻게 도는가(2026-12-12). 서버 :resume 은 sync·rm 을 미리보기 단계로 되돌리고 그 뒤는 보통 배치와 같다 —
+// 자동 실행·미리보기 생략 배치면 **사람 확인 없이** root 로 돌고(rm 은 삭제), 직접 확인 배치면 이미 받은 확인이 무효다. 둘 다 누르기 전에
+// 알아야 한다. 보류 사유는 서버가 「지금 재시작하면」으로 계산한 값이다(Pausing·Paused 에서도 준다, null = 유효). 모르는 연산(DB 변조)은
+// 아무 말도 지어내지 않는다.
+// ssc 고유: 생략이 요청자 자격 단계로 보류됐으면(requesterHeld -- skip_preview_requester_not_privileged) 새 자식은 요청자 LDAP 신원으로
+// 계획되므로(PRIVILEGE_IF_ELIGIBLE 강등) 「(root)」 단정을 뺀다(자동 실행 배너·항목 추가 창과 같은 말). 경로 바인딩 보류
+// (auto_confirm_storage_changed)는 자동 확인까지 함께 보류라 bothHeld 한 줄로 말한다. 생략의 「유효」는 skipLive(= skipPreviewLive 까지)로
+// 본다 -- 생략 칸만 남은 낡은 행에 「미리보기 없이」라고 하지 않게.
+function ResumeConsequence({ b, skipLive, skipHold, autoLive, requesterHeld }: {
+  b: BatchHeader; skipLive: boolean; skipHold: string | null; autoLive: boolean; requesterHeld: boolean;
+}) {
+  // 요청자 자격(ssc): 재시작을 누른 사람이 아니라 배치 요청자의 지금 신원으로 다시 계획한다. 생략 보류 사유가 이미 같은 말을 하면 겹치지 않는다.
+  const who = requesterHeld && skipHold !== "skip_preview_requester_not_privileged" ? (
+    <p className="text-attn">
+      {`배치 요청자${b.requester_id ? `(${b.requester_id})` : ""}가 지금 root 자격이 없습니다 — 남은 항목은 그 사람의 LDAP 신원으로 돌거나 거부됩니다.`}
+    </p>
+  ) : null;
+  if (b.operation === "scan") return <>{who}<p>확인 없이 바로 실행합니다.</p></>;
+  if (!needsBatchConfirm(b.operation)) return null;
+  const rm = b.operation === "rm";
+  const root = requesterHeld ? "" : "(root)";
+  const runs = rm ? `삭제${root}됩니다 — 되돌릴 수 없습니다.` : `실행${root}됩니다.`;
+  const strong = "font-semibold text-bad";
+  if (skipLive) {
+    const text = `미리보기 없이 사전 점검 뒤 곧바로 ${runs}`;
+    return <p>{rm ? <strong className={strong}>{text}</strong> : text}</p>;
+  }
+  // 생략이 자동 확인 보류와 같은 사유로 멈췄으면(skipHoldHoldsAutoConfirm) 자동 실행도 함께 보류다 -- 한 줄로 말한다.
+  const bothHeld = skipHoldHoldsAutoConfirm(skipHold);
+  const autoHold = !bothHeld && b.auto_confirm === true ? b.auto_confirm_hold ?? null : null;
+  return (<>
+    {who}
+    {skipHold !== null && (
+      <p className="text-attn">
+        {`미리보기 생략${bothHeld && b.auto_confirm === true ? "과 자동 실행" : ""}이 보류돼 미리보기를 거칩니다: ${reasonText(skipHold)}`}
+      </p>
+    )}
+    {autoHold !== null && <p className="text-attn">{`자동 실행이 보류돼 있습니다: ${reasonText(autoHold)}`}</p>}
+    {autoLive ? (
+      <p>
+        {rm ? <><strong className={strong}>{`미리보기가 끝나는 즉시 「배치 확인」 없이 ${runs}`}</strong>{" "}</>
+          : `미리보기가 끝나는 즉시 「배치 확인」 없이 실행${root}됩니다 — `}
+        직접 확인하려면 먼저 「자동 실행 끄기」를 누르세요.
+      </p>
+    ) : (
+      <p>{"미리보기부터 다시 합니다 — 중단 전에 확인했더라도 미리보기가 끝나면 「배치 확인」을 다시 눌러야 "
+        + `${rm ? "삭제" : "실행"}됩니다.`}</p>
+    )}
+  </>);
+}
+
+// 배치 재시작(2026-12-12): 일시중단된 배치의 주 동작. 확인 창이 범위(멈춘·대기 항목 수)와 그 뒤(위 ResumeConsequence)를 먼저 말한다.
+// 일시중단된 배치는 15초마다만 다시 읽으므로 창을 열 때 머리를 한 번 더 읽는다(onOpen) — 그 사이 바뀐 자동 실행·보류·항목 수로 말하지 않게.
+function ResumeBatchControl({ b, resume, onOpen, ...hold }: {
+  b: BatchHeader; resume: ReturnType<typeof useResumeBatch>; onOpen: () => void;
+  skipLive: boolean; skipHold: string | null; autoLive: boolean; requesterHeld: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const focus = useDialogFocus();
+  const n = (status: string) => n0(b.status_counts[status] ?? 0);
+  return (<>
+    <Button disabled={resume.isPending} onClick={(e) => { focus.opened(e); resume.reset(); onOpen(); setOpen(true); }}>재시작</Button>
+    <Dialog open={open} onOpenChange={(o) => { if (!resume.isPending) setOpen(o); }} title="배치 재시작" busy={resume.isPending}
+            onCloseAutoFocus={focus.onCloseAutoFocus}>
+      <div className="space-y-3 text-sm break-keep">
+        <p>{`멈춘 항목 ${n("Stopped")}개는 처음부터, 대기 항목 ${n("Queued")}개는 이어서 실행합니다. 이미 끝난 항목은 다시 실행하지 않습니다.`}</p>
+        <ResumeConsequence b={b} {...hold} />
+        {resume.isError && <p role="alert" className="text-bad">{(resume.error as ApiError).message}</p>}
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" disabled={resume.isPending} onClick={() => setOpen(false)}>닫기</Button>
+          <Button disabled={resume.isPending}
+                  onClick={() => { focus.markSent(); resume.mutate(undefined, { onSuccess: () => setOpen(false), onError: focus.onError }); }}>
+            다시 시작
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  </>);
+}
+
+// 배치 취소. 끝나지 않은 배치는 종전대로 바로 취소한다(창 없음 -- 켜진 반복 스케줄이 있으면 title 과 버튼 줄 아래 한 줄이 「이번 회차만」을
+// 말한다; ssc 의 :cancel 은 스케줄을 건드리지 않는다). 일시중단 중·일시중단된 배치(2026-12-12)는 늘 묻는다: 바로 옆이 「재시작」이고,
+// 멈춘·대기 항목이 한꺼번에 취소로 끝난다. 창은 제어형(trigger 없음) -- CancelButton 은 ref 를 넘기지 않는 함수 컴포넌트라 Radix asChild
+// 트리거가 될 수 없다.
+function CancelBatchControl({ b, cancel, repeating }: {
+  b: BatchHeader; cancel: ReturnType<typeof useCancelBatch>; repeating: boolean;
+}) {
+  const asks = isPaused(b.status);
+  const n = (status: string) => n0(b.status_counts[status] ?? 0);
+  const [open, setOpen] = useState(false);
+  const focus = useDialogFocus();
+  // 묻지 않는 상태로 돌아가면(열어 둔 사이 다른 관리자가 재시작했다) 창 상태도 닫는다 -- 다음 일시중단 때 창이 저절로 뜨지 않게.
+  useEffect(() => { if (!asks) setOpen(false); }, [asks]);
+  if (!asks) {
+    return <CancelButton disabled={cancel.isPending} onClick={() => cancel.mutate()}
+                         title={repeating ? REPEAT_CANCEL_NOTE : undefined}>취소</CancelButton>;
+  }
+  return (<>
+    <CancelButton disabled={cancel.isPending} onClick={(e) => { focus.opened(e); cancel.reset(); setOpen(true); }}>취소</CancelButton>
+    <Dialog open={open} onOpenChange={(o) => { if (!cancel.isPending) setOpen(o); }} title="배치 취소" busy={cancel.isPending}
+            onCloseAutoFocus={focus.onCloseAutoFocus}>
+      <div className="space-y-3 text-sm break-keep">
+        <p>
+          {b.status === "Paused"
+            ? `멈춘 항목 ${n("Stopped")}개와 대기 항목 ${n("Queued")}개를 모두 취소합니다 — 이미 끝난 항목의 결과는 남습니다. `
+              + "이어서 하려면 닫고 「재시작」을 누르세요."
+            : "일시중단 대신 취소로 바꿉니다 — 종료 중인 작업까지 모두 취소로 끝냅니다."}
+        </p>
+        {repeating && <p className="text-attn">{REPEAT_CANCEL_NOTE}</p>}
+        {cancel.isError && <p role="alert" className="text-bad">{(cancel.error as ApiError).message}</p>}
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" disabled={cancel.isPending} onClick={() => setOpen(false)}>닫기</Button>
+          <CancelButton disabled={cancel.isPending}
+                        onClick={() => { focus.markSent(); cancel.mutate(undefined, { onSuccess: () => setOpen(false), onError: focus.onError }); }}>
+            모두 취소
+          </CancelButton>
+        </div>
+      </div>
+    </Dialog>
+  </>);
+}
+
 // 미리보기 생략 배치의 진행 중 브레이크(2026-12-08 dms-k8s, 2026-12-09 ssc 이식): 「미리보기 생략 끄기」(→ 미리보기 후 자동 실행)와
 // 「자동 실행 끄기」(→ 직접 확인, 둘 다 끈다). 빨리 멈추려고 누르는 버튼이라 결과를 확인 창이 먼저 말한다 -- 특히 rm 의 「미리보기
 // 생략 끄기」는 멈추는 것이 아니라 미리보기 뒤 **자동 삭제**라는 것을 빨간 굵은 글씨로. 파괴적 배치에 켜진 스케줄이 있으면 브레이크도
 // 동의한 배치 지문을 바꿔 다음 회차에 스케줄이 일시정지된다(기존 「자동 실행 끄기」와 같은 지문 규칙). 끄기는 실행을 줄이기만 하므로
-// 서버는 require_admin(어느 상태에서나)이다. 확인 버튼 이름은 트리거와 겹치지 않게 「끄기」.
+// 서버는 require_admin(어느 상태에서나)이다. 확인 버튼 이름은 트리거와 겹치지 않게 「끄기」. 창은 제어형이다(2026-12-12): 끄면 이 버튼
+// 자신이 사라져 트리거로 돌아갈 포커스가 문서 맨 위로 떨어진다 -- useDialogFocus 가 배치 제목으로 옮긴다.
 function BrakeButton({ label, lines, schedulePauses, m }: {
   label: string; lines: ReactNode; schedulePauses: boolean;
   m: ReturnType<typeof useDisableSkipPreview>;
 }) {
   const [open, setOpen] = useState(false);
-  return (
+  const focus = useDialogFocus();
+  return (<>
+    <Button variant="ghost" disabled={m.isPending} onClick={(e) => { focus.opened(e); m.reset(); setOpen(true); }}>{label}</Button>
     <Dialog open={open} onOpenChange={(o) => { if (!m.isPending) setOpen(o); }} title={label} busy={m.isPending}
-            trigger={<Button variant="ghost" disabled={m.isPending} onClick={() => m.reset()}>{label}</Button>}>
+            onCloseAutoFocus={focus.onCloseAutoFocus}>
       <div className="space-y-3 text-sm break-keep">
         {lines}
         {schedulePauses && (
@@ -1428,11 +1643,12 @@ function BrakeButton({ label, lines, schedulePauses, m }: {
         {m.isError && <p role="alert" className="text-bad">{(m.error as ApiError).message}</p>}
         <div className="flex justify-end gap-2">
           <Button variant="ghost" disabled={m.isPending} onClick={() => setOpen(false)}>닫기</Button>
-          <Button disabled={m.isPending} onClick={() => m.mutate(undefined, { onSuccess: () => setOpen(false) })}>끄기</Button>
+          <Button disabled={m.isPending}
+                  onClick={() => { focus.markSent(); m.mutate(undefined, { onSuccess: () => setOpen(false), onError: focus.onError }); }}>끄기</Button>
         </div>
       </div>
     </Dialog>
-  );
+  </>);
 }
 
 export function BatchDetail() {
@@ -1440,6 +1656,8 @@ export function BatchDetail() {
   const q = useBatch(batchId);
   const rerun = useRerunFailed(batchId);
   const cancel = useCancelBatch(batchId);
+  const pause = usePauseBatch(batchId);
+  const resume = useResumeBatch(batchId);
   const rescan = useRescanBatch(batchId);
   const confirm = useConfirmBatch(batchId);
   const autoOff = useDisableAutoConfirm(batchId);
@@ -1466,20 +1684,28 @@ export function BatchDetail() {
   // 배치(Completed/Cancelled)는 전 항목 편집 가능 — legacy "편집 후 재실행" 흐름
   // (전체 재실행과 결합)이다.
   const terminal = b?.status === "Completed" || b?.status === "Cancelled";
-  const cancellable = b?.status === "Running" || b?.status === "Previewing" || b?.status === "PreviewReady";
   const repeating = b?.schedule != null && scheduleEnabled(b.schedule.enabled);
   // 백그라운드 배치 단위 삭제 중(2026-11-19 -- 묘비 Deleting): 바꾸는 버튼을 모두 숨긴다(서버도 409 batch_deleting).
   const deleting = b?.status === "Deleting";
-  const canEditItem = useCallback((it: BatchItem) => !deleting && (terminal || it.status === "Queued"),
-                                  [terminal, deleting]);
+  // 일시중단(2026-12-12): 끄는 중(Pausing)엔 대기 항목도 잠근다(서버 409 batch_pausing -- 종료가 끝나면 풀린다). 일시중단된(Paused)
+  // 배치는 대기·중단 항목을 고치거나 지울 수 있다 -- 잘못된 경로를 보고 멈춘 배치를 고쳐서 재시작하는 동선이다.
+  const pausing = b?.status === "Pausing";
+  const paused = b !== undefined && isPaused(b.status);
+  // 취소할 수 있는 상태(서버 _CANCELABLE 의 거울) -- 일시중단 중·일시중단된 배치도 된다.
+  const cancellable = paused || b?.status === "Running" || b?.status === "Previewing" || b?.status === "PreviewReady";
+  // useCallback: 행(BatchItemRow)이 memo 라 매 렌더 새 함수면 deletableSeqs·행이 폴링마다 다시 계산·렌더된다.
+  const canEditItem = useCallback(
+    (it: BatchItem) => !deleting && !pausing && (terminal || it.status === "Queued" || it.status === "Stopped"),
+    [terminal, deleting, pausing]);
   const isSync = b?.operation === "sync";
   // 미리보기 단계로 돌아온 sync 배치에서도 이미 실행 중인 자식은 끝까지 돈다(서버 _reopen_after_new_queued) -- 배너가
   // "아직 아무것도 안 돈다" 로 읽히지 않게 센다. 셈은 서버 summary(executing_count -- 확인 단계에서만 센다, 그 밖 null)가
   // 준다: 화면이 더는 전 항목을 들고 있지 않다. null(안 셌다)과 0 은 둘 다 「말할 것 없음」이지만 0 으로 접지 않고 가른다.
   const executing = typeof b?.executing_count === "number" && b.executing_count > 0 ? b.executing_count : null;
   // 미리보기 생략(2026-12-09 이식): skip = 켜져 있음(표시 -- useBatches.isSkipPreview), skipHold = 서버가 지금은 생략하지 않을 사유
-  // (Previewing·PreviewReady·Running 에서만 계산 -- null = 유효), skipLive = 켜져 있고 보류가 아님. skipHold 는 종단 배치에서 계산되지
-  // 않아(null) 종단의 「유효」는 skipPreviewLive(서버 skip_preview_hold 1~3단계의 거울 -- 자동 실행이 켜졌고 같은 사람)로 가른다.
+  // (끝나지 않은 상태에서만 계산하고, 일시중단(2026-12-12)된 배치에서는 「지금 재시작하면」의 답이다 -- null = 유효), skipLive = 켜져 있고
+  // 보류가 아님. skipHold 는 종단 배치에서 계산되지 않아(null) 종단의 「유효」는 skipPreviewLive(서버 skip_preview_hold 1~3단계의 거울 --
+  // 자동 실행이 켜졌고 같은 사람)로 가른다.
   // skipStale = 생략 칸만 남은 낡은 행(자동 실행 꺼짐·다른 사람 -- 롤링 배포 중 옛 파드의 자동 실행 끄기, 변조): 서버는 생략하지 않으므로
   // (보류 skip_preview_without_auto_confirm) 「미리보기 없이 곧바로」 문구는 거짓이다 -- 대신 지우는 길(「미리보기 생략 끄기」)을 보인다.
   const skip = isSkipPreview(b);
@@ -1494,7 +1720,12 @@ export function BatchDetail() {
     && autoConfirmable(b?.operation);
   // ssc 고유(요청자 자격 단계): 배치 요청자가 지금 root 자격이 없어 생략이 보류됐다 -- 이번 회차 자식은 요청자 LDAP 신원으로 계획되므로
   // 자동 실행 배너의 「(root)」 단정을 빼고 말한다(사유 문장이 신원을 말한다).
-  const requesterHeld = skipHold === "skip_preview_requester_not_privileged";
+  // 서버의 requester_problem(2026-12-13)이 정본이다 -- 생략을 켜지 않은 배치(자동 실행만·직접 확인·scan)에서도 말한다. 그 칸이 없는 옛
+  // 서버에선 생략 보류 사유로만 안다.
+  const requesterHeld = b?.requester_problem != null || skipHold === "skip_preview_requester_not_privileged";
+  // 스케줄은 사람 탓인 자격 상실에만 꺼진다 -- 사이트 전체 특권이 꺼진 동안(privileged_disabled)은 회차만 건너뛴다
+  // (batch_schedule_privileged_disabled, 서버 schedule_hold 3단계가 요청자 검사보다 먼저다).
+  const scheduleHeld = requesterHeld && b?.requester_problem !== "privileged_disabled";
   // 항목 추가·CSV 교체 창의 「자동 실행」 문구 판정: 자동 실행이 켜졌고 보류가 아님. auto_confirm_hold 는 Running 에서 계산되지 않으므로
   // 생략 배치는 생략 보류 사유가 자동 확인 보류(auto_confirm_*·옵션·ssc 경로 바인딩)인지도 본다(그때는 사람이 확인한다).
   const autoLive = b?.auto_confirm === true && !b.auto_confirm_hold && !skipHoldHoldsAutoConfirm(skipHold);
@@ -1681,7 +1912,9 @@ export function BatchDetail() {
       {/* 이름이 있으면 이름이 헤더 — 축약 batch_id 는 식별자로 병기한다(사라지면
           운영자가 로그·API 와 대조할 열쇠를 잃는다). 없으면 기존 헤더 유지. */}
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <h1 className="text-2xl font-bold">{b?.name ?? `배치 ${batchId.slice(0,12)}`}</h1>
+        <h1 id={BATCH_TITLE_ID} tabIndex={-1} className="text-2xl font-bold focus:outline-none">
+          {b?.name ?? `배치 ${batchId.slice(0,12)}`}
+        </h1>
         {b?.name && <span className="text-muted text-sm font-mono">{batchId.slice(0,12)}</span>}
         {/* 이 배치의 작업(재실행 이력 포함)만 거른 전체 작업 목록 -- 작업까지 지우는 배치 단위 삭제는 거기서 시작한다
             (2026-10-11 검증 지적: 작업 목록에 배치 필터·링크가 없어 오래된 배치의 작업을 찾을 수 없었다). */}
@@ -1761,7 +1994,9 @@ export function BatchDetail() {
                     + "없고, 재실행·항목 추가는 지금처럼 미리보기를 거칩니다. 지우면 이 값이 묶어 둔 스토리지 범위(다른 스토리지 항목 "
                     + "추가 거부)도 풀립니다."}</p>
               ) : <>
-                <p>이미 실행 중인 항목은 끝까지 돕니다. 사전 점검 중·대기 중인 항목은 미리보기를 거칩니다.</p>
+                {/* 일시중단(2026-12-12)된 배치에는 도는 항목이 없다 -- 「끝까지 돕니다」는 거짓이라 재시작 뒤의 일로 말한다. */}
+                <p>{paused ? "재시작하면 멈춘 항목과 대기 항목이 미리보기를 거칩니다."
+                  : "이미 실행 중인 항목은 끝까지 돕니다. 사전 점검 중·대기 중인 항목은 미리보기를 거칩니다."}</p>
                 {b.auto_confirm === true ? (
                   <p>
                     <strong className={b.operation === "rm" ? "text-bad" : undefined}>
@@ -1774,12 +2009,22 @@ export function BatchDetail() {
             )}
             {autoConfirmable(b?.operation) && b?.auto_confirm === true && !terminal && !deleting && (skip ? (
               <BrakeButton label="자동 실행 끄기" m={autoOff} schedulePauses={schedulePauses} lines={
-                <p>이미 실행 중인 항목은 끝까지 돕니다. 남은 항목은 미리보기 뒤 「배치 확인」을 기다립니다(미리보기 생략도 함께 꺼집니다).</p>} />
+                <p>{`${paused ? "재시작하면" : "이미 실행 중인 항목은 끝까지 돕니다. 남은 항목은"} 미리보기 뒤 「배치 확인」을 기다립니다`
+                  + "(미리보기 생략도 함께 꺼집니다)."}</p>} />
             ) : (
               <Button variant="ghost" disabled={autoOff.isPending} onClick={() => autoOff.mutate()}>자동 실행 끄기</Button>
             ))}
-            {cancellable && <CancelButton disabled={cancel.isPending} onClick={() => cancel.mutate()}
-                                          title={repeating ? REPEAT_CANCEL_NOTE : undefined}>취소</CancelButton>}
+            {/* 일시중단·재시작(2026-12-12 dms-k8s 이식): 일시중단은 취소 왼쪽(멈추되 되살릴 수 있는 쪽), 일시중단된 배치에선 같은 자리가
+                재시작이다. 끄는 중에는 재시작을 내지 않는다(409 batch_pausing). */}
+            {b && cancellable && !paused && (
+              <PauseBatchControl b={b} pause={pause} destructive={destructive} skipLive={skipLive} autoLive={autoLive}
+                                 scheduleHeld={scheduleHeld} />
+            )}
+            {b?.status === "Paused" && (
+              <ResumeBatchControl b={b} resume={resume} onOpen={() => { void q.refetch(); }}
+                                  skipLive={skipLive} skipHold={skipHold} autoLive={autoLive} requesterHeld={requesterHeld} />
+            )}
+            {b && cancellable && <CancelBatchControl b={b} cancel={cancel} repeating={repeating} />}
           </div>
         </div>
         {/* 반복 스케줄이 켜진 배치의 취소(2026-11-16): 취소는 이번 회차만 멈춘다 -- 스케줄은 그대로라 다음 예정 시각에 다시 돈다.
@@ -1793,7 +2038,10 @@ export function BatchDetail() {
             (2026-10-01: 이름 chown 옛 배치는 모두 422 chown_name_not_supported). 배치 확인의 거부는 확인 대기
             동안엔 대화상자가 말하고, 거부 뒤 배치가 Previewing 등으로 바뀌어 대화상자가 사라지면 여기서 이어 말한다
             (409 batch_not_confirmable -- 말하지 않으면 확인이 조용히 사라진 것처럼 보였다). */}
-        {[rerun, rescan, autoOff, skipOff, cancel, ...(b?.status !== "PreviewReady" ? [confirm] : [])].filter((m) => m.isError).map((m, i) => (
+        {/* 일시중단·재시작의 거부는 그 버튼이 있는 상태에서만 말한다 -- 배치가 (다른 탭·컨트롤러로) 이미 옮겨 갔으면 배너가 지금 상태를
+            말하는데 옛 거부가 그 위에 남았다(2026-12-13). */}
+        {[rerun, rescan, autoOff, skipOff, ...(paused ? [] : [pause]), ...(b?.status === "Paused" ? [resume] : []), cancel,
+          ...(b?.status !== "PreviewReady" ? [confirm] : [])].filter((m) => m.isError).map((m, i) => (
           // 자동 확인이 먼저 확인해 사람 확인이 409 로 진 경우(배치는 이미 실행 중) -- 「확인할 수 없는 상태」는 거짓 경보다.
           m === confirm && b?.auto_confirm === true && b.status === "Running"
             && (m.error as ApiError).code === "batch_not_confirmable"
@@ -1925,6 +2173,24 @@ export function BatchDetail() {
             취소하는 중입니다 — 새 항목은 시작되지 않고, 실행 중이던 항목의 작업을 종료하고 있습니다. 종료하지 못한 작업은
             컨트롤러가 1분쯤 뒤 다시 종료하고, 다 끝나면 「Cancelled」가 됩니다.
           </p>
+        )}
+        {/* 일시중단(2026-12-12): 끄는 중 = 무엇을 기다리는지, 일시중단됨 = 무엇이 남았고 다음에 무엇을 하는지(누가 언제 멈췄나 -- 감사 행,
+            모르면 말하지 않는다). 켜진 스케줄은 머리의 「반복 실행 … · 다음 …」 링크가 그대로이므로 회차를 건너뛴다는 것도 여기서 말한다. */}
+        {paused && (
+          <div className="mt-2 space-y-1 rounded-lg bg-infobg px-3 py-2 text-sm break-keep" role="status" aria-label="배치 일시중단">
+            <p>
+              {pausing
+                ? `일시중단하는 중입니다 — 진행 중이던 작업${(b.status_counts.Materialized ?? 0) > 0
+                    ? ` ${n0(b.status_counts.Materialized)}개를` : "을"} 종료하고 있습니다. 종료하지 못한 작업은 컨트롤러가 1분쯤 뒤 `
+                  + "다시 종료합니다."
+                : `일시중단했습니다 — 멈춘 항목 ${n0(b.status_counts.Stopped ?? 0)}개 · 대기 항목 ${n0(b.status_counts.Queued ?? 0)}개. `
+                  + "「재시작」하면 멈춘 항목은 처음부터 다시 실행합니다."}
+            </p>
+            {b.schedule != null && scheduleEnabled(b.schedule.enabled) && <p>{pausedScheduleText(destructive, scheduleHeld)}</p>}
+            {b.pause != null && (
+              <p className="text-xs text-ink/70">{`${kstStampBare(b.pause.at)}에 ${b.pause.by} 일시중단`}</p>
+            )}
+          </div>
         )}
         {b?.status === "PreviewReady" && b.auto_confirm === true && (
           <p className="mt-2 rounded-lg bg-infobg px-3 py-2 text-sm" role="status">
@@ -2103,7 +2369,7 @@ export function BatchDetail() {
                   </Button>
                 : <Button variant="outline"
                           disabled={bulkBusy || rerunnableCount === 0}
-                          title={rerunnableCount === 0 ? RERUN_LOCK_HINT : undefined}
+                          title={rerunnableCount === 0 ? (paused ? PAUSED_RERUN_HINT : RERUN_LOCK_HINT) : undefined}
                           onClick={() => setBulkArmed("rerun")}>선택 재실행</Button>}
               <Button variant="ghost" disabled={bulkBusy}
                       onClick={clearSelection}>선택 해제</Button>
@@ -2156,7 +2422,8 @@ export function BatchDetail() {
         {b !== undefined && (pageItems ?? []).map((it) => (
           <BatchItemRow key={it.seq} it={it} operation={b?.operation} isSync={isSync}
                         chown={String(b?.options?.chown ?? "")}
-                        checked={selected.has(it.seq)} selectable={canEditItem(it)} bulkBusy={bulkBusy}
+                        checked={selected.has(it.seq)} selectable={canEditItem(it)}
+                        lockHint={pausing ? PAUSING_LOCK_HINT : ITEM_LOCK_HINT} bulkBusy={bulkBusy}
                         open={openSeq === it.seq} editing={editSeq === it.seq} armed={armedSeq === it.seq}
                         absPath={absOf(it)}
                         deletePending={armedSeq === it.seq && deleteItem.isPending}

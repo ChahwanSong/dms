@@ -1,5 +1,6 @@
 import { reasonText } from "../../lib/api";
 import { kstStamp } from "../../lib/datetime";
+import { PAUSE_STOP_REASON } from "../../lib/jobState";
 import { normTransitions } from "./stageModel";
 
 // 전이 목록(요청 「전이 이력」 카드 + 잡 카드의 「상태 전이 N건」 펼침). 받는 값은 unknown 이다 -- DB 가 신뢰
@@ -17,7 +18,10 @@ export function Timeline({ transitions }: { transitions: unknown }) {
           <span aria-hidden className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-line" />
           <span className="text-ink/70 tabular-nums">{typeof t.at === "string" ? kstStamp(t.at) : "—"}</span>
           <span>{`${t.from_state ?? "—"} → ${t.to_state}`}</span>
-          {t.reason_code && <span className="text-bad break-keep">{reasonText(t.reason_code)}</span>}
+          {/* 배치 일시중단(2026-12-12)은 실패가 아니다 -- 사유 글자를 적색으로 칠하지 않는다. */}
+          {t.reason_code && (
+            <span className={`break-keep ${t.reason_code === PAUSE_STOP_REASON ? "text-ink/70" : "text-bad"}`}>{reasonText(t.reason_code)}</span>
+          )}
           {t.actor && <span className="text-ink/70">({t.actor})</span>}
         </li>
       ))}
