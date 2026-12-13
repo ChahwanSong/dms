@@ -95,6 +95,45 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
   10.10.10.11~15. 실 Chrome: 컨트롤 상태 화면 힌트 문구 동일 + 「권장 값 채우기」로
   입력이 그 목록으로 채워짐(캡처 d126-no-proxy-hint.png).
 
+### ✅ 배치 일시중단·재시작 + 같은 태그 재배포(dms-k8s 이식) — **d213 출하·실증**(2026-12-13, dms-ssc)
+
+dms-k8s 의 세 커밋(29378462 두 기능 · 0300573d·c7e546f0 재검토 후속 — 그 라인의 d61~d63)을 ssc 코드에 손 이식했다 — 시험 이식 패치
+(`handoff/pause1212-ssc/materials`)를 받아 검토하고 고쳐 넣었다(k8s 판으로 파일을 덮지 않음). 사용자 결정 셋: ① 운영 설치기(`deploy/overlays/ssc/**`)
+도 digest 를 안다(「넣어」 — 저장소에만, 운영 클러스터·values.env 는 그대로) ② 자동 실행만 켠 배치의 요청자 자격 상실 보류는 지금대로 두고 BACKLOG
+③ `guard-images.sh` 와 그 시험은 공용 목록에서 브랜치별 목록으로 옮긴다(CLAUDE.md).
+
+- **배치 일시중단**(`batch_cancel` docstring 「일시중단」): `Previewing`·`PreviewReady`·`Running` → `:pause` → `Pausing` → 끈 자식의 파드·vcjob 이 클러스터에서
+  사라진 것을 확인한 뒤 `Paused` → `:resume`. 항목은 `Stopped`(셋 다 비종단), 자식 사유 `stopped_by_batch_pause`. 중단은 `require_admin`, 재시작은 `:rescan` 과
+  같은 특권 게이트. 재시작은 새 회차가 아니고 sync·rm 은 미리보기부터 다시 한다. 새 DB 칸은 없다.
+- **같은 태그 재배포**: 포탈 릴리스가 워크로드·잡 이미지를 `<태그>@sha256:…` 로 고정한다(`releases.digest`·새 칸 `releases.redeploy`). `same_tag` 거절은
+  없앴다. 손 apply 는 `pin-images.sh` 래퍼로 고정을 유지하고, 가드는 고정을 푸는 apply 를 exit 3 으로 막는다(`ALLOW_UNPIN=1` 로만 연다).
+- **패치와 다르게 한 것**(검토 — 워크플로 9 에이전트, 23 건 중 must_fix 0): ① 클러스터 조회가 실패하면 남은 잡 전부를 상한 안에서 지운다(`clear_leftovers` —
+  빈 목록으로 접어 취소 뒤 잡이 남았다) ② 한 객체의 삭제 실패가 같은 잡의 나머지 삭제를 막지 않는다 ③ 재실행 두 길이 잠근 행에서 일시중단을 보면 쓰지
+  않고 409(거짓 200 + 실패 사유 소실) ④ 이미지 삭제: 사용 중 태그의 digest 를 못 읽으면 502, 무엇이 쓰이는지 못 읽으면 503 `registry_usage_unknown`
+  (보호가 장애 순간에 열렸다) ⑤ 만료된 미리보기와 겹친 중단이 항목을 실패로 세지 않는다 ⑥ 깨진 배치 하나가 다른 배치를 `Pausing` 에 가두지 않는다
+  (`sweep_cancelled` 를 `finally` 로) ⑦ 포탈: 사이트 스위치로 특권이 꺼진 경우의 스케줄 문구, 일시중단·재시작의 옛 거부 문장 ⑧ 시험: `test_pin_images` 가 실
+  docker·podman 을 부르지 않게(공용 레지스트리에 push 할 수 있었다), PG 시험에 URL 이 없으면 조용히 sqlite 로 돌지 않고 실패. ①~⑥ 은 dms-k8s 도 같은 모양
+  — 보고만 했다.
+- **시험**: 백엔드 5310 passed·51 skipped, PG 네 파일 161 passed(건너뜀 0), tsc 0, vitest 2178(115 파일), e2e 37. 검토 중 PostgreSQL 경합 퍼즈에서 교착·갇힌
+  배치·틀린 집계 0.
+- **출하**: 코드 ed992acd → 포탈 빌드 `dms`(fcd141c7, digest `9bb8ac21…`) → 릴리스 #215 dms-api·#216 dms-controller(40초 Applied, 옛 api 가 냈으므로 digest 고정
+  없음 — 예상대로). 후속 b4ed7f0e 를 **같은 d213** 으로 다시 빌드(90a1ba84, `a1744ab8…`)해 #217·#218 로 재배포. 에이전트·잡 이미지는 d210 그대로이고 에이전트만
+  같은 태그로 재배포해 고정했다(#219). 첫 digest `9bb8ac21…` 는 레지스트리에 태그 없이 남는다.
+- **실증 — 일시중단**(cephfs-dms 의 전용 디렉터리, 가짜 데이터 3.1GB): sync 4건을 복사 파드가 도는 중에 한 번, 목적지에 159MB 를 쓴 순간에 또 한 번 멈춤 → 각각
+  7.3초·0.9초에 `Paused`, 파드·vcjob 0, 12초 동안 목적지 크기 불변 → 재시작 → 미리보기 → 다시 확인 → 4건 성공, 원본과 체크섬·소유·권한·시각 동일. 중단 중 재실행·확인·
+  중단·전체 재실행은 모두 409. scan 은 재시작하면 확인 없이 곧바로 `Running`. 중단 → 취소 = 남은 항목 전부 Cancelled(그 배치의 전체 재실행도 됨), 중단 → 남은 항목
+  삭제 = `Completed`. 화면 버튼만으로 중단·재시작(1440·375, 콘솔 오류 0).
+- **실증 — 자격을 잃은 요청자**: DMS 계정이 없던 LDAP 사용자로 임시 관리자를 만들어 root 자격을 주고 배치를 돌리다 중단 → 자격 회수 → 재시작 창의 주황 줄과
+  `requester_problem=not_privileged` → 새 자식 셋의 실행 uid 가 0 에서 그 LDAP uid(10005)로, 3건 성공. 계정은 지웠다.
+- **실증 — 재배포**: 워커에서 digest pull 확인 뒤 api·controller 36초. 이력에 「재배포」와 digest, 라이브 `d213@sha256:a1744ab8…`, 새 파드에 새 코드. dms-w1 에는 옛 내용의
+  d213 이 캐시돼 있었다(태그만 다시 썼다면 옛 이미지로 떴을 조건 — 새 파드는 w2·w3 에 떴고, w1 은 digest pull 로 새 내용을 받는 것까지 확인). 원래 오버레이의 가드 exit 3,
+  래퍼는 0, 손 apply 로 바뀐 것은 새 migrate Job 과 ConfigMap `DMS_JOB_IMAGE` d194 → d210 뿐이고 api·controller·agent 파드는 다시 뜨지 않았다. 에이전트 재배포(111초) 직후
+  마운트가 비었다가 약 60초 뒤 세 노드 모두 돌아왔다.
+- **로그**: 재배포 뒤 파드 재시작 0, API 로그 Traceback·deadlock 0(5xx 는 기동 직후 `/readyz` 503 한 번), 실증 전체 동안 `step_error` 이벤트 0(컨트롤러는 stdout 에 쓰지 않아 이벤트로 본다). 첫 릴리스 때 옛 파드의 `db_reconnected` 1건은
+  새 칸이 생겨 캐시된 계획이 무효가 된 것(`db.py` 가 아는 경우).
+- **실증하지 않은 것**: 고정한 이미지를 노드가 받지 못할 때의 `ALLOW_UNPIN` 절차, 옛 digest 에 새 태그 붙이기(skopeo), d212 로 되돌리기, 잡 이미지의 같은 태그
+  재배포, 운영 설치기(시험만).
+
 ### ✅ 모양이 틀린 summary 가 잡·배치를 멈추지 않게 — summary 신뢰 경계·BIGINT 상한·깊은 중첩·미리보기 files 합 상한(dms-k8s 이식) — **d212 출하·실증**(2026-12-10, dms-ssc)
 
 d210 이식 끝에 이 라인이 dms-k8s 로 **보고만** 한 두 건(⑤ 옛 항목 JOIN 이 data_jobs 를 통째로 훑는다·`summary_failure_reason` 의 해시 불가 rc
