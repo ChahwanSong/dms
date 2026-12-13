@@ -1691,6 +1691,11 @@ export function BatchDetail() {
   // 배치는 대기·중단 항목을 고치거나 지울 수 있다 -- 잘못된 경로를 보고 멈춘 배치를 고쳐서 재시작하는 동선이다.
   const pausing = b?.status === "Pausing";
   const paused = b !== undefined && isPaused(b.status);
+  // 일시중단·재시작의 옛 거부는 그 일이 이뤄지면(다른 탭·컨트롤러가 끝냈거나, 프록시 시한을 넘긴 응답이 실패로 왔어도) 지운다 -- 남으면
+  // 되는 배치 위에 오류가 보이고, 거르기만 하면 다음 상태에서 되살아난다(2026-12-13).
+  const pauseErr = pause.isError, resumeErr = resume.isError;
+  useEffect(() => { if (paused && pauseErr) pause.reset(); }, [paused, pauseErr]);
+  useEffect(() => { if (b !== undefined && b.status !== "Paused" && resumeErr) resume.reset(); }, [b?.status, resumeErr]);
   // 취소할 수 있는 상태(서버 _CANCELABLE 의 거울) -- 일시중단 중·일시중단된 배치도 된다.
   const cancellable = paused || b?.status === "Running" || b?.status === "Previewing" || b?.status === "PreviewReady";
   // useCallback: 행(BatchItemRow)이 memo 라 매 렌더 새 함수면 deletableSeqs·행이 폴링마다 다시 계산·렌더된다.
@@ -2038,10 +2043,7 @@ export function BatchDetail() {
             (2026-10-01: 이름 chown 옛 배치는 모두 422 chown_name_not_supported). 배치 확인의 거부는 확인 대기
             동안엔 대화상자가 말하고, 거부 뒤 배치가 Previewing 등으로 바뀌어 대화상자가 사라지면 여기서 이어 말한다
             (409 batch_not_confirmable -- 말하지 않으면 확인이 조용히 사라진 것처럼 보였다). */}
-        {/* 일시중단·재시작의 거부는 그 버튼이 있는 상태에서만 말한다 -- 배치가 (다른 탭·컨트롤러로) 이미 옮겨 갔으면 배너가 지금 상태를
-            말하는데 옛 거부가 그 위에 남았다(2026-12-13). */}
-        {[rerun, rescan, autoOff, skipOff, ...(paused ? [] : [pause]), ...(b?.status === "Paused" ? [resume] : []), cancel,
-          ...(b?.status !== "PreviewReady" ? [confirm] : [])].filter((m) => m.isError).map((m, i) => (
+        {[rerun, rescan, autoOff, skipOff, pause, resume, cancel, ...(b?.status !== "PreviewReady" ? [confirm] : [])].filter((m) => m.isError).map((m, i) => (
           // 자동 확인이 먼저 확인해 사람 확인이 409 로 진 경우(배치는 이미 실행 중) -- 「확인할 수 없는 상태」는 거짓 경보다.
           m === confirm && b?.auto_confirm === true && b.status === "Running"
             && (m.error as ApiError).code === "batch_not_confirmable"

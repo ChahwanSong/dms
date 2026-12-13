@@ -689,6 +689,33 @@ def test_expired_preview_in_a_pausing_batch_is_stopped_not_failed(ops, db):
     assert _items(repos, bid2)[0]["status"] == "Rejected" and repos.batches.get(bid2)["failed_count"] == 1
 
 
+def test_preview_that_expired_a_moment_before_the_pause_is_stopped_too(ops):
+    # 컨트롤러는 만료된 **잡**을 모두 커밋한 뒤 요청을 하나씩 끝낸다 -- 그 사이의 일시중단이 요청을 orphan_recovery 로 끝내면 항목이 실패로
+    # 세어지고 재시작에서 빠졌다(2026-12-13 이식 검토).
+    repos = ops.app.state.repos
+    bid = _batch(repos, op="sync", n=2)
+    _confirmpending_child(repos, bid, 0, expires="2000-01-01T00:00:00Z")
+    assert len(repos.data_jobs.expire_previews(now_iso=utc_now_iso())) == 1
+    assert _post(ops, bid, "pause").json()["status"] == "Paused"
+    b = repos.batches.get(bid)
+    assert _statuses(repos, bid) == ["Stopped", "Queued"] and b["failed_count"] == 0
+    assert _post(ops, bid, "resume").json() == {"status": "Previewing", "requeued": 1}
+
+
+def test_a_broken_batch_does_not_keep_another_one_pausing(ops, db, monkeypatch):
+    # 일시중단은 정상 경로에서도 그물이 Paused 로 넘긴다 -- 앞선 배치의 깨진 행이 그 틱을 끝내도 그물은 돈다.
+    repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
+    broken = _batch(repos, n=1)
+    bid, *_ = _mixed(ops)
+    monkeypatch.setattr(adapter, "jobs_still_in_cluster", lambda ids: set(ids))         # 아직 Terminating
+    assert _post(ops, bid, "pause").json()["status"] == "Pausing"
+    monkeypatch.setattr(adapter, "jobs_still_in_cluster", lambda ids: set())
+    db.execute("UPDATE batch_items SET payload = '[1' WHERE batch_id = :b", {"b": broken})
+    with pytest.raises(ValueError):
+        _tick(repos, adapter)
+    assert repos.batches.get(bid)["status"] == "Paused"
+
+
 def test_individually_cancelled_child_stays_cancelled(ops):
     # 사람이 그 작업만 취소했다 -- 배치를 중단해도 재시작이 되살리지 않는다.
     repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter

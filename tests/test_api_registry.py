@@ -243,3 +243,41 @@ def test_delete_refuses_when_an_in_use_tag_cannot_be_looked_up(reg_client, monke
     assert r.status_code == 502 and r.json()["detail"] == "registry_error" and deleted == []
     other["answer"] = (None, True)
     assert reg_client.delete("/api/admin/registry/images/dms/b99d97238").status_code == 200 and len(deleted) == 1
+
+
+@pytest.mark.parametrize("what,blocked,free", [
+    ("live", "dms-agent", "dms-mpifileutils"), ("no_container", "dms-agent", "dms-mpifileutils"),
+    ("rolling", "dms", None), ("job", "dms-mpifileutils", "dms")])
+def test_delete_refuses_when_what_is_in_use_cannot_be_read(reg_client, monkeypatch, what, blocked, free):
+    # 2026-12-13: 라이브·진행 중 릴리스·실효 잡 이미지를 읽지 못하면 「안 쓰는 중」이 아니라 모름이다 -- 예전엔 그 보호만 빠진 채 지워서, apiserver 가
+    # 잠깐 끊긴 사이 라이브 에이전트가 쓰는 태그를 지울 수 있었다(고정된 이미지는 다음 재스케줄에서 pull 이 실패한다).
+    state, deleted = reg_client.app.state, []
+
+    def boom(*a, **kw):
+        raise RuntimeError("unreadable")
+    runner = state.rollout_runner
+    if what == "live":
+        real = runner.observe
+        monkeypatch.setattr(runner, "observe", lambda *, kind, name: boom() if kind == "DaemonSet" else real(kind=kind, name=name))
+    elif what == "no_container":
+        runner._images[("DaemonSet", "dms-agent")] = {"other": "x"}
+    elif what == "rolling":
+        monkeypatch.setattr(state.repos.releases, "active", boom)
+    else:
+        monkeypatch.setattr(state.repos.control, "control_state", boom)
+    _patch_digests(monkeypatch, lambda registry, repo, tag: "sha256:" + ("a" if tag == "b99d97238" else "c") * 64)
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
+                        lambda registry, repo, digest: deleted.append(repo) or "ok")
+    tag = "old" if blocked == "dms-agent" else "b99d97238"
+    r = reg_client.delete(f"/api/admin/registry/images/{blocked}/{tag}")
+    assert r.status_code == 503 and r.json()["detail"] == "registry_usage_unknown" and deleted == []
+    assert reg_client.get("/api/admin/registry/images", headers=ADMIN).status_code == 200      # 목록은 아는 만큼 보인다
+    if free is not None:                                                                       # 읽은 리포는 막지 않는다
+        assert reg_client.delete(f"/api/admin/registry/images/{free}/b99d97238").status_code == 200 and deleted == [free]
+
+
+def test_a_workload_that_does_not_exist_is_known_not_unknown(reg_client, monkeypatch):
+    reg_client.app.state.rollout_runner._images.pop(("DaemonSet", "dms-agent"))                # 첫 설치 전 -- observe None
+    _patch_digests(monkeypatch, lambda registry, repo, tag: "sha256:" + ("a" if tag == "old" else "c") * 64)
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest", lambda *a: "ok")
+    assert reg_client.delete("/api/admin/registry/images/dms-agent/old").status_code == 200

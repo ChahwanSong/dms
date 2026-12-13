@@ -25,14 +25,14 @@ router = APIRouter(dependencies=[Depends(require_admin)])
 _REPOS = BUILD_IMAGES
 
 
-def _in_use_refs(request) -> "dict[str, list]":
-    """리포별 '지우면 안 되는' 이미지의 (태그, digest) 목록. live(실제 도는 이미지) + manifest(동봉본이
+def _in_use_refs(request) -> "tuple[dict[str, list], set[str]]":
+    """(리포별 '지우면 안 되는' 이미지의 (태그, digest) 목록, 목록이 빠졌을 수 있는 리포). live(실제 도는 이미지) + manifest(동봉본이
     가리키는 이미지) 양쪽을 모은다 -- 어느 쪽이든 그 태그가 사라지면 재적용/재스케줄
-    이 깨진다. **라이브 관측 실패는 조용히 건너뛴다** -- 그 순간에는 그 워크로드의 태그·digest 보호가 빠진다(동봉 매니페스트가
-    이 사이트 값이면 그것만 남는다). 예전부터 있던 동작이고 BACKLOG 에 적어 두었다."""
+    이 깨진다. 재료 하나를 읽지 못하면(apiserver·DB 순간 장애) 그 리포를 둘째 값에 넣는다 -- 모름은 「안 쓰는 중」이 아니다: 삭제는 거절하고
+    (2026-12-13, 예전엔 보호만 빠진 채 지웠다) 읽기 전용 목록은 종전처럼 아는 만큼 보인다. 워크로드가 **없는** 것(observe None)은 아는 것이다."""
     state = request.app.state
     registry = state.settings.build_registry
-    refs = {r: [] for r in _REPOS}
+    refs, unknown = {r: [] for r in _REPOS}, set()
 
     def protect(repo, image):
         _, tag, digest = split_image_ref(image)
@@ -43,8 +43,9 @@ def _in_use_refs(request) -> "dict[str, list]":
     # 실패한다. 라이브보다 **먼저** 읽는다: 뒤에 읽으면 그 사이 끝난 릴리스가 양쪽 어디에도 안 잡힌다.
     try:
         rolling = state.repos.releases.active()
-    except Exception:
+    except Exception:  # noqa: BLE001 -- 무엇이 나가는 중인지 모른다
         rolling = []
+        unknown.update(_REPOS)
     for row in rolling:
         spec = COMPONENTS.get(row["component"])
         if spec is not None:
@@ -53,9 +54,13 @@ def _in_use_refs(request) -> "dict[str, list]":
         repo = spec["repository"]
         try:
             obs = state.rollout_runner.observe(kind=spec["kind"], name=spec["workload"])
-        except Exception:
-            obs = None
-        protect(repo, (obs.get("images") or {}).get(spec["container"]) if obs else None)
+            live = (obs.get("images") or {}).get(spec["container"]) if obs is not None else None
+            if obs is not None and live is None:            # 워크로드는 있는데 우리 컨테이너의 이미지를 못 읽었다
+                unknown.add(repo)
+        except Exception:  # noqa: BLE001 -- 라이브가 무엇을 쓰는지 모른다
+            live = None
+            unknown.add(repo)
+        protect(repo, live)
         # 동봉값은 이 사이트 레지스트리의 것만(다른 사이트 태그가 "사용 중"으로 새지 않게).
         protect(repo, site_image(manifest_images().get(component), registry))
     # 잡 이미지(dms-mpifileutils)는 워크로드가 아니라 config 값이다 -- 매니페스트가
@@ -64,16 +69,17 @@ def _in_use_refs(request) -> "dict[str, list]":
     # 보면, 레지스트리 전환 뒤처럼 동봉값이 다른 주소일 때 지금 잡이 쓰는 태그가 「안 쓰는 태그」로 보여 지울 수 있었다.
     try:
         effective_job = resolve_job_image(state.repos.control, state.settings)
-    except Exception:
+    except Exception:  # noqa: BLE001 -- 다음 잡이 무엇을 쓸지 모른다
         effective_job = None
+        unknown.add("dms-mpifileutils")
     for image in (manifest_job_image(), effective_job):
         protect("dms-mpifileutils", site_image(image, registry))
-    return refs
+    return refs, unknown
 
 
 def _in_use_tags(request) -> "dict[str, set]":
     return {repo: {tag for tag, _ in refs if tag is not None}
-            for repo, refs in _in_use_refs(request).items()}
+            for repo, refs in _in_use_refs(request)[0].items()}
 
 
 @router.get("/api/admin/registry/images")
@@ -99,10 +105,13 @@ def delete_registry_image(repository: str, tag: str, request: Request,
         raise HTTPException(status_code=422, detail="unknown_registry_repo")
     registry = request.app.state.settings.build_registry
     # 사용 중 태그 보호를 먼저 본다 -- 레지스트리를 건드리기 전에 거절한다.
-    refs = _in_use_refs(request)[repository]
+    all_refs, unknown = _in_use_refs(request)
+    refs = all_refs[repository]
     in_use = {t for t, _ in refs if t is not None}
     if tag in in_use:
         raise HTTPException(status_code=409, detail="registry_tag_in_use")
+    if repository in unknown:
+        raise HTTPException(status_code=503, detail="registry_usage_unknown")
     digest, absent = registry_mod.manifest_digest_lookup(registry, repository, tag)
     if digest is None:
         # 레지스트리가 「없음」이라 답했을 때만 404(이미 없음 -- 같은 digest 의 별칭과 함께 지워졌을 수 있다). 무응답·5xx·

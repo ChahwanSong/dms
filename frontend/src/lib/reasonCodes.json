@@ -224,6 +224,7 @@
   "registry_tag_not_found",
   "registry_delete_disabled",
   "registry_error",
+  "registry_usage_unknown",
   "login_rate_limited",
   "password_missing",
   "password_encryption_required",

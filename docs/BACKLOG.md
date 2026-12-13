@@ -625,12 +625,8 @@ CHANGELOG 「7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄�
   겹쳐 쓰지는 않는다. 처방: `_submit_execution` 의 오류 분기에서 잡이 이미 종단이면 `unrecorded_refs` 로 한 번 찾아 지운다.
   같은 처방이 다음도 닫는다: 제출 한 번이 걸리는 사이(수 초) 일시중단과 **재시작까지** 끝났고 늦게 생긴 객체의 삭제도 실패하면, 배치가 이미 Running 이라 그물이
   그 객체를 찾지 않고 새 자식과 같은 목적지에서 겹친다(스텁 재현, dms-k8s 도 같다). 삭제가 성공하면 겹침은 파드 종료 유예(5초)뿐이다.
-- 📝 **만료와 겹친 일시중단의 사유**(같은 검토, 표기뿐·dms-k8s 도 같다) — `expire_previews` 가 잡만 만료시키고 요청을 끝내기 전에 일시중단이 들어오면 그 항목은
-  사유 `orphan_recovery` 인 Rejected 가 된다(`preview_expired` 가 맞다).
 - 📝 **중단 직전에 진짜 실패로 끝난 자식의 파드는 기다리지 않는다**(같은 검토, dms-k8s 도 같다) — 항목은 Stopped 인데 잡 행은 Failed 라
   `stopped_job_ids` 에 없다. 겹치는 시간은 파드 종료 유예(5초) 정도다. 처방: 감시 대상에 Stopped 항목이 가리키는 요청의 잡을 합친다.
-- 📝 **라이브를 읽지 못한 순간의 이미지 삭제**(같은 검토, 전부터·dms-k8s 도 같다) — `routes_registry._in_use_refs` 는 워크로드 관측이 실패하면 그 컴포넌트의
-  태그·digest 보호를 빼고 진행한다. 처방: 관측이 실패한 컴포넌트는 `releases.current()` 의 마지막 이미지로 보호하거나 502 로 거절한다.
 - 🔧 **배치 확인 창과 머리 배지가 요청자 자격과 무관하게 「관리자 특권(root)」이라고 말한다**(같은 검토, 전부터·이 라인만) — 강등된 요청자의 배치는 자식이 그
   사람의 LDAP 신원으로 도는데 확인 창(소유권 문장·rm 동의 문구 포함)은 root 로 단정한다. 재시작 창·자동 실행 배너는 이미 `requester_problem` 으로 가른다.
   처방: `ConfirmBatchBody` 와 배지도 같은 조건으로.
@@ -855,8 +851,8 @@ CHANGELOG 「7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄�
   라우트가 파드를 먼저 terminate(빌드 러너, 404 삼킴)하거나 빌드 삭제에도 아웃박스.
 - 🔧 **배치 하나의 예외가 orchestrator 틱 전체를 멈춘다**(2026-12-10 dms-k8s 검토로 발견, 기존 구조 — ssc 도 같은 모양) —
   `BatchOrchestrator.run_once` 는 `for batch in list_active() + list_awaiting_confirm(): self._drive(batch)` 를 배치별로 감싸지
-  않아(둘 다 created_at 순), 한 배치의 `_drive` 가 던지면 뒤 배치들과 `sweep_cancelled`(취소된 배치의 살아 있는 자식 그물)가 그
-  틱에 돌지 않는다 — 같은 배치가 매 틱 던지면 매 틱이다(사용자 배치·스케줄 회차가 미리보기 만료까지 멈춘다). 찾은 원인(미리보기
+  않아(둘 다 created_at 순), 한 배치의 `_drive` 가 던지면 뒤 배치들이 그 틱에 돌지 않는다(`sweep_cancelled` — 취소·일시중단 그물 — 은
+  2026-12-13 부터 `finally` 라 돈다) — 같은 배치가 매 틱 던지면 매 틱이다(사용자 배치·스케줄 회차가 미리보기 만료까지 멈춘다). 찾은 원인(미리보기
   files 합의 4300 자리 초과 → confirm 감사 행 dump_json ValueError)은 `preview_files` 가 `data_jobs._as_count` 상한을 쓰게 해
   막았다(d212). 처방 후보: stepper 의 행 단위 격리처럼 배치 단위 try + 이벤트(`_materialize` 주석이 이미 같은 필요 — 「예외를
   올리면 run_once 가 배치마다 돌다 멈춰 모든 배치가 매 틱」 — 를 적어 둠) — 같은 배치가 매 틱 던지는 것은 이벤트 소음 상한과

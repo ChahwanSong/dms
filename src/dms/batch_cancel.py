@@ -140,8 +140,11 @@ def settle_child(repos, adapter, request_id, snapshot_jobs, *, actor, component,
     jobs = repos.data_jobs.list_jobs(request_id=request_id)
     if jobs and not any(j["state"] == DataJobState.CANCELLED.value for j in jobs) \
             and all(DataJobState(j["state"]) in TERMINAL_DATA_JOB_STATES for j in jobs):
-        # 잡이 이미 종단이면 취소가 아니라 그 실제 결과로 요청을 화해시킨다.
-        state, why = DataJobState(jobs[0]["state"]), "orphan_recovery"
+        # 잡이 이미 종단이면 취소가 아니라 그 실제 결과로 요청을 화해시킨다. 만료(PreviewExpired)는 그 이름으로 남긴다(2026-12-13): 컨트롤러가
+        # 만료된 잡만 커밋하고 요청을 아직 끝내지 않은 사이에 일시중단이 들어오면 orphan_recovery 로 굳어, 아래 record_item_terminal 의
+        # 「중단 중 만료된 자식도 Stopped」가 걸리지 않고 실패로 세어져 재시작에서 빠졌다.
+        state = DataJobState(jobs[0]["state"])
+        why = "preview_expired" if state == DataJobState.PREVIEW_EXPIRED else "orphan_recovery"
     else:
         state, why = DataJobState.CANCELLED, reason
     # finalize_from_job 은 멱등(종단 요청은 건드리지 않는다 -- 잠근 행으로 다시 본다) + results 행을 남긴다.

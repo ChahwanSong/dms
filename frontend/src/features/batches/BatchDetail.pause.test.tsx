@@ -511,5 +511,20 @@ test("일시중단·재시작의 거부 문장은 배치가 그 상태를 벗어
   s.cur = { status: "Running", pause: null };                                                  // 다른 탭이 재시작했다
   await s.qc.invalidateQueries();
   expect(await screen.findByRole("button", { name: "일시중단" })).toBeInTheDocument();
-  expect(screen.queryByText(REASON_MESSAGES.batch_pausing)).toBeNull();
+  await waitFor(() => expect(screen.queryByText(REASON_MESSAGES.batch_pausing)).toBeNull());
+  s.view.unmount();
+  // 일시중단이 실패 응답으로 왔지만(프록시 시한·다른 탭이 먼저) 배치는 멈췄다 -- 재시작해 다시 돌 때 옛 문장이 되살아나지도 않는다.
+  const p = renderBatch({ status: "Running", pause: null });
+  server.use(http.post("/api/admin/batches/b1:pause", () => HttpResponse.json({ detail: "batch_not_pausable" }, { status: 409 })));
+  const pd = await openDialog("일시중단", "배치 일시중단");
+  await userEvent.click(within(pd).getByRole("button", { name: "지금 멈추기" }));
+  expect(await within(pd).findByRole("alert")).toHaveTextContent(REASON_MESSAGES.batch_not_pausable);
+  p.cur = {};                                                                                  // Paused
+  await p.qc.invalidateQueries();
+  expect(await screen.findByRole("button", { name: "재시작" })).toBeInTheDocument();
+  await waitFor(() => expect(screen.queryByText(REASON_MESSAGES.batch_not_pausable)).toBeNull());
+  p.cur = { status: "Running", pause: null };
+  await p.qc.invalidateQueries();
+  expect(await screen.findByRole("button", { name: "일시중단" })).toBeInTheDocument();
+  expect(screen.queryByText(REASON_MESSAGES.batch_not_pausable)).toBeNull();
 });

@@ -207,9 +207,9 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 
 ## 테스트·검증
 
-- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~7분 — 디스크 TMPDIR 이 테스트베드 VM IO 와 겹치면 수십 분이라 tmpfs basetemp 를 새로 만들고 끝나면 지운다(~1.1G), 5303+ passed — 2026-12-13 배치 일시중단·같은 태그 재배포 이식(d213) 기준)
+- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~7분 — 디스크 TMPDIR 이 테스트베드 VM IO 와 겹치면 수십 분이라 tmpfs basetemp 를 새로 만들고 끝나면 지운다(~1.1G), 5310+ passed — 2026-12-13 배치 일시중단·같은 태그 재배포 이식(d213) 기준)
 - 백엔드 PG 갈래(경합·교착 시험 `test_pg_*` 는 sqlite 에서 건너뛴다): 일회용 PostgreSQL 에 `DMS_TEST_DB=postgresql DMS_TEST_PG_URL=…` 로
-  `test_batch_pause·test_batch_cancel_race·test_repo_batches·test_api_batch_cancel` (159 passed, 건너뜀 0 — 2026-12-13 기준). 공용 venv 에 psycopg 가 없다 —
+  `test_batch_pause·test_batch_cancel_race·test_repo_batches·test_api_batch_cancel` (161 passed, 건너뜀 0 — 2026-12-13 기준). 공용 venv 에 psycopg 가 없다 —
   임시 디렉터리에 `pip install --target` 하고 PYTHONPATH 에 더한다. 컨테이너는 `docker rm -f -v`(볼륨까지)
 - 프론트: `cd frontend && npx vitest run` (2178+ passed, 115 파일 — 2026-12-13 배치 일시중단 이식 기준) · `npx tsc -b`
 - e2e(실 브라우저): `cd frontend && npm run test:e2e` (37 passed, ~4분 — 2026-12-13 기준) — **CI 없음, 수기 게이트**
