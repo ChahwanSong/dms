@@ -187,13 +187,19 @@ spec:
             - name: cephfs
               mountPath: /cephfs
               mountPropagation: HostToContainer
+          # Memory limit 1Gi -> 4Gi, request 256Mi -> 512Mi (2026-12-14): the api
+          # was OOM-killed at 1Gi in production (the testbed idles at ~130 MiB,
+          # so this is not visible there). Keep the request well above idle --
+          # under node memory pressure the kubelet evicts pods that exceed
+          # their request first. replicas stays 1 (see the header), so one OOM
+          # takes the whole portal down.
           resources:
             requests:
               cpu: 100m
-              memory: 256Mi
+              memory: 512Mi
             limits:
               cpu: "1"
-              memory: 1Gi
+              memory: 4Gi
       volumes:
         - name: cephfs
           hostPath:
