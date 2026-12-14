@@ -203,8 +203,8 @@ k8s 신원 모드 → 포크 → 사용량 → 포탈 개선·배치 스케줄�
     prod 는 `patch-remove-ingress.yaml` 로 지우고 testbed-k8s 는 패치로 덮는다. 소크 뒤 testbed-k8s 의 Ingress·MetalLB 를 지울 때 base 에서
     파일째 걷는다 — ⑥ 「소크 뒤 Ingress·MetalLB 삭제」와 한 묶음. (입구 Ingress `dms-portal-traefik` 은 base 앱이 아니라 플랫폼 층
     `deploy/platform/ingress` 라 이 정리와 무관하다.)
-11. 🔧 **dms-api·dms-controller requests 결정** — base `40-api.yaml`·`41-controller.yaml`(렌더 그대로)의 requests 는 100m/256Mi(limits
-    api 1/16Gi — 2026-12-14, controller 1/1Gi)이고 설계 v6 2-1 표의 dms-api 250m/512Mi 와 다르다. 마스터 자원 예산(deploy/README §0-2)은 렌더 값을 인용한다. 실측(로그인
+11. 🔧 **dms-api·dms-controller requests 결정** — base `40-api.yaml`·`41-controller.yaml`(렌더 그대로)의 requests 는 api 100m/512Mi(limits
+    1/16Gi — 2026-12-14)·controller 100m/256Mi(1/1Gi)이고, dms-api 의 CPU 가 설계 v6 2-1 표의 250m 와 다르다(메모리 512Mi 는 같아졌다). 마스터 자원 예산(deploy/README §0-2)은 렌더 값을 인용한다. 실측(로그인
     scrypt 슬롯·큰 배치 삭제의 RLock·사용량 분석 창)으로 정한다.
 12. 🔒 (테스트베드) **testbed 저장소 후속**(`~/dms-dev/testbed` — 이 저장소의 세션은 고치지 않는다) — 옛 deploy/README 절 번호를
     가리키는 곳을 [`deploy/testbed/README.md`](../deploy/testbed/README.md)(부록 Z 대응표 — deploy/README)로: README `§13-2`·「Shared-FS

@@ -113,7 +113,7 @@
 | 어디 | 무엇 | requests | limits |
 |---|---|---|---|
 | 마스터마다 | PG 인스턴스(`dms-pg`) | 1 CPU / 4Gi | 메모리 4Gi(CPU 없음) |
-| 마스터 1대 | dms-api(+ initContainer migrate 50m/128Mi) | 100m / 256Mi | 1 / 16Gi — 2026-12-14 1Gi → 16Gi(프로덕션 OOM) |
+| 마스터 1대 | dms-api(+ initContainer migrate 50m/128Mi) | 100m / 512Mi | 1 / 16Gi — 2026-12-14 256Mi/1Gi → 512Mi/16Gi(프로덕션 OOM) |
 | 마스터 1대 | dms-controller(+ initContainer migrate) | 100m / 256Mi | 1 / 1Gi |
 | 마스터 1대 | dms-registry(+ init 10m/16Mi) | 100m / 128Mi | 1 / 512Mi |
 | 워커 | CNPG 오퍼레이터 ×2 | 100m / 100Mi | 100m / 200Mi |
@@ -122,13 +122,13 @@
 | 빌드 노드 | 포탈 빌드 파드 | 250m / 128Mi(임시 저장소 10Gi) | 1000m / 2Gi(12Gi) — 2026-11-23 1Gi → 2Gi(프런트 빌드 Node 힙 1024MB 고정, §8 3c) |
 | 워커 | 데이터 잡 | 노드당 `procs_per_node` 코어 + launcher 100m | — |
 
-- 셋이 한 마스터에 몰리면 그 마스터의 DMS requests 는 약 1.3 CPU / 4.6Gi 다. 여기에 etcd·apiserver·CNI 몫이 더해진다. 입구 Traefik(클러스터
+- 셋이 한 마스터에 몰리면 그 마스터의 DMS requests 는 약 1.3 CPU / 4.9Gi 다. 여기에 etcd·apiserver·CNI 몫이 더해진다. 입구 Traefik(클러스터
   것 — RKE2 는 모든 노드의 DaemonSet)의 몫은 이 표에 없다 — 사이트의 Traefik 설정을 본다.
-- dms-api 의 메모리 상한 16Gi 는 예약이 아니다(requests 256Mi 그대로). 상한 가까이 쓰면 그 마스터의 etcd·PG 와 메모리를 다투므로, 마스터 메모리가
+- dms-api 의 메모리 상한 16Gi 는 예약이 아니다(예약은 512Mi). 상한 가까이 쓰면 그 마스터의 etcd·PG 와 메모리를 다투므로, 마스터 메모리가
   빠듯한 사이트는 `kubectl --context <ctx> -n dms top pod` 나 노드 메모리 경보로 실제 사용량을 본다. 상한은 포탈 릴리스로 바뀌지 않는다 —
   매니페스트 적용(`sh deploy/install.sh --context <ctx> --site <site> --only S11`)이 올리고, 이때 dms-api 파드가 다시 뜬다. 죽은 이유가
   메모리였는지는 `kubectl --context <ctx> -n dms describe pod -l app.kubernetes.io/name=dms-api` 의 `Last State: … OOMKilled` 로 본다.
-- dms-api requests(100m/256Mi)는 설계 2-1 표의 250m/512Mi 와 다르다. 어느 쪽으로 할지는 BACKLOG 에 올렸다.
+- dms-api 의 CPU requests(100m)는 설계 2-1 표의 250m 와 다르다. 어느 쪽으로 할지는 BACKLOG 에 올렸다.
 
 **설치 호스트**(클러스터 밖이어도 된다)
 - kubectl(클러스터 minor ±1)·python3 ≥ 3.9(표준 라이브러리만)·curl·sha256sum·cksum·POSIX sh, (있으면) openssl·timeout, 그리고 설치할 커밋의 DMS
