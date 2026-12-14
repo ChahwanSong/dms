@@ -204,7 +204,7 @@ k8s 신원 모드 → 포크 → 사용량 → 포탈 개선·배치 스케줄�
     파일째 걷는다 — ⑥ 「소크 뒤 Ingress·MetalLB 삭제」와 한 묶음. (입구 Ingress `dms-portal-traefik` 은 base 앱이 아니라 플랫폼 층
     `deploy/platform/ingress` 라 이 정리와 무관하다.)
 11. 🔧 **dms-api·dms-controller requests 결정** — base `40-api.yaml`·`41-controller.yaml`(렌더 그대로)의 requests 는 100m/256Mi(limits
-    1/1Gi)이고 설계 v6 2-1 표의 dms-api 250m/512Mi 와 다르다. 마스터 자원 예산(deploy/README §0-2)은 렌더 값을 인용한다. 실측(로그인
+    api 1/16Gi — 2026-12-14, controller 1/1Gi)이고 설계 v6 2-1 표의 dms-api 250m/512Mi 와 다르다. 마스터 자원 예산(deploy/README §0-2)은 렌더 값을 인용한다. 실측(로그인
     scrypt 슬롯·큰 배치 삭제의 RLock·사용량 분석 창)으로 정한다.
 12. 🔒 (테스트베드) **testbed 저장소 후속**(`~/dms-dev/testbed` — 이 저장소의 세션은 고치지 않는다) — 옛 deploy/README 절 번호를
     가리키는 곳을 [`deploy/testbed/README.md`](../deploy/testbed/README.md)(부록 Z 대응표 — deploy/README)로: README `§13-2`·「Shared-FS
@@ -266,6 +266,9 @@ k8s 신원 모드 → 포크 → 사용량 → 포탈 개선·배치 스케줄�
   자격에 묶고, 서버가 스스로 확인할 수 있는 것(클러스터 지문 = kube-system uid, 직전 스냅숏과의 큰 차이 경고)을 더한다. 에이전트
   채널 TLS(§4 「에이전트↔API 채널이 클러스터 내부 평문 HTTP」)와 함께 본다. 지금 공유 토큰 보유 = 노드 root 수준(같은 Secret 을 읽는
   주체)이라 데이터 직접 접근과 같은 신뢰 경계다.
+- 🔍 **프로덕션 dms-api 메모리 부족의 원인**(2026-12-14) — 상한을 1Gi → 16Gi 로 올려 막았을 뿐, 무엇이 1Gi 를 넘겼는지는 모른다. 테스트베드 실측은
+  최대 약 200MB 다. 확인할 것: OOMKilled 시각 앞뒤의 api 접근 로그(어느 요청이 겹쳤나), 사용량이 요청 뒤 내려오는지 계속 오르는지(누수). 후보:
+  큰 배치의 전 항목 상세(`view=all`·`items.csv`), 사용량 분석의 동시 조회·내보내기, 아래 k8s 동기화 결과 POST.
 - 🔧 **결과 POST 의 API 메모리(슬라이스 1 열린 항목)** — `POST /api/agent/k8s-sync/runs/{id}` 를 API 프로세스에서 JSON 파싱·정규화하므로
   상한(`DMS_K8S_SYNC_MAX_BYTES` 32MiB) 가까운 본문이면 API 메모리를 수백 MB 쓸 수 있다. 일반 인벤토리는 훨씬 작다 — 큰 사이트는 상한을
   낮추거나 스트리밍 파서로.
