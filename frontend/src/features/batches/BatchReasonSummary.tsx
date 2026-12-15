@@ -8,6 +8,9 @@
 //  - 상태(실패·거부·취소)마다 사유 순위 가로 막대: 한 차트 = 한 색(그 상태의 채움), 10px·끝 4px 둥글게·바닥 쪽 각지게, 막대 길이 =
 //    그 상태 안의 비율. 행 전체가 버튼(맞히기 쉬운 크기)이고 마우스·포커스 툴팁이 전체 사유 문장·코드·예시 항목을 보인다 -- 툴팁은
 //    더할 뿐 가리지 않는다(수·비율은 행에, 같은 내용은 「표로 보기」에). 누르면 항목 목록이 그 상태 + 사유로 걸리고 목록으로 스크롤.
+//  - 접고 펼치기(2026-12-15 사용자 요청 「실패/거부/취소사유는 디테일한 것들은 접어놓고 펼칠수있게」): 카드는 수 타일·분할 막대와 상태마다
+//    **한 줄**(수 · 사유 가짓수 · 가장 많은 사유)만 보이고, 그 줄을 누르면 사유 막대가, 그 안의 「실패 근거」를 누르면 오류 분포가
+//    열린다. 사유 거르기가 걸려 있으면(막대를 눌렀거나 그 주소로 왔다) 그 상태는 펼친 채로 시작한다 -- 무엇으로 걸렸는지 보여야 한다.
 //  - 실패 근거: 실패 잡 summary(v2)의 errno 분포(잡 수 -- 잡 하나는 같은 errno 를 한 번만), 중단 수·중단 연산, 실패 연산·도구, 분모 각주.
 //  - 글자는 늘 글자 토큰(ink·muted) -- 상태색은 막대·견본·아이콘에만. 색은 tailwind 토큰만(화면은 hex 를 모른다 -- theme.test). 포탈엔
 //    다크 모드가 없다(토큰이 생기면 같이 따른다).
@@ -19,8 +22,8 @@
 // 이 요약의 상태색은 **분할 막대 조각을 가르는 한 벌**이라 항목 목록 StatusPill(jobState.pillVariant -- 거부·취소 빨강, 대기 회색)과
 // 다르다: 붙은 조각인 실패·거부·취소가 한 빨강이면 막대에서 갈리지 않는다. 그래서 색만으로 상태를 말하지 않고 늘 라벨·아이콘이
 // 함께 가며, 카드 안에 「색은 이 요약의 구분용」이라고 적는다(LEGEND_NOTE).
-import { useId, useLayoutEffect, useMemo, useState } from "react";
-import { Ban, CheckCircle2, CircleHelp, Hourglass, MinusCircle, PauseCircle, XCircle, type LucideIcon } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { Ban, CheckCircle2, ChevronRight, CircleHelp, Hourglass, MinusCircle, PauseCircle, XCircle, type LucideIcon } from "lucide-react";
 import { Card } from "../../components/ui/Card";
 import { Segmented } from "../../components/ui/Segmented";
 import { HoverTip, useHoverAnchor } from "../../components/ui/HoverTip";
@@ -136,29 +139,69 @@ export function BatchReasonSummary({ batchId, batchStatus, activeStatus, activeR
 }) {
   const q = useBatchReasons(batchId, batchStatus);
   const [view, setView] = useState<View>("chart");
+  // 펼친 구획: 상태 키(Failed·Rejected·Cancelled)와 실패 근거(EVIDENCE). 폴링으로 수가 바뀌어도 그대로다.
+  const [openKeys, setOpenKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const filteredStatus = activeReason === null ? null : activeStatus;
+  useEffect(() => {
+    if (filteredStatus !== null) setOpenKeys((cur) => (cur.has(filteredStatus) ? cur : new Set([...cur, filteredStatus])));
+  }, [filteredStatus]);
+  const toggle = (key: string) => setOpenKeys((cur) => {
+    const next = new Set(cur);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  });
   const titleId = useId();
   const data = q.data ?? null;
   if (data === null) return null;            // 불러오는 중·옛 파드(422·전체 응답) -- 항목 표의 상태 칩이 그대로 말한다
   const counted = reasonItemCount(data);
   if (counted === 0) return null;            // 실패·거부·취소가 없으면 그리지 않는다(0 은 정상값 -- 말할 사유가 없다)
+  const shownKeys = REASON_PARTS.filter((p) => (data.status_counts[p.key] ?? 0) > 0).map((p) => p.key);
+  const allKeys = shownKeys.includes("Failed") && data.failed_detail !== null ? [...shownKeys, EVIDENCE] : shownKeys;
+  const allOpen = allKeys.every((k) => openKeys.has(k));
   return (
     <Card role="region" aria-labelledby={titleId}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 id={titleId} className="font-medium">실패·거부·취소 사유</h2>
-        <Segmented label="사유 요약 보기" options={VIEW_OPTIONS} value={view} onChange={setView} />
+        <div className="flex flex-wrap items-center gap-2">
+          {view === "chart" && (
+            <button type="button" onClick={() => setOpenKeys(new Set(allOpen ? [] : allKeys))}
+                    className="rounded-lg px-2 py-1 text-xs text-accent hover:bg-panel focus-visible:outline-none focus-visible:ring-2
+                               focus-visible:ring-accent">{allOpen ? "모두 접기" : "모두 펼치기"}</button>)}
+          <Segmented label="사유 요약 보기" options={VIEW_OPTIONS} value={view} onChange={setView} />
+        </div>
       </div>
       <p className="mt-1 text-sm text-muted">
         {`실패·거부·취소 항목 ${n0(counted)}개 — 전체 ${n0(data.item_total)}개의 ${pctText(counted, data.item_total)}`}
-        {view === "chart" && " · 사유 막대를 누르면 아래 항목 목록이 그 사유로 걸러집니다"}
       </p>
       <StatusOverview r={data} batchStatus={batchStatus} />
-      {view === "chart"
-        ? REASON_PARTS.map((part) => (
+      {view === "chart" ? (
+        <div className="mt-3 divide-y divide-line border-y border-line">
+          {REASON_PARTS.map((part) => (
             <ReasonChart key={part.key} part={part} r={data} activeStatus={activeStatus} activeReason={activeReason}
-                         onPick={onPick} onClear={onClear} />))
-        : <ReasonTable r={data} />}
+                         openKeys={openKeys} onToggle={toggle} onPick={onPick} onClear={onClear} />))}
+        </div>
+      ) : <ReasonTable r={data} />}
     </Card>
   );
+}
+
+// 펼침 상태 키 -- 실패 근거(상태 이름과 겹치지 않는다).
+const EVIDENCE = "evidence";
+
+// 접고 펼치는 한 줄(WAI-ARIA disclosure). 접힌 본문은 그리지 않되 감싼 칸은 늘 있다(aria-controls 가 가리키는 것이 있게).
+function Disclosure({ open, onToggle, summary, className = "", children }: {
+  open: boolean; onToggle: () => void; summary: ReactNode; className?: string; children: ReactNode;
+}) {
+  const id = useId();
+  return (<>
+    <button type="button" aria-expanded={open} aria-controls={id} onClick={onToggle}
+            className={`flex w-full items-center gap-2 rounded-lg text-left hover:bg-panel focus-visible:outline-none focus-visible:ring-2
+                        focus-visible:ring-accent ${className}`}>
+      <ChevronRight aria-hidden className={`h-4 w-4 shrink-0 text-muted motion-safe:transition-transform ${open ? "rotate-90" : ""}`} />
+      {summary}
+    </button>
+    <div id={id} hidden={!open}>{open && children}</div>
+  </>);
 }
 
 // --- 머리: 상태별 타일 + 얇은 분할 막대 ---
@@ -215,9 +258,10 @@ function StatusOverview({ r, batchStatus }: { r: BatchReasons; batchStatus: stri
   );
 }
 
-// --- 상태 하나의 사유 순위 막대 ---
-function ReasonChart({ part, r, activeStatus, activeReason, onPick, onClear }: {
+// --- 상태 하나: 접힌 한 줄(수 · 사유 가짓수 · 가장 많은 사유) → 펼치면 사유 순위 막대 ---
+function ReasonChart({ part, r, activeStatus, activeReason, openKeys, onToggle, onPick, onClear }: {
   part: StatusPart; r: BatchReasons; activeStatus: string | null; activeReason: string | null;
+  openKeys: ReadonlySet<string>; onToggle: (key: string) => void;
   onPick: (status: string, reason: string | null) => void; onClear: () => void;
 }) {
   const total = r.status_counts[part.key] ?? 0;
@@ -235,51 +279,70 @@ function ReasonChart({ part, r, activeStatus, activeReason, onPick, onClear }: {
   const kinds = groups.length + (omitted?.groups ?? 0);
   const activeGroup = tip.active === null ? undefined : groups.find((g) => groupKey(g) === tip.active?.key);
   const activePressed = activeGroup !== undefined && isPressed(activeGroup, part.key, activeStatus, activeReason);
+  const open = openKeys.has(part.key);
+  const top = groups[0];
   return (
-    // 폭 상한(max-w-4xl): 넓은 화면(본문 1440)에서 행이 1200px 로 늘면 사유 글자와 수가 화면 양 끝으로 갈라져 한 행으로 읽히지
-    // 않는다(2026-12-09 하네스 스크린숏 확인). 타일·분할 막대는 카드 폭 그대로.
-    <section className="mt-5 max-w-4xl" aria-label={`${part.label} 사유`}>
-      <h3 className="flex flex-wrap items-center gap-x-1.5 text-sm font-semibold text-ink">
-        <span aria-hidden className={`h-2.5 w-2.5 rounded-sm ${part.fill}`} />
-        <Icon aria-hidden className={`h-4 w-4 ${part.iconCls}`} />
-        {part.label}
-        <span className="font-normal text-muted">{`${part.key} · ${n0(total)}개 · 사유 ${n0(kinds)}가지`}</span>
-      </h3>
-      <ul className="mt-1.5 space-y-0.5">
-        {groups.map((g, i) => {
-          const pressed = isPressed(g, part.key, activeStatus, activeReason);
-          const short = shortReason(g.reason_code);
-          // 눌린 행을 다시 누르면 사유 거르기만 푼다(aria-pressed 토글 -- 상태 거르기는 남는다).
-          const action = pressed ? "사유 거르기 풀기" : "항목 목록을 이 사유로 거르기";
-          return (
-            <li key={groupKey(g)}>
-              <button type="button" {...tip.bind(groupKey(g))}
-                      onClick={() => (pressed ? onClear() : onPick(part.key, g.reason_code))}
-                      aria-pressed={pressed} aria-describedby={`${descBase}-${i}`}
-                      aria-label={`${short} ${n0(g.count)}개(${part.label}의 ${pctText(g.count, total)}) — ${action}`}
-                      className={`w-full rounded-lg px-2 py-1.5 text-left hover:bg-panel focus-visible:outline-none
-                                  focus-visible:ring-2 focus-visible:ring-accent ${pressed ? "bg-panel" : ""}`}>
-                <span className="flex items-baseline justify-between gap-3 text-sm">
-                  <span className={`min-w-0 break-words text-ink ${pressed ? "font-semibold" : ""}`}>{short}</span>
-                  <span className="shrink-0 whitespace-nowrap tabular-nums">
-                    <span className="font-semibold text-ink">{n0(g.count)}</span>
-                    <span className="ml-1.5 text-xs text-muted">{pctText(g.count, total)}</span>
-                  </span>
-                </span>
-                <span aria-hidden className="mt-1 block h-2.5 w-full">
-                  <span className={`block h-full rounded-r ${part.fill}`} style={{ width: `${barPct(g.count, total)}%` }} />
-                </span>
-              </button>
-              <span id={`${descBase}-${i}`} hidden>{reasonTip(g)}</span>
-            </li>
-          );
-        })}
-      </ul>
-      {omitted && (
-        <p className="mt-1 px-2 text-xs text-muted">
-          {`그 밖의 사유 ${n0(omitted.groups)}가지(항목 ${n0(omitted.count)}개)는 싣지 않았습니다 — 많은 순 상위 ${n0(r.group_cap)}가지만`}
-        </p>
-      )}
+    <section aria-label={`${part.label} 사유`}>
+      {/* 접힌 줄의 「가장 많은 사유」는 펼치면 첫 막대가 되므로 펼친 동안은 뺀다(같은 문장을 두 번 말하지 않게). */}
+      <Disclosure open={open} onToggle={() => onToggle(part.key)} className="px-2 py-2.5" summary={(
+        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5 text-sm">
+          <span className="flex shrink-0 items-center gap-1.5 font-semibold text-ink">
+            <span aria-hidden className={`h-2.5 w-2.5 rounded-sm ${part.fill}`} />
+            <Icon aria-hidden className={`h-4 w-4 ${part.iconCls}`} />
+            {`${part.label} ${n0(total)}개`}
+          </span>
+          <span className="shrink-0 text-muted">{`사유 ${n0(kinds)}가지`}</span>
+          {!open && top !== undefined && (
+            // 좁은 화면에선 다음 줄로 내려 한 줄로 자른다(전체는 펼치면 나온다).
+            <span className="min-w-0 basis-full truncate text-muted sm:flex-1 sm:basis-0">
+              {`${kinds > 1 ? "가장 많은 사유: " : ""}${shortReason(top.reason_code)}${
+                kinds > 1 ? ` (${n0(top.count)}개 · ${pctText(top.count, total)})` : ""}`}
+            </span>)}
+        </span>)}>
+        {/* 폭 상한(max-w-4xl): 넓은 화면(본문 1440)에서 행이 1200px 로 늘면 사유 글자와 수가 화면 양 끝으로 갈라져 한 행으로 읽히지
+            않는다(2026-12-09 하네스 스크린숏 확인). 타일·분할 막대는 카드 폭 그대로. */}
+        <div className="max-w-4xl pb-3 pl-6">
+          <p className="px-2 text-xs text-muted">사유를 누르면 아래 항목 목록이 그 사유로 걸러집니다</p>
+          <ul className="mt-1 space-y-0.5">
+            {groups.map((g, i) => {
+              const pressed = isPressed(g, part.key, activeStatus, activeReason);
+              const short = shortReason(g.reason_code);
+              // 눌린 행을 다시 누르면 사유 거르기만 푼다(aria-pressed 토글 -- 상태 거르기는 남는다).
+              const action = pressed ? "사유 거르기 풀기" : "항목 목록을 이 사유로 거르기";
+              return (
+                <li key={groupKey(g)}>
+                  <button type="button" {...tip.bind(groupKey(g))}
+                          onClick={() => (pressed ? onClear() : onPick(part.key, g.reason_code))}
+                          aria-pressed={pressed} aria-describedby={`${descBase}-${i}`}
+                          aria-label={`${short} ${n0(g.count)}개(${part.label}의 ${pctText(g.count, total)}) — ${action}`}
+                          className={`w-full rounded-lg px-2 py-1.5 text-left hover:bg-panel focus-visible:outline-none
+                                      focus-visible:ring-2 focus-visible:ring-accent ${pressed ? "bg-panel" : ""}`}>
+                    <span className="flex items-baseline justify-between gap-3 text-sm">
+                      <span className={`min-w-0 break-words text-ink ${pressed ? "font-semibold" : ""}`}>{short}</span>
+                      <span className="shrink-0 whitespace-nowrap tabular-nums">
+                        <span className="font-semibold text-ink">{n0(g.count)}</span>
+                        <span className="ml-1.5 text-xs text-muted">{pctText(g.count, total)}</span>
+                      </span>
+                    </span>
+                    <span aria-hidden className="mt-1 block h-2.5 w-full">
+                      <span className={`block h-full rounded-r ${part.fill}`} style={{ width: `${barPct(g.count, total)}%` }} />
+                    </span>
+                  </button>
+                  <span id={`${descBase}-${i}`} hidden>{reasonTip(g)}</span>
+                </li>
+              );
+            })}
+          </ul>
+          {omitted && (
+            <p className="mt-1 px-2 text-xs text-muted">
+              {`그 밖의 사유 ${n0(omitted.groups)}가지(항목 ${n0(omitted.count)}개)는 싣지 않았습니다 — 많은 순 상위 ${n0(r.group_cap)}가지만`}
+            </p>
+          )}
+          {part.key === "Failed" && r.failed_detail !== null && (
+            <FailedEvidence d={r.failed_detail} failed={total} open={openKeys.has(EVIDENCE)} onToggle={() => onToggle(EVIDENCE)} />
+          )}
+        </div>
+      </Disclosure>
       {tip.active && activeGroup && (
         <HoverTip anchor={tip.active.rect} onClose={tip.close}>
           <div className="max-w-xs">
@@ -296,9 +359,6 @@ function ReasonChart({ part, r, activeStatus, activeReason, onPick, onClear }: {
           </p>
           </div>
         </HoverTip>
-      )}
-      {part.key === "Failed" && r.failed_detail !== null && (
-        <FailedEvidence d={r.failed_detail} failed={total} />
       )}
     </section>
   );
@@ -358,12 +418,23 @@ function evidenceRows(d: BatchFailedDetail): EvidenceRow[] {
   return rows;
 }
 
-function FailedEvidence({ d, failed }: { d: BatchFailedDetail; failed: number }) {
+function FailedEvidence({ d, failed, open, onToggle }: {
+  d: BatchFailedDetail; failed: number; open: boolean; onToggle: () => void;
+}) {
   const errnos = entries(d.errnos);
   const empty = evidenceEmpty(d);
+  const top = errnos[0];
   return (
-    <div className="mt-3 rounded-lg bg-panel px-3 py-2.5">
-      <h4 className="text-xs font-semibold text-muted">실패 근거 — 잡 결과 요약에서 본 오류</h4>
+    <div className="mt-2">
+      <Disclosure open={open} onToggle={onToggle} className="px-2 py-1.5" summary={(
+        <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3 text-sm">
+          <span className="shrink-0 font-semibold text-ink">실패 근거</span>
+          <span className="min-w-0 text-muted">
+            {open || empty !== null || top === undefined ? "잡 결과 요약에서 본 오류"
+              : `가장 많은 오류: ${errnoLabel(top[0]).main} (잡 ${n0(top[1])}개)`}
+          </span>
+        </span>)}>
+      <div className="ml-6 rounded-lg bg-panel px-3 py-2.5">
       {empty !== null ? (
         <p className="mt-1 text-sm text-muted">{empty}</p>
       ) : (<>
@@ -413,6 +484,8 @@ function FailedEvidence({ d, failed }: { d: BatchFailedDetail; failed: number })
         <p className="mt-1 text-sm"><span className="text-muted">도구 </span>{listText(d.tools, toolText)}</p>
       )}
       {d.jobs_total > 0 && <p className="mt-1.5 text-xs text-muted">{evidenceNote(d, failed)}</p>}
+      </div>
+      </Disclosure>
     </div>
   );
 }

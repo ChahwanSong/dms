@@ -104,11 +104,15 @@ export const useRequestJobs = (id: string, enabled = true, opts?: { requestTermi
     queryFn: () => apiGet<DataJob[]>(`/api/user/requests/${id}/jobs`),
     enabled,
     refetchInterval: (q) => {
+      // 요청이 지워졌다(404) -- 받아 둔 잡이 있어도 다시 읽을 것이 없다(펼쳐 둔 배치 항목의 자식이 지워진 경우, 2026-12-15).
+      if (requestGone(q.state.error)) return false;
       const jobs = q.state.data as DataJob[] | undefined;
       if (jobs === undefined && q.state.status === "error") return false;
       const anyLive = Array.isArray(jobs) && jobs.some((j) => !isTerminal(j.state));
       return opts?.requestTerminal === false || anyLive ? 2000 : false;
     },
+    refetchOnWindowFocus: (q) => !goneQuery(q),
+    refetchOnReconnect: (q) => !goneQuery(q),
   });
 
 export interface SubmitBody {

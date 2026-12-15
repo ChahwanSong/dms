@@ -463,6 +463,8 @@ export interface BatchItem {
   // files_count: null = 모름(잡 없음/미기록) — 0(파일 없음)과 다르다(null≠0).
   // completed_at: results.completed_at — 종단만 실값, 비종단 null.
   request_state?: string | null;
+  // 자식 요청을 만든 시각(2026-12-15 -- 항목 펼침 「소요 시간」의 시작, timingModel). null = 아직 만들지 않았다.
+  request_created_at?: string | null;
   files_count?: number | null;
   completed_at?: string | null;
   // 미리보기 조인(2026-10-07, 배치 확인 대화상자): 자식 잡(최신 1개)의 상태·미리보기 요약·만료. null = 모름(잡 없음).

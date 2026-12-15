@@ -737,6 +737,25 @@ docstring·`execution_manifests.summary_failure_reason`·`stepper._run_failure_r
 - 📝 **근거 컬럼 이전 이미지로 되돌렸을 때**: 옛 이미지는 `failure_evidence` 를 모르므로 그동안 재실행된 항목은 옛 근거를 들고 있을 수 있다 — 새
   이미지에서 다음 종단 때 고쳐진다(`batch_reasons` 모듈 docstring).
 
+### 배치 소요 시간 후속 — 2026-12-15
+
+CHANGELOG 「배치 소요 시간」. 지금 동작은 `batch_timing` 모듈 docstring(단계·unsplit·회차)과 `frontend/src/features/batches/timingModel.ts`.
+
+- 🔧 **미리보기의 Volcano 대기를 가르지 못한다** — stepper 는 미리보기 vcjob 을 제출하는 순간 PreviewRunning 으로 넘기고(`_submit_preview`), PENDING 동안에도
+  그대로라 「미리보기」 구간에 큐 대기가 섞인다(실행은 `exec_submitted_at`·`sched_wait_seconds` 로 가른다). 지금은 설명 문구가 그렇다고 말하고 「오래 걸린 항목」
+  부제가 「대기 단계 제외」라고만 한다. 처방: `_poll_preview` 의 첫 RUNNING 관측을 `record_sched_wait` 처럼 컬럼(write-once)에 남기고 `batch_timing`·
+  `timingModel`·공용 사례에 「미리보기 Volcano 대기」 단계를 더한다(스키마 변경 — `_ensure_columns`).
+- 🔧 **실행 제출과 앵커 사이에 컨트롤러가 죽으면 sync·rm 실행이 「실행 직전 재점검」으로 보인다** — `stepper._submit_execution` 은 `_record_ref` 뒤에
+  `mark_exec_submitted` 를 부른다. 그 사이에 끊기면 다음 틱은 바로 `_poll_execution` 으로 가 앵커도 두 번째 Executing 전이도 남지 않는다(sync·rm 은 Running 에
+  들어가지 않아 대신 쓸 시각이 없다). 리뷰에서 예외 주입으로 재현. 처방: write-once 인 `mark_exec_submitted` 를 `_record_ref` 앞으로(같은 vcjob 을 다시 받는 재제출도
+  첫 앵커를 지킨다) — 실행 경로라 이번 화면 작업에서 건드리지 않았다.
+- 📝 **unsplit 문턱 30초**(`batch_timing.UNSPLIT_OK_S`): 확인 간격이 보통 5초지만 claim 이 포화되면(진행 중 잡이 수백 개) 수십 초가 될 수 있다 — 그때는
+  정상으로 짧게 돈 실행도 「대기와 섞임」으로 표시돼 항목당 보통에서 빠진다. 숫자가 틀리는 쪽이 아니라 덜 말하는 쪽이다.
+- 📝 **조회 비용**: 이번 회차의 모든 시도·전이를 읽어 접는다 — PG 1만 항목(전이 56만 행 테이블)에서 0.4초·응답 8 KB, 화면은 시도 500개를 넘으면 10초마다
+  읽는다(탭마다). 탭이 많거나 배치가 더 커지면 종단 배치의 결과를 캐시하거나(바뀌지 않는다) 증분으로 읽기.
+- 📝 **단계 구간 상한**(`SPAN_CAP` 40): 넘으면 가장 좁은 틈부터 메운다 — 막대에서 짧은 쉼이 안 보일 수 있다(시간 값은 메우기 전 값).
+- 💡 **dms-ssc 이식** — 사용자가 요청하면 프롬프트를 쓴다(서버 모듈·뷰·화면 셋·공용 사례가 공용 파일이 아니라 손 이식 대상이다).
+
 ### ③ 공용 디렉터리(SHARED_DIR) 후속 — 2026-11-03
 
 CHANGELOG 「③ 공용 디렉터리」, 설계 v6(`docs/history/specs/2026-11-03-dms-k8s-prod-design.md`) 9절 「③ 공유 FS 세부」·10절 T3,

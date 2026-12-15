@@ -44,6 +44,12 @@ export default {
         // 빈 자리(보라)에서 골랐다: dataviz 검증기 실측 흰 바탕 4.23:1, 가장 가까운 짝이 busy(적록 색약 ΔE 13.0·정상 시각 19.2),
         // 나머지는 20 이상. 글자에는 쓰지 않는다(4.5:1 미만 -- ink·muted).
         stopped: "#8b5cf6",
+        // 배치 소요 시간(2026-12-15 -- BatchTiming·ItemTiming)의 단계 색. 상태색이 아니라 「무엇에 쓴 시간인가」의 구분이다: 점검(사전·
+        // 실행 직전 -- 같은 일이라 한 색)·미리보기·실행 + 기다린 시간은 일부러 무채색(세 대기 단계가 한 회색 -- 이름은 행·범례가
+        // 말한다). 0초 단계는 막대에서 빠져 어느 둘이든 맞닿을 수 있으므로 **모든 쌍**을 검사했다(dataviz validate_palette
+        // --pairs all, light): 색약 ΔE 최소 10.5·정상 시각 15 이상 통과, 청록·회색은 흰 바탕 3:1 미만이라 늘 이름·시간 글자와
+        // 표 보기가 함께 간다(relief). 글자에는 쓰지 않는다.
+        phase: { check: "#a5489c", preview: "#12b5a5", run: "#257de0", wait: "#c3c9d4" },
         // bg-stage-planning · text-stage-planning-ink … (위 STAGE 주석)
         stage: Object.fromEntries(Object.entries(STAGE).flatMap(([k, v]) => [
           [k, v], [`${k}-ink`, STAGE_INK[k as keyof typeof STAGE_INK]]])),

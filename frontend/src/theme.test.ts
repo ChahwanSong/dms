@@ -16,3 +16,8 @@ for (const key of ["batch", "planning", "pickup", "preflight", "volcano", "runni
     expect(stage[`${key}-ink`]).toBeTruthy();
   });
 }
+// 배치 소요 시간(2026-12-15)의 단계 색 -- timingModel.PHASE_INFO 가 쓰는 넷.
+const phase = colors.phase as Record<string, string>;
+for (const key of ["check", "preview", "run", "wait"]) {
+  test(`단계 시간 토큰 phase-${key} 가 팔레트에 있다`, () => expect(phase[key]).toBeTruthy());
+}

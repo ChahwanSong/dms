@@ -8,9 +8,11 @@ import { useBatch, useBatchAll, useBatchItems, useBatchPayloads, useConfirmBatch
          useDisableAutoConfirm, useDisableSkipPreview, needsBatchConfirm, autoConfirmable, isSkipPreview, useParseBatchCsv,
          skipHoldHoldsAutoConfirm, batchGone } from "./useBatches";
 import { FAILED_COUNT_LABEL, ITEM_NOT_RUN, ITEM_SEARCH_LABEL, ITEM_SEARCH_RULE, ITEM_STATUS_CHIPS, REASON_NONE, chipStatus,
-         directToolsOf, itemPageCount, parseItemsPage, parseReason, type BatchDirectTools, type BatchHeader,
+         BATCH_ITEMS_PAGE_SIZE, directToolsOf, itemPageCount, itemTarget, parseItemsPage, parseReason, type BatchDirectTools, type BatchHeader,
          type BatchPayloadItem } from "./batchView";
 import { BatchReasonSummary, shortReason } from "./BatchReasonSummary";
+import { BatchTiming } from "./BatchTiming";
+import { ItemTiming } from "./ItemTiming";
 import { batchItemsCsvUrl, csvErrorLines, serializeItemsCsv,
          type CsvParseResult, type ItemsCsvOp } from "../../lib/csv";
 import { Card } from "../../components/ui/Card";
@@ -80,6 +82,11 @@ const ITEM_LOCK_HINT = "끝나지 않은 배치에선 대기(Queued)·중단(Sto
 const PAUSING_LOCK_HINT = "일시중단이 끝난 뒤(Paused) 대기·중단 항목을 고르거나 고칠 수 있습니다";
 // 항목 카드의 id -- 사유 요약의 막대를 누르면 거른 목록으로 스크롤하는 닻(2026-12-09). 상세는 한 화면에 하나다.
 const ITEMS_CARD_ID = "batch-items";
+// 항목 행의 id -- 「오래 걸린 항목」을 누르면 그 행으로 스크롤하는 닻(2026-12-15).
+const itemRowId = (seq: number): string => `batch-item-${seq}`;
+// 움직임 줄이기면 바로 옮긴다(부드러운 스크롤 없음).
+const scrollBehavior = (): ScrollBehavior =>
+  (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true ? "auto" : "smooth");
 // 재실행 가능 항목 = 서버 routes_batches._TERMINAL_ITEM 의 거울(표시 게이트일
 // 뿐이고 진짜 판정은 서버의 SQL 원자 가드다 — 화면은 폴링 스냅샷을 본다).
 const RERUNNABLE_ITEM = new Set(["Succeeded", "Failed", "Rejected", "Cancelled"]);
@@ -99,17 +106,6 @@ const itemBody = (isSync: boolean, p: Record<string, unknown>,
   : { storage: p.storage, target: path };
 
 
-// payload 필드 결손 방어 + 대상 요약: 구 대시보드 최근 작업 카드의 summarize
-// 관례 미러(scan/rm: storage:target, sync: src → dst). ?? 로만 접는다 — truthy
-// 검사는 ""(빈 경로)를 "모름"으로 뭉갠다.
-const part = (v: unknown) => String(v ?? "—");
-// 대상만(연산 접두 없음) — 항목 행 요약용. 배치는 연산이 하나라(헤더가 말한다) 행마다 「scan · 」를 붙이면 좁은 폭에서 그
-// 접두가 경로 앞 폭을 먼저 먹었다(2026-11-11 390px 실측: rm 항목 둘이 모두 「r..」).
-function itemTarget(operation: string | undefined, p: Record<string, unknown>): string {
-  return operation === "sync"
-    ? `${part(p.source_storage)}:${part(p.source)} → ${part(p.destination_storage)}:${part(p.destination)}`
-    : `${part(p.storage)}:${part(p.target)}`;
-}
 function summarizeItem(operation: string | undefined,
                        p: Record<string, unknown>): string {
   return `${operation ?? "—"} · ${itemTarget(operation, p)}`;
@@ -1492,11 +1488,11 @@ function BrakeButton({ label, lines, schedulePauses, m }: {
 // (useCallback)만 받아 바뀐 행만 다시 그린다: 드래프트·저장 상태는 편집 중인 행에만 실리고(다른 행엔 빈 값), 항목 객체(it)는
 // react-query 구조적 공유로 내용이 같으면 같은 참조다. 쪽 크기(100)가 한 번에 그리는 행 수의 상한이다.
 const BatchItemRow = memo(function BatchItemRow({
-  it, operation, isSync, chown, tokens, checked, selectable, lockHint, bulkBusy, open, editing, armed, absPath,
+  it, batchId, batchStatus, operation, isSync, chown, tokens, checked, selectable, lockHint, bulkBusy, open, editing, armed, absPath,
   deletePending, deleteError, pathDraft, dstDraft, updatePending, updateError,
   onToggleSelect, onToggleOpen, onStartEdit, onArm, onDelete, onSave, onCancelEdit, onPathDraft, onDstDraft,
 }: {
-  it: BatchItem; operation: string | undefined; isSync: boolean; chown: string; tokens: readonly string[];
+  it: BatchItem; batchId: string; batchStatus: string; operation: string | undefined; isSync: boolean; chown: string; tokens: readonly string[];
   checked: boolean; selectable: boolean; lockHint: string; bulkBusy: boolean;
   open: boolean; editing: boolean; armed: boolean; absPath: string | null;
   deletePending: boolean; deleteError: string | null;
@@ -1507,7 +1503,7 @@ const BatchItemRow = memo(function BatchItemRow({
   onPathDraft: (v: string) => void; onDstDraft: (v: string) => void;
 }) {
   return (
-    <div className="border-t border-black/5 py-2">
+    <div id={itemRowId(it.seq)} className="scroll-mt-4 border-t border-black/5 py-2">
       {/* 행 = 선택 체크박스 + 펼침 토글 버튼 + 삭제 버튼의 flex 형제. 토글이
           행 전체를 덮는 버튼이었는데, 버튼 안에 버튼은 불가(HTML)라 삭제를
           행에 올리려면 토글을 flex-1 로 줄이고 삭제를 옆에 둔다. 체크박스도
@@ -1613,6 +1609,11 @@ const BatchItemRow = memo(function BatchItemRow({
           ITEM_INDENT 를 되풀이했다) — 섹션이 늘어도 정렬이 한 곳에 남는다. */}
       {open && (
         <div className={ITEM_INDENT}>
+          {/* 소요 시간이 맨 위다(2026-12-15 사용자 요청 -- 「배치항목을 클릭하면 얼마나 걸리고 있는지」): 펼친 이유의 첫 답. */}
+          <section className={PANEL_SECTION}>
+            <h3 className={PANEL_TITLE}>소요 시간</h3>
+            <ItemTiming it={it} batchId={batchId} batchStatus={batchStatus} />
+          </section>
           <section className={PANEL_SECTION}>
             <h3 className={PANEL_TITLE}>요청 정보</h3>
             <dl className={PANEL_DL}>
@@ -1838,19 +1839,28 @@ export function BatchDetail() {
   const page = parseItemsPage(params.get("page"));
   const search = useSearchField(urlQ);
   const typedQ = search.applied;
-  const setPage = useCallback((p: number) => setParams((cur) => {
-    const next = new URLSearchParams(cur);
-    if (p <= 1) next.delete("page"); else next.set("page", String(p));
-    return next;
-  }, { replace: true }), [setParams]);
+  // 「오래 걸린 항목」을 눌러 옮겨 갈 행(아래 jumpTo). 사람이 쪽·거르기를 바꾸면 버린다 -- 남겨 두면 나중에 그 쪽에 갔을 때 화면과
+  // 포커스가 갑자기 튄다.
+  const [jump, setJump] = useState<{ seq: number; page: number } | null>(null);
+  const setPage = useCallback((p: number) => {
+    setJump(null);
+    setParams((cur) => {
+      const next = new URLSearchParams(cur);
+      if (p <= 1) next.delete("page"); else next.set("page", String(p));
+      return next;
+    }, { replace: true });
+  }, [setParams]);
   // 상태 칩은 상태 단위의 새 거르기다 -- 걸려 있던 사유 거르기는 지운다(다른 상태의 사유가 남아 0건을 만들지 않게).
-  const pickStatus = (st: string | null) => setParams((cur) => {
-    const next = new URLSearchParams(cur);
-    if (st === null) next.delete("status"); else next.set("status", st);
-    next.delete("reason");
-    next.delete("page");
-    return next;
-  }, { replace: true });
+  const pickStatus = (st: string | null) => {
+    setJump(null);
+    setParams((cur) => {
+      const next = new URLSearchParams(cur);
+      if (st === null) next.delete("status"); else next.set("status", st);
+      next.delete("reason");
+      next.delete("page");
+      return next;
+    }, { replace: true });
+  };
   // 사유 요약의 막대(2026-12-09): 상태 + 사유를 주소 쓰기 한 번에(나눠 쓰면 같은 틱의 두 호출이 서로를 지운다 -- 아래 「검색 지우기」
   // 주석) 걸고 항목 목록으로 스크롤한다(요약 카드가 목록 위에 있어 결과가 화면 밖에서 바뀐다). 움직임 줄이기면 바로 옮긴다.
   // 막대 클릭은 요약(배치 전체 기준 수)에서 내려가는 **새 거르기**라 걸려 있던 검색어도 지운다: 검색을 남기면 목록이 막대에 적힌
@@ -1861,6 +1871,7 @@ export function BatchDetail() {
   // 포커스는 항목 카드 머리로 옮긴다(스크롤만 하면 포커스가 화면 밖 요약 버튼에 남아 다음 Tab 이 다시 위로 끌고 간다 -- 같은 리뷰).
   const itemsHeadRef = useRef<HTMLHeadingElement>(null);
   const pickReason = (st: string, code: string | null) => {
+    setJump(null);
     setParams((cur) => {
       const next = new URLSearchParams(cur);
       next.delete("q");
@@ -1869,11 +1880,22 @@ export function BatchDetail() {
       next.delete("page");
       return next;
     }, { replace: true });
-    const reduced = typeof window !== "undefined"
-      && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
-    document.getElementById(ITEMS_CARD_ID)?.scrollIntoView?.({ block: "start", behavior: reduced ? "auto" : "smooth" });
+    document.getElementById(ITEMS_CARD_ID)?.scrollIntoView?.({ block: "start", behavior: scrollBehavior() });
     itemsHeadRef.current?.focus({ preventScroll: true });
   };
+  // 「오래 걸린 항목」을 누름(2026-12-15 -- BatchTiming): 그 항목이 있는 쪽으로 가서 펼치고 행으로 옮긴다. 거르기가 걸려 있으면 그 항목이
+  // 목록에 없을 수 있어 모두 지운다(주소에만 쓴다 -- 위 pickReason 주석). 행은 그 쪽을 받은 뒤에야 있으므로 옮기기는 아래 effect 가 한다.
+  const jumpTo = useCallback((seq: number, index: number) => {
+    const target = Math.floor(index / BATCH_ITEMS_PAGE_SIZE) + 1;
+    setParams((cur) => {
+      const next = new URLSearchParams(cur);
+      for (const k of ["q", "status", "reason"]) next.delete(k);
+      if (target <= 1) next.delete("page"); else next.set("page", String(target));
+      return next;
+    }, { replace: true });
+    setOpenSeq(seq);
+    setJump({ seq, page: target });
+  }, [setParams]);
   const clearReason = () => setParams((cur) => {
     const next = new URLSearchParams(cur);
     next.delete("reason");
@@ -1882,6 +1904,7 @@ export function BatchDetail() {
   }, { replace: true });
   // 「검색 지우기」: 검색어·상태·쪽을 주소 쓰기 한 번에(나눠 쓰면 같은 틱의 두 호출이 서로를 지운다 -- 위 주석).
   const clearFilters = () => {
+    setJump(null);
     search.set("");
     setParams((cur) => {
       const next = new URLSearchParams(cur);
@@ -1892,6 +1915,7 @@ export function BatchDetail() {
   // 칸의 적용된 검색어 → 주소(키 입력마다가 아니라 적용된 값만 -- searchField). 검색어와 쪽을 한 번에 쓴다(검색어가 바뀌면 1쪽).
   useEffect(() => {
     if (typedQ === pathQ) return;
+    setJump(null);
     setParams((cur) => {
       const next = new URLSearchParams(cur);
       if (typedQ === "") next.delete("q"); else next.set("q", typedQ);
@@ -1908,6 +1932,15 @@ export function BatchDetail() {
   const tokens = useMemo(() => searchTokens(pathQ), [pathQ]);
   const pageItems = itemsQ.data?.items;
   const filtered = pathQ !== "" || statusFilter !== null || reasonFilter !== null;
+  // jumpTo 의 뒷부분: 그 쪽의 실제 응답이 오면 행으로 스크롤하고 포커스를 펼침 버튼에 둔다. 그 사이 목록이 바뀌어(삭제) 행이 없으면
+  // 그만둔다 -- 나중에 우연히 나타난 행으로 화면이 튀지 않게.
+  useEffect(() => {
+    if (jump === null || jump.page !== page || filtered || itemsQ.isPlaceholderData || pageItems === undefined) return;
+    const row = document.getElementById(itemRowId(jump.seq));
+    row?.scrollIntoView?.({ block: "start", behavior: scrollBehavior() });
+    row?.querySelector<HTMLElement>("button[aria-expanded]")?.focus({ preventScroll: true });
+    setJump(null);
+  }, [jump, page, filtered, pageItems, itemsQ.isPlaceholderData]);
   const total = itemsQ.data?.total;
   const pageCount = itemPageCount(total);
   // 목록이 줄어(삭제·교체·다른 세션·상태 칩의 항목이 넘어감) 지금 쪽이 범위 밖이 되면 마지막 쪽으로 -- 빈 쪽에 「검색 결과가
@@ -2330,6 +2363,8 @@ export function BatchDetail() {
           </div>
         )}
       </Card>
+      {/* 단계별 소요 시간(2026-12-15 -- BatchTiming). 시작한 작업이 없으면 카드 자체가 없다. */}
+      {b && <BatchTiming batchId={batchId} batchStatus={b.status} operation={b.operation} onJump={jumpTo} />}
       {/* 실패·거부·취소 사유 요약(2026-12-09 -- BatchReasonSummary). 항목 목록 바로 위: 막대를 누르면 아래 목록이 그 상태 + 사유로
           걸린다(주소 ?status=&reason=). 실패·거부·취소가 없으면 카드 자체가 없다. */}
       {b && <BatchReasonSummary batchId={batchId} batchStatus={b.status} activeStatus={statusFilter}
@@ -2519,7 +2554,7 @@ export function BatchDetail() {
           : <p className="text-muted text-sm mt-2">불러오는 중…</p>)}
         {/* 행은 지금 쪽(최대 batchView.BATCH_ITEMS_PAGE_SIZE 개)만 그린다 -- 전 항목을 그리던 것이 큰 배치에서 화면이 멈춘 원인이었다. */}
         {(pageItems ?? []).map((it) => (
-          <BatchItemRow key={it.seq} it={it} operation={b.operation} isSync={isSync}
+          <BatchItemRow key={it.seq} it={it} batchId={batchId} batchStatus={b.status} operation={b.operation} isSync={isSync}
                         chown={String(b.options?.chown ?? "")} tokens={tokens}
                         checked={selected.has(it.seq)} selectable={canEditItem(it)}
                         lockHint={pausing ? PAUSING_LOCK_HINT : ITEM_LOCK_HINT} bulkBusy={bulkBusy}

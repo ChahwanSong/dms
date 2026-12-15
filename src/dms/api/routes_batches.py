@@ -530,7 +530,7 @@ def export_batch_items_csv(batch_id: str, request: Request, identity: Identity =
 # pattern 422(http_422 일반 문구 -- 새 사유 코드 없음). 이름·모양은 dms-ssc 라인과 같다(골라서 cherry-pick) -- 단 view=reasons 와
 # view=items 의 reason 거르기·filters.reason 메아리(2026-12-09)는 dms-k8s 먼저다: dms-ssc 로 옮길 때 이 패턴 한 줄만 가져가면 reasons
 # 가 패턴만 통과한다 -- batch_reasons 모듈·BatchesRepository.reason_overview·list_item_heads 의 reason_code 와 함께 옮겨라.
-_DETAIL_VIEW = "^(summary|items|payloads|reasons|all)$"
+_DETAIL_VIEW = "^(summary|items|payloads|reasons|timing|all)$"
 # view=items 한 쪽 크기: 기본은 화면의 쪽 크기, 1–500 으로 접는다(거부하지 않는다 -- 상한은 상세 조인 한 번의 크기다).
 _ITEM_PAGE_DEFAULT = 100
 _ITEM_PAGE_MAX = 500
@@ -600,6 +600,8 @@ def get_batch(batch_id: str, request: Request,
                 legacy_total, legacy_scanned}} -- BatchesRepository.reason_overview + batch_reasons. 집계만 싣는다(경로 없음). 깨진
                 summary·근거는 모름으로 접어 500 이 되지 않는다. 실패 근거는 항목이 Failed 로 끝날 때 남긴 근거(상한 없음)이고, 근거가
                 없는 옛 항목만 최신 cap 개의 result_summary 를 읽는다(capped·legacy_* 는 그 옛 항목 몫 -- batch_reasons 「항목 근거」).
+      timing    (2026-12-15 -- 단계별 소요 시간 카드) 이번 회차의 시도 전부를 단계별 구간으로 접은 집계 -- 모양은
+                batch_timing.overview docstring, 읽기는 BatchesRepository.timing_overview. 진행 중이면 as_of 까지의 값이다.
       payloads  {items: [{seq, payload, status}]} 전 항목(상세 조인 없음) -- 「현재 항목 CSV」·rm 항목 추가의 겹침 즉답이 창을
                 열 때 1회. 행 payload 라 list_items 그대로 읽는다(깨진 JSON 이면 view 없음과 같이 실패 -- CSV 왕복에 None 을
                 섞지 않는다).
@@ -635,6 +637,8 @@ def get_batch(batch_id: str, request: Request,
                 "filters": {"q": q, "status": status, "reason": reason}}
     if view == "reasons":
         return repo.reason_overview(batch_id)
+    if view == "timing":
+        return repo.timing_overview(batch_id, created_at=b["created_at"])
     if view == "payloads":
         return {"items": [{"seq": it["seq"], "payload": it["payload"], "status": it["status"]}
                           for it in repo.list_items(batch_id)]}

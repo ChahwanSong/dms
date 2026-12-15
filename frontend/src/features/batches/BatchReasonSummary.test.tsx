@@ -47,6 +47,12 @@ function renderSummary(json: Record<string, unknown>, props: Partial<{ activeSta
   return { ...r, onPick, onClear, qc };
 }
 
+// 카드는 접힌 채로 시작한다(2026-12-15) -- 사유 막대·실패 근거를 보는 시험은 먼저 모두 펼친다. 사유 행 = 눌림(aria-pressed) 버튼
+// (같은 구획의 접고 펼치는 줄은 aria-expanded 다).
+const expandAll = async () => userEvent.click(await screen.findByRole("button", { name: "모두 펼치기" }));
+const reasonRows = (region: HTMLElement) =>
+  within(region).getAllByRole("button").filter((b) => b.hasAttribute("aria-pressed"));
+
 describe("순수 도우미", () => {
   test("pctText: 분모 0 은 「—」(0/0 은 0% 가 아니다), 0 은 「0%」, 극소는 「<0.1%」, 소수 한 자리", () => {
     expect(pctText(5, 0)).toBe("—");
@@ -177,10 +183,69 @@ test("머리: 상태 타일(수·전체 대비 %)과 분할 막대의 접근 이
   await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
 });
 
-test("사유 순위: 상태마다 수 내림차순, 짧은 사유 + 수 + 그 상태 안의 % · 사유 없음·모르는 코드도 행", async () => {
+test("접힌 채로 시작한다: 수 타일과 상태마다 한 줄(수·가짓수·가장 많은 사유)만, 누르면 그 상태의 사유만 열린다 (2026-12-15)", async () => {
   renderSummary(body());
   const failed = await screen.findByRole("region", { name: "실패 사유" });
-  const rows = within(failed).getAllByRole("button");
+  const cancelled = screen.getByRole("region", { name: "취소 사유" });
+  // 요약은 늘 보인다
+  expect(screen.getByRole("list", { name: "상태별 항목 수" })).toBeInTheDocument();
+  expect(reasonRows(failed)).toHaveLength(0);
+  expect(failed).toHaveTextContent(
+    "실패 237개사유 5가지가장 많은 사유: 목적지 공간 또는 쿼터가 가득 차 항목을 쓰거나 만들지 못했습니다 (163개 · 68.8%)");
+  // 사유가 하나뿐이면 「가장 많은」이라 하지 않는다
+  expect(cancelled).toHaveTextContent("취소 2개사유 1가지배치 취소로 종료되었습니다");
+  expect(cancelled).not.toHaveTextContent("가장 많은");
+  // 하나만 연다 -- 나머지는 그대로, 실패 근거는 그 안에서도 접혀 있다(가장 많은 오류만)
+  const row = within(failed).getByRole("button", { expanded: false });
+  await userEvent.click(row);
+  expect(row).toHaveAttribute("aria-expanded", "true");
+  expect(reasonRows(failed)).toHaveLength(5);
+  expect(reasonRows(cancelled)).toHaveLength(0);
+  expect(failed).not.toHaveTextContent("가장 많은 사유");
+  expect(screen.queryByRole("list", { name: "오류(errno)별 잡 수" })).toBeNull();
+  const evidence = within(failed).getByRole("button", { expanded: false });
+  expect(evidence).toHaveTextContent("실패 근거가장 많은 오류: 공간 부족 (잡 163개)");
+  await userEvent.click(evidence);
+  expect(screen.getByRole("list", { name: "오류(errno)별 잡 수" })).toBeInTheDocument();
+  // 다시 누르면 접힌다
+  await userEvent.click(row);
+  expect(reasonRows(failed)).toHaveLength(0);
+});
+
+test("모두 펼치기 ↔ 모두 접기 · 폴링으로 수가 바뀌어도 펼친 것은 그대로 · 표로 보기에는 그 버튼이 없다 (2026-12-15)", async () => {
+  const { qc } = renderSummary(body());
+  await expandAll();
+  const failed = screen.getByRole("region", { name: "실패 사유" });
+  expect(reasonRows(failed)).toHaveLength(5);
+  expect(screen.getByRole("list", { name: "오류(errno)별 잡 수" })).toBeInTheDocument();
+  act(() => { qc.setQueryData(["batch", "b1", "reasons"], reasonsOf(body({ item_total: 1400 }))); });
+  expect(reasonRows(failed)).toHaveLength(5);
+  await userEvent.click(screen.getByRole("button", { name: "모두 접기" }));
+  expect(reasonRows(failed)).toHaveLength(0);
+  expect(screen.getByRole("button", { name: "모두 펼치기" })).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "표로 보기" }));
+  expect(screen.queryByRole("button", { name: "모두 펼치기" })).toBeNull();
+});
+
+test("사유 거르기가 걸린 채로 열면 그 상태만 펼쳐져 있다 -- 무엇으로 걸렸는지 보인다. 상태 거르기만이면 접힌 채 (2026-12-15)", async () => {
+  const r = renderSummary(body(), { activeStatus: "Cancelled", activeReason: "cancelled_by_batch" });
+  const cancelled = await screen.findByRole("region", { name: "취소 사유" });
+  expect(reasonRows(cancelled)).toHaveLength(1);
+  expect(reasonRows(cancelled)[0]).toHaveAttribute("aria-pressed", "true");
+  expect(reasonRows(screen.getByRole("region", { name: "실패 사유" }))).toHaveLength(0);
+  // 펼쳐진 것도 사람이 접을 수 있다
+  await userEvent.click(within(cancelled).getByRole("button", { expanded: true }));
+  expect(reasonRows(cancelled)).toHaveLength(0);
+  r.unmount();
+  renderSummary(body(), { activeStatus: "Failed" });
+  expect(reasonRows(await screen.findByRole("region", { name: "실패 사유" }))).toHaveLength(0);
+});
+
+test("사유 순위: 상태마다 수 내림차순, 짧은 사유 + 수 + 그 상태 안의 % · 사유 없음·모르는 코드도 행", async () => {
+  renderSummary(body());
+  await expandAll();
+  const failed = await screen.findByRole("region", { name: "실패 사유" });
+  const rows = reasonRows(failed);
   expect(rows.map((b) => b.getAttribute("aria-label"))).toEqual([
     "목적지 공간 또는 쿼터가 가득 차 항목을 쓰거나 만들지 못했습니다 163개(실패의 68.8%) — 항목 목록을 이 사유로 거르기",
     "도구가 비정상 종료했습니다(MPI 중단) 61개(실패의 25.7%) — 항목 목록을 이 사유로 거르기",
@@ -188,7 +253,7 @@ test("사유 순위: 상태마다 수 내림차순, 짧은 사유 + 수 + 그 �
     "zz_unknown_code 6개(실패의 2.5%) — 항목 목록을 이 사유로 거르기",
     "사유 기록 없음 1개(실패의 0.4%) — 항목 목록을 이 사유로 거르기",
   ]);
-  expect(within(failed).getByText("Failed · 237개 · 사유 5가지")).toBeInTheDocument();
+  expect(within(failed).getByRole("button", { expanded: true, name: /실패 237개\s*사유 5가지/ })).toBeInTheDocument();
   // 거부 0 은 단면이 없고, 취소는 있다
   expect(screen.queryByRole("region", { name: "거부 사유" })).toBeNull();
   expect(within(screen.getByRole("region", { name: "취소 사유" })).getByText("배치 취소로 종료되었습니다"))
@@ -197,8 +262,9 @@ test("사유 순위: 상태마다 수 내림차순, 짧은 사유 + 수 + 그 �
 
 test("툴팁(마우스·포커스): 전체 사유 문장·코드·예시 항목 · 접근 설명도 같은 사실", async () => {
   renderSummary(body());
+  await expandAll();
   const failed = await screen.findByRole("region", { name: "실패 사유" });
-  const first = within(failed).getAllByRole("button")[0];
+  const first = reasonRows(failed)[0];
   fireEvent.mouseEnter(first);
   const tip = await screen.findByRole("tooltip");
   expect(tip).toHaveTextContent("163개 · 실패의 68.8% · 전체의 12.4%");
@@ -215,8 +281,9 @@ test("툴팁(마우스·포커스): 전체 사유 문장·코드·예시 항목 
 
 test("행을 누르면 onPick(상태, 사유) -- 사유 없음은 null · 걸린 거르기와 같은 행은 눌림(aria-pressed)이고 다시 누르면 onClear", async () => {
   const { onPick, onClear } = renderSummary(body(), { activeStatus: "Failed", activeReason: "-" });
+  await expandAll();
   const failed = await screen.findByRole("region", { name: "실패 사유" });
-  const rows = within(failed).getAllByRole("button");
+  const rows = reasonRows(failed);
   await userEvent.click(rows[0]);
   expect(onPick).toHaveBeenLastCalledWith("Failed", "destination_full");
   expect(rows[4]).toHaveAttribute("aria-pressed", "true");
@@ -238,6 +305,7 @@ test("행을 누르면 onPick(상태, 사유) -- 사유 없음은 null · 걸린
 
 test("실패 근거: errno 분포(ENOSPC 공간 부족 -- 잡 수·읽은 잡 중 %), 중단·중단 연산, 실패 연산·도구, 분모 각주", async () => {
   renderSummary(body());
+  await expandAll();
   const failed = await screen.findByRole("region", { name: "실패 사유" });
   const errnos = within(failed).getByRole("list", { name: "오류(errno)별 잡 수" });
   const items = within(errnos).getAllByRole("listitem");
@@ -254,6 +322,7 @@ test("실패 근거: errno 분포(ENOSPC 공간 부족 -- 잡 수·읽은 잡 �
 
 test("실패 근거 막대는 칸을 넘지 않는다 -- other 가 읽은 잡 수보다 커도(옛 파드·변조) 너비 100% 상한", async () => {
   renderSummary(body({ failed_detail: detail({ jobs_read: 4, errnos: { other: 6, 28: 2 } }) }));
+  await expandAll();
   const failed = await screen.findByRole("region", { name: "실패 사유" });
   const items = within(within(failed).getByRole("list", { name: "오류(errno)별 잡 수" })).getAllByRole("listitem");
   const bar = (li: HTMLElement) => (li.querySelector("[aria-hidden] > span") as HTMLElement).style.width;
@@ -266,6 +335,7 @@ test("실패 근거: 상한에 닿으면 그 사실, 읽은 요약이 0 이면 �
   // 상한은 근거가 저장되기 전에 끝난 옛 항목에만 걸린다(서버 항목 근거, 2026-12-09) -- 각주도 옛 항목의 말이다
   const { unmount } = renderSummary(body({ failed_detail: detail({
     jobs_total: 9000, jobs_scanned: 7000, capped: true, legacy_total: 7000, legacy_scanned: 5000 }) }));
+  await expandAll();
   expect(await screen.findByText(
     /그중 근거가 저장되기 전에 끝난 옛 항목 7,000개는 가장 최근 5,000개만 살폈습니다\(옛 항목 상한 5,000\)/)).toBeInTheDocument();
   expect(screen.queryByText(/그중 가장 최근 7,000개만/)).toBeNull();
@@ -273,18 +343,22 @@ test("실패 근거: 상한에 닿으면 그 사실, 읽은 요약이 0 이면 �
   // 옛 파드(legacy_* 없음 -- 롤링 배포 창)는 그 파드의 뜻 그대로: 실패 항목 전체에 걸린 상한
   const old = renderSummary(body({ failed_detail: detail({ jobs_total: 9000, jobs_scanned: 5000, capped: true,
                                                            legacy_total: undefined, legacy_scanned: undefined }) }));
+  await expandAll();
   expect(await screen.findByText(/그중 가장 최근 5,000개만 살폈습니다\(상한 5,000\)/)).toBeInTheDocument();
   old.unmount();
   const r2 = renderSummary(body({ failed_detail: detail({ jobs_read: 0, errnos: {}, ops: {}, aborted: 0, abort_ops: {} }) }));
+  await expandAll();
   expect(await screen.findByText("잡 236개를 살폈지만 읽을 수 있는 결과 요약이 없습니다(요약 없음·옛 형식).")).toBeInTheDocument();
   expect(screen.queryByRole("list", { name: "오류(errno)별 잡 수" })).toBeNull();
   r2.unmount();
   renderSummary(body({ failed_detail: detail({ jobs_total: 0, jobs_scanned: 0, jobs_read: 0, tools: {} }) }));
+  await expandAll();
   expect(await screen.findByText("실패 항목에 실행된 잡이 없어 결과 요약이 없습니다.")).toBeInTheDocument();
 });
 
 test("그룹 상한을 넘은 사유는 지우지 않고 수를 말한다(차트·표 둘 다)", async () => {
   renderSummary(body({ groups_omitted: { Failed: { groups: 12, count: 30 } } }));
+  await expandAll();
   expect(await screen.findByText("그 밖의 사유 12가지(항목 30개)는 싣지 않았습니다 — 많은 순 상위 50가지만")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "표로 보기" }));
   const table = screen.getByRole("table", { name: "실패·거부·취소 사유별 항목 수" });
@@ -329,8 +403,9 @@ test("표로 보기: 읽은 요약이 없으면 중단·연산 행을 지어내�
 
 test("툴팁은 사유 키로 붙는다 -- 폴링으로 순위가 바뀌면 옛 자리의 툴팁을 닫고, 다시 열면 그 사유를 보인다", async () => {
   const { qc } = renderSummary(body());
+  await expandAll();
   const failed = await screen.findByRole("region", { name: "실패 사유" });
-  const second = within(failed).getAllByRole("button")[1];
+  const second = reasonRows(failed)[1];
   fireEvent.focus(second);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("tool_aborted");
   // 다음 폴링: tool_aborted 가 1위로(같은 사유 키의 버튼은 DOM 에서 자리를 옮긴다)
@@ -339,10 +414,10 @@ test("툴팁은 사유 키로 붙는다 -- 폴링으로 순위가 바뀌면 옛 
     { status: "Failed", reason_code: "destination_full", count: 60, seqs: [3] },
     { status: "Failed", reason_code: "sync_items_failed", count: 7, seqs: [7] }] });
   act(() => { qc.setQueryData(["batch", "b1", "reasons"], reasonsOf(swapped)); });
-  await waitFor(() => expect(within(failed).getAllByRole("button")[0].getAttribute("aria-label"))
+  await waitFor(() => expect(reasonRows(failed)[0].getAttribute("aria-label"))
     .toContain("도구가 비정상 종료했습니다"));
   expect(screen.queryByRole("tooltip")).toBeNull();                 // 옛 자리에 다른 사유를 보이지 않는다
-  fireEvent.focus(within(failed).getAllByRole("button")[0]);
+  fireEvent.focus(reasonRows(failed)[0]);
   const tip = await screen.findByRole("tooltip");
   expect(tip).toHaveTextContent("170개 · 실패의 71.7%");
   expect(tip).toHaveTextContent("tool_aborted");
@@ -411,8 +486,9 @@ test("BatchDetail: 사유 막대를 누르면 ?status=&reason= 으로 항목이 
   render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={["/admin/batches/b1"]}>
     <Routes><Route path="/admin/batches/:batchId" element={<><BatchDetail /><Loc /></>} /></Routes>
   </MemoryRouter></QueryClientProvider>);
+  await expandAll();
   const failed = await screen.findByRole("region", { name: "실패 사유" });
-  await userEvent.click(within(failed).getAllByRole("button")[0]);
+  await userEvent.click(reasonRows(failed)[0]);
   await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("?status=Failed&reason=destination_full"));
   await waitFor(() => expect(calls).toContain("items?status=Failed&reason=destination_full"));
   expect(await screen.findByRole("button", { name: "항목 1 상세" })).toBeInTheDocument();
@@ -424,7 +500,7 @@ test("BatchDetail: 사유 막대를 누르면 ?status=&reason= 으로 항목이 
   expect(count).toHaveAttribute("aria-live", "polite");
   expect(screen.getByText("사유: 목적지 공간 또는 쿼터가 가득 차 항목을 쓰거나 만들지 못했습니다")).toBeInTheDocument();
   // 사유 기록 없음 = reason=-
-  await userEvent.click(within(failed).getAllByRole("button")[1]);
+  await userEvent.click(reasonRows(failed)[1]);
   await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("?status=Failed&reason=-"));
   expect(await screen.findByRole("button", { name: "항목 2 상세" })).toBeInTheDocument();
   expect(screen.getByText("사유: 사유 기록 없음")).toBeInTheDocument();
@@ -432,7 +508,7 @@ test("BatchDetail: 사유 막대를 누르면 ?status=&reason= 으로 항목이 
   await userEvent.click(screen.getByRole("button", { name: "사유 거르기 지우기(사유 기록 없음)" }));
   await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("?status=Failed"));
   // 상태 칩은 상태 단위의 새 거르기 -- 사유를 지운다
-  await userEvent.click(within(failed).getAllByRole("button")[0]);
+  await userEvent.click(reasonRows(failed)[0]);
   await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("?status=Failed&reason=destination_full"));
   await userEvent.click(screen.getByRole("button", { name: "Cancelled 1" }));
   await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("?status=Cancelled"));
@@ -450,8 +526,9 @@ test("BatchDetail: 검색 중에 사유 막대를 누르면 새 거르기라 검
   </MemoryRouter></QueryClientProvider>);
   const box = await screen.findByRole("searchbox");
   expect(box).toHaveValue("T0");
+  await expandAll();
   const failed = await screen.findByRole("region", { name: "실패 사유" });
-  await userEvent.click(within(failed).getAllByRole("button")[0]);
+  await userEvent.click(reasonRows(failed)[0]);
   await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("?status=Failed&reason=destination_full"));
   await waitFor(() => expect(box).toHaveValue(""));                         // 칸은 주소를 따라온다
   // 검색칸 → 주소의 늦은 쓰기가 방금 건 거르기를 지우지 않는다(같은 틱 두 번 쓰기 함정)
@@ -459,9 +536,9 @@ test("BatchDetail: 검색 중에 사유 막대를 누르면 새 거르기라 검
   expect(screen.getByTestId("loc").textContent).toBe("?status=Failed&reason=destination_full");
   expect(await screen.findByText("검색 결과 2개")).toBeInTheDocument();         // 막대의 수(2)와 같다
   // 눌린 막대를 다시 누르면 사유 거르기만 푼다(상태는 남는다 -- 사유 칩 ✕ 와 같다)
-  const pressed = within(failed).getAllByRole("button")[0];
+  const pressed = reasonRows(failed)[0];
   expect(pressed).toHaveAttribute("aria-pressed", "true");
   await userEvent.click(pressed);
   await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("?status=Failed"));
-  expect(within(failed).getAllByRole("button")[0]).toHaveAttribute("aria-pressed", "false");
+  expect(reasonRows(failed)[0]).toHaveAttribute("aria-pressed", "false");
 });

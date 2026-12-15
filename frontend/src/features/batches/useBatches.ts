@@ -6,6 +6,7 @@ import type { Batch, BatchDetail, RequestScanStats } from "../../lib/types";
 import type { CsvParseResult } from "../../lib/csv";
 import { BATCH_ITEMS_PAGE_SIZE, headerOf, pageOf, payloadsOf, reasonsOf, type BatchHeader, type BatchItemsParams,
          type BatchSummary } from "./batchView";
+import { steadySkew, timingOf, type BatchTimingView } from "./timingModel";
 
 // 서버 routes_batches._TERMINAL_BATCH 의 거울. 상세 폴링 중지와 목록의 "삭제 가능"
 // 판정이 같은 한 벌을 쓴다 — 두 벌로 갈라지면 화면이 지우지 못할 배치를 지울 수
@@ -142,6 +143,41 @@ export const useBatchReasons = (id: string, batchStatus: string | undefined) => 
     refetchInterval: (q) => (batchGone(q.state.error) ? false : pollMs(batchStatus, BATCH_REASONS_POLL_MS)),
     refetchOnWindowFocus: (q) => !batchGone(q.state.error) });
 };
+// 단계별 소요 시간(?view=timing, 2026-12-15 -- BatchTiming). 폴링·종단 재조회·404 규칙은 위 useBatchReasons 와 같다. 주기만 크기로
+// 가른다: 서버가 이번 회차의 전이를 모두 읽어(1만 개에 0.4초 실측) 큰 배치는 느리게, 작은 배치는 단계가 바뀌는 것이 바로 보이게.
+// 폴링 사이의 흐른 시간은 화면이 이어 센다(timingModel.tickOverview).
+export const batchTimingPollMs = (attempts: number | undefined): number => (attempts !== undefined && attempts <= 500 ? 4_000 : 10_000);
+export const useBatchTiming = (id: string, batchStatus: string | undefined) => {
+  const qc = useQueryClient();
+  const seen = useRef(batchStatus);
+  useEffect(() => {
+    const was = seen.current;
+    seen.current = batchStatus;
+    if (settledNow(was, batchStatus)) {
+      void qc.invalidateQueries({ queryKey: ["batch", id, "timing"] });
+    }
+  }, [qc, id, batchStatus]);
+  return useQuery({ queryKey: ["batch", id, "timing"],
+    queryFn: async () => timingOf(await apiGet<unknown>(`/api/admin/batches/${id}?view=timing`)),
+    // 배치가 끝났어도(취소 직후) 종료 중인 작업이 남아 있으면 그것이 끝날 때까지 본다 -- 멈추면 「진행 중」 시간이 얼어붙는다.
+    // 끝난 배치의 첫 조회가 실패하면(배포 중 옛 파드의 422·503) 다시 묻는 사람이 없어 카드가 조용히 빠진 채 남는다 -- 받을 때까지 다시 읽는다.
+    refetchInterval: (q) => {
+      if (batchGone(q.state.error)) return false;
+      if (q.state.data === undefined && q.state.status === "error") return 10_000;
+      const ms = batchTimingPollMs(q.state.data?.attempts);
+      return pollMs(batchStatus, ms) || ((q.state.data?.live ?? 0) > 0 ? ms : false);
+    },
+    refetchOnWindowFocus: (q) => !batchGone(q.state.error) });
+};
+/** 서버 시계 − 이 브라우저 시계(ms) -- 소요 시간 응답(as_of)과 그것을 받은 때로 잰다(아직 없으면 0). 카드와 펼친 항목이 같은 시계로 세고,
+ *  시계가 어긋난 브라우저에서도 경과가 거짓으로 길거나 짧아지지 않는다(timingModel.steadySkew -- 뒤로 흔들리지 않게). */
+export function useServerSkewMs(id: string): number {
+  const s = useQueryClient().getQueryState<BatchTimingView | null>(["batch", id, "timing"]);
+  const best = useRef<number | null>(null);
+  const at = s?.data ? Date.parse(s.data.as_of) : NaN;
+  if (!Number.isNaN(at)) best.current = steadySkew(best.current, at - (s?.dataUpdatedAt ?? 0));
+  return best.current ?? 0;
+}
 // 가벼운 전 항목(?view=payloads -- seq·payload·status): 현재 항목 CSV·rm 항목 추가의 겹침 즉답이 **창을 열었을 때만** 한 번
 // 받는다(enabled = 열림). 폴링하지 않고, 열 때마다 다시 받는다(staleTime 0). gcTime 0 이라 구독자가 없어지면(현재 항목 CSV 창
 // 본문은 열린 동안만 마운트) 캐시에서 버린다 -- 단 rm 항목 추가 창은 트리거와 함께 늘 마운트돼(비활성 구독) 지난 목록이 캐시에

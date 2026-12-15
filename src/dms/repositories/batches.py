@@ -1,7 +1,7 @@
 import uuid
-from .. import batch_reasons
+from .. import batch_reasons, batch_timing
 from ..db import Database, dump_json, load_json, utc_now_iso
-from ..domain import SKIP_PREVIEW_OPERATIONS, TERMINAL_REQUEST_STATES, confirm_gated
+from ..domain import SKIP_PREVIEW_OPERATIONS, TERMINAL_DATA_JOB_STATES, TERMINAL_REQUEST_STATES, confirm_gated
 from ..skip_preview import SKIP_PREVIEW_ACTOR
 from .data_jobs import DataJobsRepository
 from .requests import batch_match
@@ -557,10 +557,84 @@ class BatchesRepository:
             _strip_internal(r)
         return rows
 
+    def timing_overview(self, batch_id, *, created_at) -> dict:
+        """단계별 소요 시간(GET /api/admin/batches/{id}?view=timing, 2026-12-15 -- batch_timing 모듈 docstring)의 읽기. created_at =
+        배치 행의 생성 시각(첫 회차의 시작). 질의:
+          ① 이번 회차   batch_rounds 최신 1행(없으면 처음 만든 회차). 그 회차의 자식 = commit_order > floor_order(_rescan_locked 의
+                        회차 경계 -- floor 가 NULL 이면 앞 회차에 자식이 없었다)
+          ② 시도        이번 회차의 요청
+          ③ 항목        (seq, request_id) -- 지금 항목이 가리키는 시도의 순번·목록 자리. ② 뒤에 읽는다: 요청과 항목의 연결은 한
+                        트랜잭션으로 서므로, 먼저 읽으면 그 사이 만든 첫 시도가 「지금 항목에 없는 작업」으로 세어진다
+          ④ 잡·전이·끝  요청 id·잡 id 를 _SEQ_CHUNK 개씩 나눈 IN 조회. 조인 한 문장으로 쓰지 않는다: state_transitions·results 는
+                        시간으로 지우지 않아 계속 자라고 data_jobs 는 행이 넓어, PG 가 Hash Join 을 고르면 배치 크기와 무관하게
+                        테이블을 통째로 훑는다(reason_overview ⑤ 와 같은 함정 -- results 는 1만 항목 배치에서 실측). IN 조각은
+                        idx_data_jobs_request·idx_transitions_entity·results PK 만 탄다. 전이는 잡마다 한 행(상태마다 처음 들어간
+                        시각)으로 접어 받고, results.completed_at 은 잡 없이 끝난 요청의 끝 시각이라 그 요청만 읽는다
+        요청당 잡이 여럿이면 최신 하나만 쓴다(created_at, job_id 순의 마지막 -- list_items_detail 과 같은 규칙). 한 트랜잭션으로 묶지
+        않는다(읽기 전용 폴링 -- reason_overview 와 같다). as_of 는 마지막에 잰다: 앞에서 재면 그 사이 생긴 전이가 as_of 보다 뒤라
+        구간이 거꾸로 선다."""
+        rnd = self._db.query_one(
+            "SELECT round_seq, started_at, floor_order, via FROM batch_rounds WHERE batch_id = :b ORDER BY round_seq DESC LIMIT 1",
+            {"b": batch_id})
+        round_info = ({"seq": 0, "started_at": created_at, "via": None} if rnd is None else
+                      {"seq": int(rnd["round_seq"]), "started_at": rnd["started_at"], "via": rnd["via"]})
+        floor = None if rnd is None else rnd["floor_order"]
+        rows = self._db.query(
+            f"""SELECT request_id, state AS request_state, created_at AS request_created_at
+                  FROM requests WHERE {batch_match('b')}""" + ("" if floor is None else " AND commit_order > :floor")
+            + " ORDER BY batch_id, commit_order", {"b": batch_id, **({} if floor is None else {"floor": floor})})
+        items = {r["request_id"]: {"seq": r["seq"], "index": i} for i, r in enumerate(self._db.query(
+            "SELECT seq, request_id FROM batch_items WHERE batch_id = :b ORDER BY seq", {"b": batch_id}))
+            if r["request_id"] is not None}
+        jobs = {}
+        for j in self._query_in("""SELECT request_id, job_id, state AS job_state, reason_code AS job_reason, exec_submitted_at,
+                                          sched_wait_seconds
+                                     FROM data_jobs WHERE request_id IN ({}) ORDER BY created_at, job_id""",
+                                [r["request_id"] for r in rows]):
+            jobs[j["request_id"]] = j
+        ended = ", ".join(f"'{s.value}'" for s in TERMINAL_DATA_JOB_STATES)
+        # 고를 때부터 시각 모양(batch_timing._ts 가 읽는 「20YY-MM-DDTHH:MM:SSZ」)인 글자만 -- 「0001-…」 한 칸이 MIN 을 차지하면 정상 시각이 있는
+        # 단계도 모름이 된다. 화면(timingModel.pickStamp)도 같은 모양 가운데서 골라 읽는다(공용 사례가 둘을 함께 검사한다).
+        shape = "at LIKE '20__-__-__T__:__:__Z'"
+        marks = {t["entity_id"]: t for t in self._query_in(
+            f"""SELECT entity_id,
+                       MIN(CASE WHEN to_state = 'Preflight' AND {shape} THEN at END) AS preflight_at,
+                       MIN(CASE WHEN to_state = 'PreviewRunning' AND {shape} THEN at END) AS preview_at,
+                       MIN(CASE WHEN to_state = 'ConfirmPending' AND {shape} THEN at END) AS confirm_at,
+                       MIN(CASE WHEN to_state = 'Executing' AND {shape} THEN at END) AS executing_at,
+                       MIN(CASE WHEN to_state = 'Running' AND {shape} THEN at END) AS running_at,
+                       MAX(CASE WHEN to_state IN ({ended}) AND {shape} THEN at END) AS ended_at
+                  FROM state_transitions WHERE entity_kind = 'data_job' AND entity_id IN ({{}}) GROUP BY entity_id""",
+            [j["job_id"] for j in jobs.values()])}
+        ends = {e["request_id"]: e["completed_at"] for e in self._query_in(
+            "SELECT request_id, completed_at FROM results WHERE request_id IN ({})",
+            [r["request_id"] for r in rows if r["request_id"] not in jobs])}
+        for r in rows:
+            job = jobs.get(r["request_id"])
+            r["request_ended_at"] = ends.get(r["request_id"])
+            if job is not None:
+                r.update(job, **marks.get(job["job_id"], {}))
+        out = batch_timing.overview(rows, as_of=utc_now_iso(), round_info=round_info, items=items)
+        payloads = {p["seq"]: p["payload"] for p in self._query_in(
+            "SELECT seq, payload FROM batch_items WHERE batch_id = :b AND seq IN ({})", [s["seq"] for s in out["slowest"]],
+            b=batch_id)}
+        for s in out["slowest"]:
+            s["payload"] = _payload_or_none(payloads.get(s["seq"]))      # 화면이 목록과 같은 대상 글자로 부른다(깨진 JSON = null)
+        return out
+
+    def _query_in(self, sql, values, **params) -> "list[dict]":
+        """sql 의 {} 자리에 IN 목록을 넣어 _SEQ_CHUNK 개씩 나눠 읽는다(sqlite 바인딩 상한 · PG 인덱스 조회). 빈 목록 = 문장 없이 []."""
+        out = []
+        for i in range(0, len(values), _SEQ_CHUNK):
+            names = {f"v{n}": v for n, v in enumerate(values[i:i + _SEQ_CHUNK])}
+            out.extend(self._db.query(sql.format(", ".join(":" + k for k in names)), {**params, **names}))
+        return out
+
     def list_items_detail(self, batch_id, seqs=None):
         """배치 상세 화면용 items + 자식 요청 조인 필드. list_items 와 별도인 이유:
         orchestrator 루프(5s 틱)는 이 조인이 필요 없다 — 화면 경로만 넓힌다.
         - request_state: 자식 요청의 현재 상태(LEFT JOIN — 미 materialize 는 NULL).
+        - request_created_at(2026-12-15): 자식 요청을 만든 시각 -- 항목 펼침 「소요 시간」의 시작(포탈 timingModel).
         - files_count: 자식 잡의 처리 파일 수(data_jobs 가 원천). 요청당 잡이
           여럿일 수 있어(취소 경로 등) 최신 잡 하나를 스칼라 서브쿼리로 고른다.
           NULL = 모름(잡 없음/미기록) — 0(파일 없음)과 다르다(null≠0).
@@ -597,7 +671,7 @@ class BatchesRepository:
 
     def _item_detail_rows(self, batch_id, seq_filter, params):
         rows = self._db.query(
-            """SELECT bi.*, r.state AS request_state,
+            """SELECT bi.*, r.state AS request_state, r.created_at AS request_created_at,
                       (SELECT d.files_count FROM data_jobs d
                         WHERE d.request_id = bi.request_id
                         ORDER BY d.created_at DESC, d.job_id DESC LIMIT 1)

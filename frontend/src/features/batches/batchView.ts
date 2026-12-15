@@ -216,6 +216,18 @@ export function payloadsOf(r: unknown): BatchPayloadItem[] {
 export const itemPageCount = (total: number | undefined): number | null =>
   (total === undefined ? null : Math.max(1, Math.ceil(total / BATCH_ITEMS_PAGE_SIZE)));
 
+// payload 필드 결손 방어 + 대상 요약: 구 대시보드 최근 작업 카드의 summarize
+// 관례 미러(scan/rm: storage:target, sync: src → dst). ?? 로만 접는다 — truthy
+// 검사는 ""(빈 경로)를 "모름"으로 뭉갠다.
+const part = (v: unknown) => String(v ?? "—");
+// 대상만(연산 접두 없음) — 항목 행 요약용. 배치는 연산이 하나라(헤더가 말한다) 행마다 「scan · 」를 붙이면 좁은 폭에서 그
+// 접두가 경로 앞 폭을 먼저 먹었다(2026-11-11 390px 실측: rm 항목 둘이 모두 「r..」).
+export function itemTarget(operation: string | undefined, p: Record<string, unknown>): string {
+  return operation === "sync"
+    ? `${part(p.source_storage)}:${part(p.source)} → ${part(p.destination_storage)}:${part(p.destination)}`
+    : `${part(p.storage)}:${part(p.target)}`;
+}
+
 // --- 사유 요약(?view=reasons, 2026-12-09 -- 서버 batch_reasons · BatchesRepository.reason_overview) ---
 // 실패·거부·취소 항목의 reason_code 를 상태별로 센 그룹 + 실패 항목의 자식 최신 잡 summary(v2)에서 본 근거. 경로는 싣지 않는다.
 export interface BatchReasonGroup { status: string; reason_code: string | null; count: number; seqs: number[] }
