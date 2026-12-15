@@ -424,6 +424,99 @@ def test_nsync_folds_when_either_side_is_unknown():
     assert out["fanout_limits"]["procs_per_node"]["kind"] == "cpu_unknown"
 
 
+@pytest.mark.parametrize("kw,kind", [({}, "default"), ({"allow_batch_limit": True, "requested_procs_per_node": 8}, "batch")],
+                         ids=["unspecified", "asked-equals-default"])
+def test_at_the_default_an_unknown_node_still_counts_as_fitting(kw, kind):
+    # strict(모름 = 못 담음)는 per_node 가 기본값을 **넘을 때만**이다(dms-ssc 2026-12-15 이식 시험) -- 같으면 예전 키라 이름순 앞의
+    # 모름 노드가 상한 64 노드와 동점으로 먼저다(fail-open). 경계를 >= 로 바꾸면 지정 없는 모든 잡이 모름 노드를 뒤로 미루고
+    # (옛 에이전트 노드가 늘 밀린다), 접기 경계를 >= 로 바꾸면 줄지 않은 단계가 「노드 CPU 상한 모름」으로 그려진다(kind).
+    out = resolve_fanout(BATCH32, {"primary": ["a-unknown", "z-big"]}, priority="mid",
+                         node_cpu_caps={"a-unknown": None, "z-big": 64}, **kw)
+    assert out["candidates"] == {"primary": ["a-unknown"]}
+    assert (out["procs_per_node"], out["cpu_cap_known"]) == (8, False)
+    assert out["fanout_limits"]["procs_per_node"]["kind"] == kind
+
+
+# ---- ④c 집합 동점 규칙(2026-12-15 dms-ssc 이식 검토, placement._pick_nodes docstring) -- 기본값 위 지정에서 못 담는 노드로 자리를
+# 채울 때, 잡 전체 노드당 프로세스(고른 집합의 기대값 최솟값)가 같으면 상한을 아는 노드를 먼저 쓴다. 실효값은 바뀌지 않고 모름
+# 노드는 동점에서만 진다 -- 화면 「노드 CPU 상한 모름」 단계와 deploy/README 런북이 운영자를 헛되이 모름 노드의 에이전트로 보내지 않게.
+
+BATCH16 = {**POLICY, "tool": "dsync", "override_max_procs_per_node": 16}       # 기본 노드 3 · 프로세스 8, 배치 지정 상한 16
+
+
+def _ask12(cand, caps, nodes=2, policy=BATCH16, **kw):
+    return resolve_fanout(policy, cand, priority="mid", allow_batch_limit=True, requested_node_count=nodes,
+                          requested_procs_per_node=12, node_cpu_caps=caps, **kw)
+
+
+def test_above_default_prefers_an_all_known_set_when_the_job_wide_value_is_the_same():
+    # 검토 재현: 노드 2 · 프로세스 12 지정, 후보 a(모름)·b(6)·c(6). 예전 탐욕은 기대값(모름 → 접힐 기본값 8) 큰 순이라 [a, b] 를
+    # 골라 「지정 12 → 정책 기본값 8(노드 CPU 상한 모름) → 노드 CPU 상한 6」 -- [b, c] 도 6 이고 상한을 다 안다(「→ 노드 CPU 상한 6」).
+    out = _ask12({"primary": ["a", "b", "c"]}, {"a": None, "b": 6, "c": 6})
+    assert out["candidates"] == {"primary": ["b", "c"]} and out["cpu_cap_known"] is True
+    assert (out["procs_per_node"], out["procs_per_node_requested"], out["process_count"]) == (6, 12, 12)
+    assert out["fanout_limits"]["procs_per_node"] == {"asked": 12, "limit": 16, "kind": "batch"}
+    # 지정을 담는 노드(상한 ≥ 12)는 그대로 쓰고, 못 담는 자리에만 같은 규칙 -- 예전엔 [a, b, big]
+    out = _ask12({"primary": ["a", "b", "big", "c"]}, {"a": None, "b": 6, "big": 64, "c": 6}, nodes=3)
+    assert out["candidates"] == {"primary": ["b", "big", "c"]} and out["cpu_cap_known"] is True
+    assert out["procs_per_node"] == 6
+    # 아는 노드끼리는 지금처럼 예약 적은 순 → 이름(b 는 바쁘다) -- 예전엔 [a, c]
+    out = _ask12({"primary": ["a", "b", "c", "d"]}, {"a": None, "b": 6, "c": 6, "d": 6}, node_load={"b": 5})
+    assert out["candidates"] == {"primary": ["c", "d"]} and out["procs_per_node"] == 6
+
+
+def test_above_default_still_takes_an_unknown_node_that_gives_more():
+    # 아는 노드만으로는 최솟값이 내려가면 모름 노드를 그대로 쓰고 접는다 -- [a, b] = 접힘 8 → 상한 7, [b, c] 였다면 6.
+    out = _ask12({"primary": ["a", "b", "c"]}, {"a": None, "b": 7, "c": 6})
+    assert out["candidates"] == {"primary": ["a", "b"]} and out["cpu_cap_known"] is False
+    assert (out["procs_per_node"], out["procs_per_node_requested"]) == (7, 8)
+    assert out["fanout_limits"]["procs_per_node"] == {"asked": 12, "limit": 8, "kind": "cpu_unknown"}
+    # 1대: 모름(→ 8)이 상한 6 보다 많이 준다 -- 동점이 아니라 모름 노드
+    out = _ask12({"primary": ["a", "b"]}, {"a": None, "b": 6}, nodes=1)
+    assert out["candidates"] == {"primary": ["a"]}
+    assert (out["procs_per_node"], out["fanout_limits"]["procs_per_node"]["kind"]) == (8, "cpu_unknown")
+    # 아는 노드가 모자라면(6 이상이 b 하나) 모름 노드로 채운다
+    out = _ask12({"primary": ["a", "b", "c"]}, {"a": None, "b": 6, "c": 2})
+    assert out["candidates"] == {"primary": ["a", "b"]} and out["procs_per_node"] == 6
+
+
+def test_set_tie_rule_leaves_choices_among_known_nodes_to_the_greedy_order():
+    # 2026-12-15 재검토: 규칙은 모름 노드만 동점에서 지게 한다 -- 아는 노드끼리는 탐욕 순서(기대값 큰 순 → 예약 → 이름) 그대로다.
+    # 못 담는 자리를 예약 순으로만 다시 고르면(기대값을 빼면) 실효값은 같아도 상한 7 인 바쁜 b 가 상한 6 인 한가한 e 에게 밀려,
+    # 탐욕이 이미 상한을 다 아는 집합을 골랐을 때도 선택이 바뀐다.
+    caps = {"b": 7, "c": 6, "d": 6, "e": 6}
+    out = _ask12({"primary": ["b", "c", "d", "e"]}, caps, nodes=3, node_load={"b": 5})
+    assert out["candidates"] == {"primary": ["b", "c", "d"]} and out["procs_per_node"] == 6
+    # 모름 노드를 내보낼 때도 같다 -- 예전 [a, b, c] 에서 모름 a 의 자리만 m(6) 인 아는 노드가 채우고 b 는 남는다
+    out = _ask12({"primary": ["a", "b", "c", "d", "e"]}, {"a": None, **caps}, nodes=3, node_load={"b": 5})
+    assert out["candidates"] == {"primary": ["b", "c", "d"]} and out["cpu_cap_known"] is True
+    # 같은 키는 후보 입력 순서가 아니라 이름순으로 가른다(결정적 -- 같은 DB 상태면 같은 선택)
+    out = _ask12({"primary": ["d", "c", "b", "a"]}, {"a": None, "b": 6, "c": 6, "d": 6})
+    assert out["candidates"] == {"primary": ["b", "c"]}
+
+
+def test_set_tie_rule_runs_on_each_nsync_side():
+    out = _ask12({"source": ["a", "b", "c"], "destination": ["d", "e", "f"]},
+                 {"a": None, "b": 6, "c": 6, "d": None, "e": 7, "f": 7}, policy={**BATCH16, "tool": "nsync"})
+    assert out["candidates"] == {"source": ["b", "c"], "destination": ["e", "f"]} and out["cpu_cap_known"] is True
+    assert (out["procs_per_node"], out["process_count"]) == (6, 24)
+    assert out["fanout_limits"]["procs_per_node"]["kind"] == "batch"
+    # 한쪽 면만 모름 노드가 필요하면 그 면만 쓰고 잡 전체를 접는다(면마다 따로 고른다)
+    out = _ask12({"source": ["a", "b", "c"], "destination": ["d", "e", "f"]},
+                 {"a": None, "b": 6, "c": 6, "d": None, "e": 7, "f": 5}, policy={**BATCH16, "tool": "nsync"})
+    assert out["candidates"] == {"source": ["b", "c"], "destination": ["d", "e"]} and out["cpu_cap_known"] is False
+    assert out["procs_per_node"] == 6
+
+
+def test_set_tie_rule_is_off_when_nsync_sides_share_candidates():
+    # 양면 후보가 겹치면 규칙을 끈다(예전 탐욕): 소스에서 아는 노드 [b, c] 를 고르면 목적지도 c 라 c 의 상한 6 을 두 워커가 나눠
+    # 6 // 2 = 3 이 된다 -- 예전 [a, b] + [c] 는 접힘 8 → 상한 6. 잡 전체 값을 줄이는 동점 깨기는 하지 않는다.
+    out = _ask12({"source": ["a", "b", "c"], "destination": ["c"]}, {"a": None, "b": 6, "c": 6},
+                 policy={**BATCH16, "tool": "nsync"})
+    assert out["candidates"] == {"source": ["a", "b"], "destination": ["c"]}
+    assert (out["procs_per_node"], out["fanout_limits"]["procs_per_node"]["kind"]) == (6, "cpu_unknown")
+
+
 def test_dms_node_load_counts_procs_per_node_on_every_candidate():
     pools = [
         {"candidates": {"primary": ["n1", "n2"]}, "process_count": 4, "procs_per_node": 2},

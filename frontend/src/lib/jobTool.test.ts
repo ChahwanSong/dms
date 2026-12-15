@@ -1,4 +1,5 @@
-import { test, expect } from "vitest";
+import { describe, test, expect } from "vitest";
+import SHARED from "./fanoutLimitCases.json";
 import { fanoutNotes, toolSummary } from "./jobTool";
 import type { WorkerPool } from "./types";
 
@@ -168,4 +169,64 @@ test("모양이 깨지면 그 줄을 생략한다(지어내지 않는다)", () =
   // fanout_limits 가 배열·문자열
   expect(fanoutNotes({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 8,
     fanout_limits: [] as unknown as WorkerPool["fanout_limits"] })).toEqual([]);
+});
+
+// ---- kind 어휘 계약(2026-12-15 dms-ssc 이식 검토): 서버 placement.resolve_fanout 이 실제로 내는 kind 는 면마다 공용 사례
+// (fanoutLimitCases.json 의 kinds)와 정확히 같고(tests/test_fanout_limit_contract.py), 화면은 그 kind 마다 정책 단계를 그린다.
+// 위 표의 손으로 쓴 kind 만으로는 서버가 kind 이름을 바꿔도(planner·pytest 까지 고쳐) 여기가 초록인 채 「지정 → …」 줄이 조용히
+// 사라졌다 -- 이 기능이 드러내려던 침묵. 문구는 위 표가 고정하고, 여기는 kind 를 읽어 limit 을 말했는지만 본다.
+
+const LIMIT = 13;                                         // 지정(32)·노드 수 어느 것과도 겹치지 않는 수
+const HAS_LIMIT = new RegExp(`(^|\\D)${LIMIT}(\\D|$)`);
+const KINDS = SHARED.kinds;
+
+/** 「<머리>: 지정 32 → <정책 단계>」 한 줄인지(정책 단계 = limit 을 담은 한 마디, 뒤에 CPU·후보 단계 없음). */
+function expectPolicyStepOnly(notes: string[], head: string) {
+  expect(notes).toHaveLength(1);
+  const [first, step, ...rest] = notes[0].split(" → ");
+  expect(first).toBe(`${head}: 지정 32`);
+  expect(step).toMatch(HAS_LIMIT);
+  expect(rest).toEqual([]);
+}
+
+describe("kind 어휘 -- 공용 사례(fanoutLimitCases.json kinds)의 kind 마다 정책 단계를 그린다", () => {
+  test("목록이 비어 있지 않다(비면 아래 반복이 아무것도 단언하지 않는다)", () => {
+    expect(KINDS.procs_per_node.length).toBeGreaterThan(0);
+    expect(KINDS.nodes.length).toBeGreaterThan(0);
+  });
+
+  for (const kind of KINDS.procs_per_node) {
+    test(`프로세스 · ${kind}`, () => {
+      // 정책 단계 뒤 = 실제 = limit(CPU 컷 없음)
+      expectPolicyStepOnly(fanoutNotes(wp({ node_count: 2, procs_per_node: LIMIT, procs_per_node_requested: LIMIT },
+        P(32, LIMIT, kind))), "프로세스");
+    });
+  }
+
+  for (const kind of KINDS.nodes) {
+    test(`노드(단면) · ${kind}`, () => {
+      // 실제 노드 = min(지정, limit) -- 「쓸 수 있는 노드」 단계 없음
+      expectPolicyStepOnly(fanoutNotes(wp({ node_count: LIMIT, procs_per_node: 8, procs_per_node_requested: 8 },
+        N(32, LIMIT, kind))), "노드");
+    });
+    test(`노드(nsync 면당) · ${kind}`, () => {
+      expectPolicyStepOnly(fanoutNotes(wp({ source_count: LIMIT, destination_count: LIMIT, node_count: 2 * LIMIT,
+        procs_per_node: 8, procs_per_node_requested: 8 }, N(32, LIMIT, kind, true))), "노드(소스·목적지 각각)");
+    });
+  }
+
+  test("그 면의 목록 밖 kind 는 줄을 지어내지 않는다(어휘 밖 이름 · 다른 면에만 있는 kind -- 노드의 cpu_unknown)", () => {
+    const all = [...new Set([...KINDS.procs_per_node, ...KINDS.nodes, "weird"])];
+    const outsideProcs = all.filter((k) => !KINDS.procs_per_node.includes(k));
+    const outsideNodes = all.filter((k) => !KINDS.nodes.includes(k));
+    expect(outsideNodes).toContain("cpu_unknown");            // 노드에는 CPU 모름 단계가 없다(사례 파일 kinds 주석)
+    for (const kind of outsideProcs) {
+      expect(fanoutNotes(wp({ node_count: 2, procs_per_node: LIMIT, procs_per_node_requested: LIMIT },
+        P(32, LIMIT, kind)))).toEqual([]);
+    }
+    for (const kind of outsideNodes) {
+      expect(fanoutNotes(wp({ node_count: LIMIT, procs_per_node: 8, procs_per_node_requested: 8 },
+        N(32, LIMIT, kind)))).toEqual([]);
+    }
+  });
 });

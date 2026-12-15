@@ -799,6 +799,36 @@ def test_policy_and_cpu_events_are_separate(db):
     assert cpu["message"] == "노드당 프로세스 16 → 1 (노드 CPU 상한)"
 
 
+def test_post_plan_events_read_policy_before_cpu(db):
+    # 계획 뒤 이벤트 차례(dms-ssc 2026-12-15 이식 시험 -- k8s 는 LDAP 보조 그룹 이벤트가 없어 둘): 정책 단계 → 노드 CPU 상한. 타임라인이
+    # 줄어든 단계를 화면의 「지정 32 → 정책 상한 16 → 노드 CPU 상한 1」과 같은 차례로 읽힌다(planner._plan 끝의 두 기록 호출 순서).
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos)
+    _seed_report_cpu(repos, "n1", alloc=1800)            # 상한 1
+    rid = _batch_scan(repos, procs_per_node=32)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    watched = ("fanout_clamped_to_policy", "procs_clamped_to_node_cpu")
+    order = [e["event_type"] for e in repos.observability.events_for_request(rid) if e["event_type"] in watched]
+    assert order == list(watched)
+
+
+@pytest.mark.parametrize("ask", [{"node_count": 4}, {"procs_per_node": 16}, {"node_count": 4, "procs_per_node": 16}],
+                         ids=["nodes", "procs", "both"])
+def test_no_policy_event_when_the_ask_equals_the_limit(db, ask):
+    # 「정책 한도가 실제로 결정했을 때만」(planner._record_policy_clamp_event, dms-ssc 2026-12-15 이식 시험): 지정 = 한도면 줄지
+    # 않았으니 이벤트도, 화면 단계도 없다(경계를 <= 로 바꾸면 줄지 않은 배치마다 「16 → 16」 이벤트가 쌓인다).
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos)    # 기본 노드 3 · 프로세스 8, 배치 지정 상한 노드 4 · 프로세스 16
+    for node in ("n1", "n2", "n3", "n4", "n5"):
+        _seed_report_cpu(repos, node)
+    rid = _batch_scan(repos, **ask)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
+    assert (wp["node_count"], wp["procs_per_node"]) == (4 if "node_count" in ask else 3,
+                                                        16 if "procs_per_node" in ask else 8)
+    assert _policy_events(repos, rid) == []
+
+
 def test_tampered_batch_limit_rejects_the_batch_child_only(db):
     repos = Repositories(db)
     _seed_storage(repos); _seed_policy(repos)

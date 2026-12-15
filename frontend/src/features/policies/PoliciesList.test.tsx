@@ -339,11 +339,12 @@ test("지표: 상한이 있으면 「기본 / 상한」과 낮춰짐 안내, 없
   expect(screen.getByText(/진행 중인 배치의 아직 시작하지 않은 항목\s*포함/)).toBeInTheDocument();
 });
 
-async function openDsync() {
-  const card = await screen.findByRole("article", { name: "dsync 정책" });
+async function openPolicy(tool: string) {
+  const card = await screen.findByRole("article", { name: `${tool} 정책` });
   await userEvent.click(within(card).getByRole("button", { name: "수정" }));
   return screen.findByRole("dialog");
 }
+const openDsync = () => openPolicy("dsync");
 
 test("수정 창: 병렬 자원이 기본값·배치 지정 상한 두 묶음 · 상한 칸은 저장값(없으면 빈칸)에서 시작 · 적용 시점 문장", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)));
@@ -352,7 +353,7 @@ test("수정 창: 병렬 자원이 기본값·배치 지정 상한 두 묶음 ·
   expect(within(dlg).getByText("기본값 — 단건 작업과 노드·프로세스를 비운 배치")).toBeInTheDocument();
   expect(within(dlg).getByText("배치 지정 상한 — 배치가 노드·프로세스를 지정할 때")).toBeInTheDocument();
   expect(within(dlg).getByRole("spinbutton", { name: "최대 노드" })).toHaveValue(8);
-  expect(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 최대 노드" })).toHaveValue(16);
+  expect(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드" })).toHaveValue(16);
   expect(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" })).toHaveValue(32);
   expect(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" }))
     .toHaveAttribute("placeholder", "비우면 기본값과 같음");
@@ -360,6 +361,22 @@ test("수정 창: 병렬 자원이 기본값·배치 지정 상한 두 묶음 ·
   expect(within(dlg).queryByText(/줄 수 있습니다/)).toBeNull();
   expect(within(dlg).getByText(/이미 계획된 항목\(미리보기 확인 대기 포함\)은 그대로입니다/)).toBeInTheDocument();
   expect(within(dlg).getByText("최대 64개 프로세스로 실행됩니다 · 배치 지정 시 최대 512개")).toBeInTheDocument();
+});
+
+// 접근 이름 = 「배치 지정 상한: 」 + 보이는 라벨(2026-12-15 dms-ssc 이식 검토 -- WCAG 2.5.3 Label in Name). 예전 「…: 최대 노드」는
+// nsync 의 보이는 「노드(면당)」를 담지 않았다. name 문자열은 정확히 일치로 찾는다(「…: 노드」가 「…: 노드당 프로세스」를 잡지 않는다).
+test.each([
+  ["dsync", "노드", 16],
+  ["nsync", "노드(면당)", null],
+] as const)("수정 창(%s): 배치 지정 상한 노드 칸의 접근 이름은 보이는 라벨 「%s」를 담는다 · 「최대」 없음", async (tool, label, value) => {
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)));
+  wrap();
+  const dlg = await openPolicy(tool);
+  const field = within(dlg).getByRole("spinbutton", { name: `배치 지정 상한: ${label}` });
+  expect(field).toHaveValue(value);
+  // 보이는 라벨 = 칸을 감싼 label 의 머리 글(접근 이름의 꼬리와 같은 문자열)
+  expect(field.closest("label")?.firstChild?.textContent).toBe(label);
+  expect(within(dlg).queryByRole("spinbutton", { name: /^배치 지정 상한: 최대/ })).toBeNull();
 });
 
 test("수정 창: 상한을 지우고 저장하면 body 에 null 이 명시로 실린다 · 기본값과 같은 수도 null · 친 값은 그대로", async () => {
@@ -373,7 +390,7 @@ test("수정 창: 상한을 지우고 저장하면 body 에 null 이 명시로 �
     }));
   wrap();
   let dlg = await openDsync();
-  await userEvent.clear(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 최대 노드" }));
+  await userEvent.clear(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드" }));
   const procs = within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" });
   await userEvent.clear(procs);
   await userEvent.type(procs, "8");                           // 기본값과 같은 수 = 비움과 같은 뜻
@@ -384,7 +401,7 @@ test("수정 창: 상한을 지우고 저장하면 body 에 null 이 명시로 �
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   // 다시 열어 값을 넣으면 그 값
   dlg = await openDsync();
-  const nodes = within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 최대 노드" });
+  const nodes = within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드" });
   await userEvent.clear(nodes);
   await userEvent.type(nodes, "24");
   await userEvent.click(within(dlg).getByRole("button", { name: "저장" }));
@@ -415,26 +432,34 @@ test("수정 창: 상한이 기본값보다 작거나 위생 상한을 넘으면
   await userEvent.clear(def);
   await userEvent.type(def, "20");
   expect(within(dlg).getByText("배치 지정 상한은 기본값 20 이상이어야 합니다 — 비우면 기본값과 같습니다")).toBeInTheDocument();
-  await userEvent.clear(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 최대 노드" }));
+  await userEvent.clear(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드" }));
   expect(within(dlg).queryByText(/배치 지정 상한은 기본값/)).toBeNull();
   expect(within(dlg).getByRole("button", { name: "저장" })).toBeEnabled();
   expect(calls).toEqual([]);
 });
 
-test("수정 창: 저장 응답에 상한이 없으면(배포 중 옛 서버) 창을 닫지 않고 말한다 — 친 값은 남는다", async () => {
+// 옛 API(≤d64)는 모르는 키를 버리고 DELETE+INSERT 로 두 칸을 비운다(NULL). 응답은 SELECT * 라 마이그레이션 전이면 두 키가 없고,
+// 뒤면(새 api 파드의 migrate initContainer 가 칸을 더한 뒤 -- 롤링 배포의 실제 창, 2026-12-15 dms-ssc 이식 검토) null 로 실린다.
+// 뒤쪽은 키 존재 검사를 지나 값 비교만 잡는다 -- 예전 이 시험은 앞쪽(키 없음)만 봐서 값 비교를 빼도 초록이었다. 값 비교는 칸마다
+// 따로라 뒤쪽은 칸마다 한 번씩 친다(2026-12-15 재검토: 노드당 프로세스 칸만 치면 노드 칸 비교를 빼도 초록이었다).
+const OLD_REPLY_NULL_KEYS = () => ({ ...POLICIES[1], override_max_nodes: null, override_max_procs_per_node: null });
+test.each([
+  ["마이그레이션 전 — 응답에 두 키가 없다", () => POLICIES[1], "배치 지정 상한: 노드당 프로세스", "32"],
+  ["마이그레이션 뒤 — 두 키가 null 로 실린다 · 노드당 프로세스 칸", OLD_REPLY_NULL_KEYS, "배치 지정 상한: 노드당 프로세스", "32"],
+  ["마이그레이션 뒤 — 두 키가 null 로 실린다 · 노드 칸", OLD_REPLY_NULL_KEYS, "배치 지정 상한: 노드", "16"],
+])("수정 창: 옛 서버가 상한을 저장하지 않으면(배포 중, %s) 창을 닫지 않고 말한다 — 친 값은 남는다", async (_label, reply, name, typed) => {
   server.use(
     http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)),
-    // 옛 API(≤d64)는 모르는 키를 버린다 -- 응답에 두 키가 없다
-    http.put("/api/admin/policies/:tool", () => HttpResponse.json(POLICIES[1])));
+    http.put("/api/admin/policies/:tool", () => HttpResponse.json(reply())));
   wrap();
   const dlg = await openDsync();
-  const procs = within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" });
-  await userEvent.type(procs, "32");
+  const field = within(dlg).getByRole("spinbutton", { name });
+  await userEvent.type(field, typed);
   await userEvent.click(within(dlg).getByRole("button", { name: "저장" }));
   expect(await within(dlg).findByRole("alert")).toHaveTextContent(
     "서버가 아직 배치 지정 상한을 모르는 버전입니다(배포 중) — 잠시 뒤 다시 저장하세요");
   expect(screen.getByRole("dialog")).toBeInTheDocument();
-  expect(procs).toHaveValue(32);
+  expect(field).toHaveValue(Number(typed));
 });
 
 test("서버 422 policy_override_below_default 는 한국어 문장으로(REASON_MESSAGES)", async () => {

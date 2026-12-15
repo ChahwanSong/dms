@@ -199,7 +199,7 @@ def dms_node_load(worker_pools) -> dict:
     return load
 
 
-def _pick_nodes(nodes, count, *, per_node, caps, load, default_per_node=None):
+def _pick_nodes(nodes, count, *, per_node, caps, load, default_per_node=None, set_ties=True):
     """후보에서 count 대를 고른다(2026-10-16 리뷰). 키 = (상한이 요청 노드당 프로세스를 다 못 담으면 1·담거나 모르면 0,
     남은 여유(상한 − DMS 예약 코어)가 노드당 프로세스를 못 담으면 1·담거나 모르면 0, DMS 예약 코어, 이름) -- 결정적이다
     (같은 DB 상태면 같은 선택). 고른 집합은 이름순으로 돌려준다(worker_pool 표현 그대로).
@@ -217,7 +217,21 @@ def _pick_nodes(nodes, count, *, per_node, caps, load, default_per_node=None):
     - 그 예외에서 못 담는 노드끼리는 **실제로 받을 노드당 프로세스**(상한을 알면 그 상한, 모르면 접힐 기본값)가 큰 순, 같으면 상한을
       아는 쪽이 먼저다(2026-12-15 재검토). 그 단계가 없으면 모름 노드와 1코어 노드가 같은 키라 이름·예약으로 갈려, 32 를 지정한
       배치가 지정하지 않은 배치(모름 노드 · 기본값 8)보다 적게(1코어 노드 · 1) 받고, nsync 는 양면이 같은 1코어 노드를 골라
-      node_cpu_insufficient 로 거부됐다(비지정이면 계획되는 요청). 상한 16 노드에 예약이 조금 있어도 모름 노드(→ 8)보다 먼저다."""
+      node_cpu_insufficient 로 거부됐다(비지정이면 계획되는 요청). 상한 16 노드에 예약이 조금 있어도 모름 노드(→ 8)보다 먼저다.
+    - 집합 동점 규칙(2026-12-15 dms-ssc 이식 검토, 그 예외에서만): 위 탐욕은 고른 집합의 기대값 최솟값 m(= 잡 전체 노드당
+      프로세스 -- 모름은 기본값으로 접히고 CPU 클램프는 아는 상한의 최솟값)을 가장 크게 하지만, 노드 하나씩의 동점만 상한을 아는
+      쪽으로 깨서 **집합** 동점에서는 모름 노드를 골랐다. 예: 기본 8 · 배치 지정 상한 16, 노드 2 · 프로세스 12 지정, 후보 a(모름)·
+      b(6)·c(6) -> [a, b] 로 「지정 12 → 정책 기본값 8(노드 CPU 상한 모름) → 노드 CPU 상한 6」 -- [b, c] 도 6 이고 상한을 다 안다
+      (「→ 노드 CPU 상한 6」 한 단계). 화면과 deploy/README 런북이 운영자를 쓸데없이 모름 노드 a 의 에이전트로 보냈다. 그래서 못 담는
+      자리 k 개는 다시 고른다: 못 담는 노드 중 기대값 ≥ m 인 노드 전부에서 (모름 뒤로, 기대값 큰 순, 예약, 이름)으로 k 개. m 보다
+      큰 노드는 k 개 미만이라(아니면 탐욕이 그것들을 골랐다) 그 안의 어느 k 개도 최솟값이 정확히 m 이다 -- 실효값은 그대로이고 모름
+      노드는 동점에서만 진다(아는 노드만으로 m 이 안 되면 모름 노드를 그대로 쓰고 접는다). 담는 노드(short=0)는 그대로 둔다.
+      아는 노드끼리는 탐욕 순서(기대값 큰 순 → 예약 → 이름) 그대로라, 탐욕이 이미 상한을 다 아는 집합을 골랐으면 결과가 같다 --
+      기대값을 빼고 예약 순으로만 다시 고르면 동점 깨기가 아는 노드끼리의 선택(m 보다 큰 노드)까지 바꾼다.
+      nsync 는 면마다 따로 고르므로 이 규칙도 면마다인데, 양면 후보가 겹치면 resolve_fanout 이 끈다(set_ties=False): 같은 노드가
+      양면에 뽑히면 두 워커가 그 상한을 나눠(node_cpu.per_node_limit) 면마다 같은 m 이 잡 전체로는 줄었다(무작위 대조로 확인 --
+      예: 소스 a(모름)·b(6)·c(6) 중 2대, 목적지 c 하나 → [b, c]+[c] 면 c 가 6 // 2 = 3, 예전 [a, b]+[c] 는 6). 겹치지 않으면 잡 전체
+      값은 면별 m 의 최솟값이라 그대로다."""
     strict = default_per_node is not None and per_node > default_per_node
 
     def key(n):
@@ -233,7 +247,19 @@ def _pick_nodes(nodes, count, *, per_node, caps, load, default_per_node=None):
         # 못 담는 노드(short=1)의 기대 노드당 프로세스 -- 고른 집합의 최솟값이 잡 전체 값이라, 큰 순으로 고르면 그 최솟값이 가장 크다.
         expected = per_node if not short else (default_per_node if cap is None else cap)
         return (short, full, -expected, 1 if cap is None else 0, used, n)
-    return sorted(sorted(nodes, key=key)[:count])
+    keys = {n: key(n) for n in nodes}
+    chosen = sorted(nodes, key=keys.__getitem__)[:count]
+    if not strict or not set_ties:
+        return sorted(chosen)
+    # 집합 동점 규칙(docstring) -- keys[n] = (short, full, -기대값, 모름, 예약, 이름)
+    head = [n for n in chosen if keys[n][0] == 0]
+    k = len(chosen) - len(head)
+    if k == 0:
+        return sorted(chosen)
+    m = min(-keys[n][2] for n in chosen if keys[n][0] == 1)
+    pool = [n for n in nodes if keys[n][0] == 1 and -keys[n][2] >= m]
+    tail = sorted(pool, key=lambda n: (keys[n][3], keys[n][2], keys[n][4], n))[:k]
+    return sorted(head + tail)
 
 
 def batch_limit(default, override, hi):
@@ -282,7 +308,8 @@ def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
     required 의 전제 -- execution_manifests._worker_affinity).
 
     CPU 상한 모름 규칙(2026-12-15, 프로세스만): 정책 단계 뒤 per_node 가 기본값보다 크면 (a) _pick_nodes 가 상한 모름 노드를
-    「못 담음」으로 쳐서 뒤로 미루고, (b) 고른 노드 중 하나라도 상한이 None 이면 per_node 를 기본값으로 접는다(kind
+    「못 담음」으로 쳐서 뒤로 미루고(잡 전체 값이 같은 집합 동점에서는 상한을 아는 노드가 이긴다 -- 양면 후보가 겹치는 nsync 는
+    빼고, _pick_nodes docstring 「집합 동점 규칙」), (b) 고른 노드 중 하나라도 상한이 None 이면 per_node 를 기본값으로 접는다(kind
     "cpu_unknown"). 집합은 다시 고르지 않는다 -- 줄이기만이라 「상한을 본 집합 == 굳힌 집합」이 유지된다. 이유: 모름은
     fail-open(클램프 안 함)인데, 그 상한이 예전엔 감사된 기본값이었고 이제는 배치 지정 상한(≤1024)이라 모름 노드에 기본값보다
     큰 코어를 요청하면 gang 이 Pending 에 머문다. per_node ≤ 기본값이면 지금과 같다(모름 = 담음 쪽). 노드 수에는 이 규칙이 없다
@@ -303,7 +330,9 @@ def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
        "procs_per_node": {"asked": 지정 | None, "limit": 그 단계에서 쓴 정책 수, "kind": "default"|"batch"|"cpu_unknown"},
        "nodes": {"asked": 지정 | None, "limit": 정책 수, "kind": "default"|"batch", "per_side": nsync 여부}}
     cpu_unknown 의 limit 은 접은 값 = 정책 기본값이다. dms_node_load·stepper 는 이 키를 보지 않는다(stepper 재클램프는
-    {**wp} 로 보존)."""
+    {**wp} 로 보존). kind 어휘는 포탈 jobTool 이 단계 줄을 그리는 열쇠라 공용 사례 frontend/src/lib/fanoutLimitCases.json 의
+    "kinds" 에 면별로 있다 -- 이 함수가 실제로 내는 kind 가 그 목록과 정확히 같은지 tests/test_fanout_limit_contract.py 가 본다
+    (2026-12-15 dms-ssc 이식 검토: 서버 이름만 바뀌면 포탈이 그 줄을 조용히 생략했다)."""
     if policy is None:
         raise PlacementError("missing_policy")
     if not policy.get("enabled"):
@@ -332,6 +361,10 @@ def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
     else:
         source_count = min(len(candidates["source"]), max_nodes)
         destination_count = min(len(candidates["destination"]), max_nodes)
+        # 집합 동점 규칙은 양면 후보가 겹치지 않을 때만(_pick_nodes docstring) -- 겹치면 아는 노드를 고르다 양면이 같은 노드를
+        # 뽑아 그 상한을 나눌 수 있다(잡 전체 값이 준다). 그때는 예전 탐욕 그대로다. 겹침은 드물다: 두 면을 다 담는 노드가 dsync
+        # 도 준비돼 있으면 _select 가 dsync 를 고르므로, nsync 후보가 겹치는 것은 dsync 도구만 준비 안 된 그런 노드가 있을 때뿐이다.
+        pick["set_ties"] = not set(candidates["source"]) & set(candidates["destination"])
         chosen = {"source": _pick_nodes(candidates["source"], source_count, **pick),
                   "destination": _pick_nodes(candidates["destination"], destination_count, **pick)}
         counts = {"source_count": source_count, "destination_count": destination_count,

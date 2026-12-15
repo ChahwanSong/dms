@@ -44,7 +44,9 @@ function procsText(ppn: number | null): string {
 }
 
 /** 정책 단계 한 마디(kind = worker_pool.fanout_limits 의 출처). 모르는 kind 는 null — 줄을 지어내지 않고 생략한다.
- *  cpu_unknown 은 프로세스만 있다(노드가 늘어도 워커당 코어는 노드당 프로세스라 노드엔 CPU 모름 규칙이 없다 — placement). */
+ *  cpu_unknown 은 프로세스만 있다(노드가 늘어도 워커당 코어는 노드당 프로세스라 노드엔 CPU 모름 규칙이 없다 — placement).
+ *  kind 어휘는 서버와 공용 사례 fanoutLimitCases.json 의 kinds 한 곳이다(2026-12-15 dms-ssc 이식 검토): 여기서 이름을 바꾸거나 서버가
+ *  목록에 새 kind 를 더하면 jobTool.test.ts 의 어휘 시험이 빨개진다 — 예전엔 서버만 바꾸면 이 함수가 null 로 줄을 조용히 지웠다. */
 function policyStep(kind: unknown, limit: number, procs: boolean): string | null {
   if (kind === "batch") return `정책 상한 ${limit}`;
   if (kind === "default") return `정책 기본값 ${limit}`;

@@ -54,6 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
+| 12-15 | — (구현 중) | 정책 기본값·배치 지정 상한 후속 — dms-ssc 이식 검토의 넷(노드 동점·kind 계약·nsync 접근 이름·빠진 시험) |
 | 12-15 | d65 | 정책 기본값·배치 지정 상한 분리 + 줄어든 단계 표시(지정 → 정책 상한 → 노드 CPU 상한) |
 | 12-15 | d64 | 배치 소요 시간(단계별·항목별, 진행 중은 1초마다)·실패·거부·취소 사유는 접어 두고 펼치기 |
 | 12-14 | — | dms-api 메모리 상한 1Gi → 16Gi·예약 256Mi → 512Mi(프로덕션 OOM) |
@@ -125,6 +126,77 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 ---
 
 ## 상세 기록 (최신순)
+
+### 🔧 정책 기본값·배치 지정 상한 후속 — dms-ssc 이식 검토의 넷(노드 동점·kind 계약·nsync 접근 이름·빠진 시험) — **구현 중(미출하)**(2026-12-15)
+
+출처: dms-ssc 라인이 d65(740eb78f)를 이식하며(origin/dms-ssc 607a32f2, ssc d214) 검토한 기록(76e5fee3 의 BACKLOG 「정책 기본값·배치 지정 상한 후속」)
+가운데 「dms-k8s 에도 해당하는 것」 넷 — 그쪽은 보고만 했고(k8s 코드는 건드리지 않음) 사용자가 이 라인에 전달했다(2026-12-15). 넷 다 이 라인에서 고친다.
+
+- **① kind 어휘를 공용 사례 안으로** — worker_pool `fanout_limits` 의 kind(`default`·`batch`·`cpu_unknown`)는 포탈 `jobTool.policyStep` 이 단계 줄을 그리는
+  열쇠인데, 공용 사례 `frontend/src/lib/fanoutLimitCases.json` 은 `batch_limit` 만 묶었다. 서버 이름만 바꾸면(planner·pytest 까지 고쳐도) vitest 는 초록인 채
+  포탈이 「프로세스: 지정 → …」 줄을 조용히 생략한다 — 이 기능이 드러내려던 침묵이다. 공용 사례에 면별 `kinds`(프로세스 `default`·`batch`·`cpu_unknown`, 노드
+  `default`·`batch`)를 두고 두 쪽이 **행동**으로 대조한다:
+  - pytest(`tests/test_fanout_limit_contract.py`): 블록 모양(면 이름·빈값·중복), `resolve_fanout` 을 갈래 격자(배치 지정 상한 유/무 × primary/nsync × CPU 상한
+    아는/모름/섞임 × 배치 자식 여부 × 노드 지정 × 프로세스 지정 — 288 조합)로 돌려 면마다 **실제로 나온 kind 집합 == 목록**(목록 밖 kind 도, 목록에만 있고 안
+    나오는 kind 도 빨강), planner `_record_policy_clamp_event` 가 목록의 kind 마다 다른 원인 문구를 내는지.
+  - vitest(`jobTool.test.ts` 「kind 어휘」): 목록의 kind 마다 프로세스·노드(단면)·노드(nsync 면당) 단계 줄이 한 줄 나오고 그 단계가 limit 을 말하는지, 그 면의
+    목록 밖 kind(어휘 밖 이름·노드의 `cpu_unknown`)는 줄을 지어내지 않는지. 문구 자체는 기존 표 시험 몫이다.
+  - kind 를 모듈 상수로 두지 않았다 — 상수와 리터럴이 둘이 되고 planner 원인 dict 도 리터럴이라 맞출 곳이 는다. 대신 「실제로 내는 kind == 목록」 대조다.
+- **② 집합 동점 규칙**(`placement._pick_nodes` — 지정 노드당 프로세스가 정책 기본값을 넘을 때만): 예전 탐욕은 못 담는 노드를 기대값(아는 상한, 모름이면 접힐
+  기본값) 큰 순으로 골라 잡 전체 값(고른 집합의 최솟값 m)은 가장 크게 했지만, 동점은 노드 하나씩만 상한을 아는 쪽으로 깨서 **집합** 동점에서는 모름 노드를
+  골랐다. 예: 기본 8 · 배치 지정 상한 16, 노드 2 · 프로세스 12 지정, 후보 a(모름)·b(6)·c(6) → [a, b] 로 「지정 12 → 정책 기본값 8(노드 CPU 상한 모름) → 노드
+  CPU 상한 6」. [b, c] 도 6 이고 상한을 다 알아 「지정 12 → 노드 CPU 상한 6」 한 단계다 — 화면과 deploy/README 런북이 운영자를 쓸데없이 a 의 에이전트로 보냈다.
+  - 규칙: 담는 노드는 그대로 두고, 못 담는 자리 k 개는 기대값 ≥ m 인 못 담는 노드 전부에서 (모름 뒤로, 기대값 큰 순, 예약, 이름)으로 다시 고른다. m 보다 큰
+    노드는 k 개 미만이라 그 안의 어느 k 개도 최솟값이 m — 실효값은 그대로이고 모름 노드는 동점에서만 진다(아는 노드만으로 m 이 안 되면 모름 노드를 그대로 쓰고
+    접는다, 1대 a(모름 → 8) 대 b(6) 면 a). 아는 노드끼리는 탐욕 순서 그대로라 탐욕이 이미 상한을 다 아는 집합을 골랐으면 결과가 같다. 기본값 이하는 손대지 않는다.
+  - **nsync 예외**(설계에서 벗어남 — 처음 설계는 「면마다, 특별한 것 없음」): 양면 후보가 겹치면 규칙을 끈다(`set_ties=False`, 예전 탐욕). 같은 노드가 양면에
+    뽑히면 두 워커가 그 상한을 나눠(`node_cpu.per_node_limit`) 면마다 같은 m 이 잡 전체로는 준다 — 소스 a(모름)·b(6)·c(6) 중 2대, 목적지 c → [b, c]+[c] 는
+    6 // 2 = 3, 예전 [a, b]+[c] 는 6(구현 때 옛 탐욕과의 무작위 대조가 이런 하락 39건을 찾았다). 서로소면 잡 전체 값 = 면별 m 의 최솟값이라 그대로다. 겹침은
+    드물다 — 두 면을 다 담는 노드에 dsync 가 준비돼 있으면 `_select` 가 dsync 를 고르므로, dsync 만 준비 안 된 그런 노드가 있을 때뿐이다.
+  - 옛 탐욕과의 무작위 대조(가드 뒤 — 구현 12만, 검토 일반 60만 + strict 집중 30만 사례: primary·nsync, 겹침·서로소, 섞인 예약, 상한 = 기본값, 키 부재):
+    실효 노드당 프로세스 하락·상승 0, process_count·`PlacementError` 차이 0, 면별 모름 노드 증가 0, 비 strict 선택 차이 0, 다 아는 집합이 바뀐 경우 0 — 바뀐 선택은
+    늘 「모름이 나가고 아는 노드가 들어옴」(`cpu_cap_known` false → true)이었다.
+- **③ nsync 정책 창의 접근 이름**(`PolicyDialog`): 배치 지정 상한 노드 칸의 접근 이름이 「배치 지정 상한: 최대 노드」라 nsync 의 보이는 라벨 「노드(면당)」를
+  담지 않았고(WCAG 2.5.3 Label in Name — 음성 입력은 보이는 라벨로 칸을 부른다) 라벨에서 뺀 「최대」가 남았다. 보이는 라벨을 한 값(`overrideNodesLabel`)으로
+  정하고 접근 이름 = 「배치 지정 상한: 」 + 그 값 — dsync 「배치 지정 상한: 노드」, nsync 「배치 지정 상한: 노드(면당)」. 기본값 칸의 접근 이름(「최대 노드」·
+  「노드당 프로세스」)은 그대로다. vitest 찾기 넷만 고쳤다 — e2e 23 은 노드 칸을 찾지 않는다(노드당 프로세스 칸만).
+- **④ 빠진 시험**(ssc 가 더한 것을 옮기고 k8s 모양으로 넓힘):
+  - `tests/test_repo_control.py::test_pg_a_keep_save_waits_for_a_concurrent_raise_and_keeps_it` — PostgreSQL 두 연결 경합(PG 전용, SQLite 는 skip): 연결 A 가
+    상한 32 를 저장하다 행을 잠근 채 멈추고, 연결 B 의 「유지」 저장(두 칸 키 부재 — 옛 포탈 탭)이 그 잠금을 기다렸다가(`pg_stat_activity` Lock) 32 를 유지하는지.
+    시작 상한은 명시 None + 단언으로 고정했다(시드값에 기대지 않게). `test_policy_upsert_raise_gate_without_a_row` — 행이 없으면 옛 실효 상한 = 새 기본값이라
+    공유 토큰이 행을 새로 만들며 기본값 위 상한을 박지 못한다(ssc 시험에 노드 칸 갈래를 더함).
+  - `tests/test_node_cpu_cap.py::test_at_the_default_an_unknown_node_still_counts_as_fitting` — strict 경계: 지정 없음·지정 == 기본값이면 모름 노드는 담는 쪽
+    (kind 단언을 더해 접기 경계도). 같은 파일에 ② 시험 다섯 — `…prefers_an_all_known_set_when_the_job_wide_value_is_the_same`·
+    `…still_takes_an_unknown_node_that_gives_more`·`test_set_tie_rule_leaves_choices_among_known_nodes_to_the_greedy_order`·`…runs_on_each_nsync_side`·
+    `…is_off_when_nsync_sides_share_candidates`.
+  - `tests/test_planner.py::test_no_policy_event_when_the_ask_equals_the_limit`(노드·프로세스·둘 다) — 지정 == 한도면 `fanout_clamped_to_policy` 없음.
+    `test_post_plan_events_read_policy_before_cpu` — 계획 뒤 이벤트가 정책 → 노드 CPU 차례(k8s 는 LDAP 보조 그룹 이벤트가 없어 둘).
+  - 포탈 「롤아웃 중 옛 서버」(`PoliciesList.test.tsx`) 세 경우 — 마이그레이션 전(응답에 두 키 없음), 마이그레이션 뒤(두 키 null — migrate initContainer 가 칸을
+    더한 뒤 ≤ d64 api 가 DELETE+INSERT 로 NULL 을 쓰는 실제 롤링 창)·노드당 프로세스 칸, 같은 뒤·노드 칸. 예전 시험은 키 없음만 봐서 저장 판정의 값 비교를
+    빼도 초록이었다.
+- **변이(넣어 빨강 확인, 되돌림)**:
+  - ①: placement kind 개명(`cpu_unknown`·`batch`, `default` 는 갈래마다)·CPU 모름 접기 도달 불가 → `test_resolve_fanout_emits_exactly_the_shared_kinds`. planner
+    원인 dict 키 개명(KeyError)·원인 문구 뭉개기 → `test_planner_policy_event_names_a_distinct_cause_for_every_shared_kind`. 포탈 `policyStep` 의 `batch` 개명 →
+    어휘 시험 셋 + 기존 표 넷. **서버만 이름을 바꾼 모양**(JSON 사본의 `cpu_unknown` → `cpu_cap_unknown`, jobTool 그대로) → 새 어휘 시험만 빨강(손 픽스처
+    24개는 초록 — 보고된 침묵을 새 시험만 잡는다). 모르는 kind 에 줄을 지어냄·노드에 CPU 모름 단계·단계에서 수를 뺌 → 목록 밖·limit 단언.
+  - ②: 옛 탐욕으로 되돌림 → all_known_set·nsync 면·아는 노드끼리 시험. 겹침 가드 제거·뒤집기, pool `>= m` → `> m`, m = max, 담는 노드 버림, 비 strict 에도
+    적용, 꼬리 키의 모름 순서·예약·기대값·이름 각각 빼기 → 해당 시험.
+  - ③: 옛 접근 이름 → 새 접근 이름 시험 둘 + 그 칸을 찾는 기존 셋. 늘 「노드」(면당 빠짐) → nsync 시험. 보이는 라벨만 바꿈 → 라벨 머리 글 단언.
+  - ④: `upsert_policy` 의 FOR UPDATE 제거 → PG 경합(None == 32 — B 가 NULL 로 덮음). 쓰기를 DELETE+INSERT 로 되돌림 → PG 경합(UniqueViolation `policies_pkey`).
+    strict 경계 `>` → `>=`·접기 경계 `>` → `>=` → at_the_default. planner 판정 `<` → `<=`(노드·프로세스) → ask_equals_limit. 계획 뒤 두 기록 순서 뒤바꿈 →
+    post_plan_events. 포탈 저장 판정의 값 비교(둘·노드만·프로세스만) → 옛 서버 시험의 해당 경우.
+- **재검토(구현 뒤 적대 검토 — 서버·포탈 두 관점)에서 고친 것**: ② 꼬리 정렬 키의 기대값·이름을 어느 시험도 고정하지 않아 변이 둘(기대값 빼기 — 상한 7 인
+  바쁜 노드를 상한 6 인 한가한 노드로 바꿈, 이름 빼기 — 후보 입력 순서에 따라 결과가 바뀜)이 초록이었다 → `test_set_tie_rule_leaves_choices_among_known_nodes_to_the_greedy_order`.
+  `resolve_fanout` docstring 의 「집합 동점이면 상한을 다 아는 집합」은 부정확했다(모름이 남을 수 있고 겹치는 nsync 는 예외) → 고쳐 썼다. ④ 옛 서버 시험이
+  노드당 프로세스 칸만 쳐서 노드 칸 값 비교 하나만 빼는 변이를 놓쳤다 → 칸마다 한 경우. 어휘 시험 주석이 서버 계약을 부분집합으로 적었다 → 「정확히 같음」.
+- **롤아웃**: dms 이미지만(api·controller·포탈), 스키마·설정 변화 없음. 계획 결과가 달라지는 곳은 기본값 위 지정에서 상한을 아는 노드가 동점일 때의 노드
+  선택뿐이다(실효값 같음). d65 문서에 빠졌던 「롤아웃 중 동시 저장」(옛 DELETE+INSERT 와 새 잠근 저장이 겹치면 새 쪽 500 — 롤백, 다시 저장)을 deploy/README
+  §6-4 에 더했다(코드 읽기).
+- **남긴 것**(BACKLOG 「정책 기본값·배치 지정 상한 후속」): 양면 후보가 겹치는 nsync 에도 잡 전체 실효값을 비교한 뒤 규칙을 적용할지(결정 필요), 기본 탐욕이
+  nsync 양면 겹침을 보지 않는 기존 맹점.
+- **dms-ssc 에 넘길 것**: ② 를 이식할 때 겹침 가드와 그 시험, 아는 노드끼리 순서 시험을 함께 가져가야 한다(가드가 없으면 겹치는 nsync 의 실효값이 준다).
+  ssc 의 옛 서버 시험(607a32f2)도 노드당 프로세스 칸만 쳐서 노드 칸 값 비교 제거를 놓친다. ① 의 pytest kind 대조는 같은 모양으로 옮길 수 있다.
+- 시험·실증: 출하 뒤 채운다.
 
 ### ✨ 정책 기본값·배치 지정 상한 분리 + 줄어든 단계 표시(지정 → 정책 상한 → 노드 CPU 상한) — **완료·실증**(2026-12-15, d65)
 
