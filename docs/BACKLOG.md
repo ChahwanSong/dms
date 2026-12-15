@@ -792,16 +792,16 @@ CHANGELOG 「정책 기본값·배치 지정 상한 분리 + 줄어든 단계 �
 dms-ssc 가 d65 를 이식하며(607a32f2, ssc d214) 「dms-k8s 도 같다」고 보고한 넷(76e5fee3 의 BACKLOG 같은 절) — 아래는 이 라인의 해소다. 상세는 CHANGELOG
 「정책 기본값·배치 지정 상한 후속 — dms-ssc 이식 검토의 넷(노드 동점·kind 계약·nsync 접근 이름·빠진 시험)」(구현 중 — 출하 전).
 
-- ~~🔧 **`fanout_limits` 의 kind 어휘가 서버·포탈 공용 사례 밖이다**~~ — **해소**(2026-12-15, 미출하 — CHANGELOG 위 항목 ①): 서버 이름만 바꾸면 vitest 는 초록인 채
+- ~~🔧 **`fanout_limits` 의 kind 어휘가 서버·포탈 공용 사례 밖이다**~~ — **해소**(2026-12-15, d66 — CHANGELOG 「정책 기본값·배치 지정 상한 후속」 항목 ①): 서버 이름만 바꾸면 vitest 는 초록인 채
   포탈이 단계 줄을 조용히 생략했다. 공용 사례 `fanoutLimitCases.json` 에 면별 `kinds` 를 두고 pytest(`test_fanout_limit_contract.py` — `resolve_fanout` 이 실제로
   내는 kind == 목록, planner 원인 문구가 kind 마다 따로)와 vitest(`jobTool.test.ts` 「kind 어휘」 — 목록의 kind 마다 단계 줄)가 함께 읽는다.
-- ~~🔧 **CPU 상한 모름 노드와 아는 노드가 동점이면 모름 노드를 고른다**~~ — **해소**(2026-12-15, 미출하 — CHANGELOG 위 항목 ②): `_pick_nodes` 집합 동점 규칙 —
+- ~~🔧 **CPU 상한 모름 노드와 아는 노드가 동점이면 모름 노드를 고른다**~~ — **해소**(2026-12-15, d66 — CHANGELOG 「정책 기본값·배치 지정 상한 후속」 항목 ②): `_pick_nodes` 집합 동점 규칙 —
   기본값 위 지정에서 잡 전체 값(고른 집합의 기대값 최솟값)이 같으면 상한을 아는 노드로 채운다(예: a(모름)·b(6)·c(6) 중 2대 → [b, c], 실효값 그대로).
   양면 후보가 겹치는 nsync 는 예외(위 💡).
-- ~~📝 **정책 창 「배치 지정 상한」 노드 칸의 접근 이름이 nsync 의 보이는 라벨 「노드(면당)」를 담지 않는다**~~ — **해소**(2026-12-15, 미출하 — CHANGELOG 위 항목 ③):
+- ~~📝 **정책 창 「배치 지정 상한」 노드 칸의 접근 이름이 nsync 의 보이는 라벨 「노드(면당)」를 담지 않는다**~~ — **해소**(2026-12-15, d66 — CHANGELOG 「정책 기본값·배치 지정 상한 후속」 항목 ③):
   접근 이름 = 「배치 지정 상한: 」 + 보이는 라벨(dsync 「…: 노드」, nsync 「…: 노드(면당)」), 「최대」 뺌. k8s 는 vitest 찾기 넷만 바꿨다(e2e 23 은 노드 칸을 찾지 않는다).
 - ~~🔧 **ssc 가 더한 시험이 k8s 에 없다**(PG 두 연결 경합·행 없는 올리기 게이트·strict 경계·지정 == 한도면 이벤트 없음·계획 뒤 이벤트 차례·포탈 옛 서버 null 키)~~ —
-  **해소**(2026-12-15, 미출하 — CHANGELOG 위 항목 ④): `test_repo_control.py`(PG 경합은 PG 갈래 전용)·`test_node_cpu_cap.py`·`test_planner.py`·
+  **해소**(2026-12-15, d66 — CHANGELOG 「정책 기본값·배치 지정 상한 후속」 항목 ④): `test_repo_control.py`(PG 경합은 PG 갈래 전용)·`test_node_cpu_cap.py`·`test_planner.py`·
   `PoliciesList.test.tsx`(옛 서버 세 경우 — 키 없음 / null·노드당 프로세스 칸 / null·노드 칸)에 옮겼고, 변이마다 빨강을 확인했다.
 
 ### ③ 공용 디렉터리(SHARED_DIR) 후속 — 2026-11-03
