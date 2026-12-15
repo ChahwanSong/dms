@@ -5,17 +5,28 @@
 이번 사고(지정 32 가 8 로 잘린 것이 화면 어디에도 없었다)의 같은 꼴이다. 그래서 사례를 한 파일(frontend/src/lib/
 fanoutLimitCases.json)에 두고 이 시험과 fanoutLimits.test.ts 가 함께 읽는다(progressContract.json 선례). 한쪽만 고치면 빨간불.
 expect "invalid" = 서버는 PlacementError("invalid_policy")(변조된 정책 행 -- fail-closed 거부), 프런트는 null(모름).
+
+kind 어휘(2026-12-15 dms-ssc 이식 검토): worker_pool.fanout_limits 의 kind 는 포탈 jobTool 이 정책 단계 줄을 그리는 열쇠다 --
+서버에서만 이름을 바꾸면(planner·pytest 까지 고쳐도) vitest 는 초록인 채 포탈이 「프로세스: 지정 → …」 줄을 조용히 생략했다. 그래서
+같은 파일의 "kinds"(면별 목록)를 두 쪽이 읽는다: 여기서는 resolve_fanout 을 갈래마다 돌려 **실제로 내는** kind 집합이 면마다 목록과
+정확히 같은지(목록의 kind 는 모두 나오고, 목록 밖은 안 나온다), 포탈은 목록의 kind 마다 단계 줄을 그리는지(jobTool.test.ts).
 """
+import itertools
 import json
+import types
 from pathlib import Path
 
 import pytest
 
 from dms.execution_manifests import MAX_PROCESSES_PER_WORKER
-from dms.placement import INT4_MAX, PlacementError, batch_limit
+from dms.placement import INT4_MAX, PlacementError, batch_limit, resolve_fanout
+from dms.planner import Planner
 
 CASES_FILE = Path(__file__).resolve().parent.parent / "frontend" / "src" / "lib" / "fanoutLimitCases.json"
-CASES = json.loads(CASES_FILE.read_text())["cases"]
+SHARED = json.loads(CASES_FILE.read_text())
+CASES = SHARED["cases"]
+KINDS = SHARED["kinds"]
+SIDES = ("procs_per_node", "nodes")
 
 
 def test_cases_file_is_nonempty_and_covers_both_outcomes():
@@ -35,3 +46,65 @@ def test_batch_limit_matches_the_shared_cases(case):
         assert e.value.reason_code == "invalid_policy"
     else:
         assert batch_limit(case["default"], case["override"], case["hi"]) == case["expect"]
+
+
+# ---- kind 어휘(모듈 docstring) ----
+
+def _drive_resolve_fanout():
+    """resolve_fanout 의 정책 단계 갈래를 두루 돈다 -> {면: 실제로 나온 kind 집합}. 갈래: 지정 없음 · 지정(단건 · 배치 자식) ·
+    한도 안/밖, 노드 CPU 상한 아는/모름/섞임(기본값 위 지정의 접기), primary · nsync, 배치 지정 상한이 있는/없는(옛 행) 정책."""
+    seen = {side: set() for side in SIDES}
+    base = {"tool": "dsync", "max_nodes": 2, "procs_per_node": 8, "queue": "dms-data", "max_priority": "high",
+            "enabled": 1}
+    policies = (base, {**base, "override_max_nodes": 4, "override_max_procs_per_node": 32})
+    topologies = ({"primary": ["n1", "n2", "n3"]}, {"source": ["n1", "n2"], "destination": ["n3", "n4"]})
+    caps_sets = ({}, {n: 63 for n in ("n1", "n2", "n3", "n4")}, {"n1": 63, "n2": None, "n3": 4, "n4": None})
+    for policy, cand, caps, batch, nodes, procs in itertools.product(
+            policies, topologies, caps_sets, (False, True), (None, 1, 5), (None, 4, 8, 32)):
+        out = resolve_fanout(policy, cand, priority="mid", requested_node_count=nodes, requested_procs_per_node=procs,
+                             node_cpu_caps=caps, allow_batch_limit=batch)
+        for side in SIDES:
+            seen[side].add(out["fanout_limits"][side]["kind"])
+    return seen
+
+
+@pytest.fixture(scope="module")
+def emitted():
+    return _drive_resolve_fanout()
+
+
+def test_kinds_block_is_well_formed():
+    # 추출 자기 검증 -- 면 이름이 틀리거나 목록이 비면 아래 대조가 공허해진다.
+    assert set(KINDS) - {"_comment"} == set(SIDES)
+    for side in SIDES:
+        assert KINDS[side] and all(isinstance(k, str) and k for k in KINDS[side])
+        assert len(set(KINDS[side])) == len(KINDS[side])
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_resolve_fanout_emits_exactly_the_shared_kinds(emitted, side):
+    # 목록 밖 kind 를 내면 포탈이 그 단계를 조용히 생략하고, 목록의 kind 가 안 나오면 목록(과 포탈의 그 갈래)이 죽은 어휘다.
+    assert emitted[side] == set(KINDS[side])
+
+
+def _planner_policy_message(side, kind):
+    """planner._record_policy_clamp_event 의 문구 -- side 칸 하나만 정책이 줄인 계획(지정 32 > 한도 8, 후보 16대)."""
+    events = []
+    stub = types.SimpleNamespace(_repos=types.SimpleNamespace(
+        observability=types.SimpleNamespace(record_event=lambda **kw: events.append(kw))))
+    cut = {"asked": 32, "limit": 8, "kind": kind}
+    idle = {"asked": None, "limit": 8, "kind": "default"}
+    limits = {"policy": "dsync", "procs_per_node": dict(cut if side == "procs_per_node" else idle),
+              "nodes": {**(cut if side == "nodes" else idle), "per_side": False}}
+    Planner._record_policy_clamp_event(stub, "r1", {"procs_per_node_requested": 8, "fanout_limits": limits},
+                                       {"primary": [f"n{i}" for i in range(16)]})
+    [event] = events
+    return event["message"]
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_planner_policy_event_names_a_distinct_cause_for_every_shared_kind(side):
+    # 서버 쪽의 같은 계약: 계획 뒤 이벤트 fanout_clamped_to_policy 의 원인 문구가 목록의 kind 마다 따로다. 새 kind 를 목록과
+    # placement 에만 더하면 프로세스 칸은 KeyError(계획은 됐는데 이벤트가 없다), 노드 칸은 「정책 기본값」으로 뭉개진다.
+    messages = {_planner_policy_message(side, kind) for kind in KINDS[side]}
+    assert len(messages) == len(KINDS[side])

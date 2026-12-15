@@ -164,14 +164,18 @@ export function PolicyDialog({ policy, trigger }: { policy: Policy; trigger: Rea
     const h = secondsHint(raw);
     return h && <span className="block text-xs text-muted mt-1">{h}</span>;
   };
+  // 배치 지정 상한 노드 칸의 보이는 라벨 -- 접근 이름이 같은 값을 담는다(아래 병렬 자원 묶음 주석, WCAG 2.5.3).
+  const overrideNodesLabel = policy.tool === "nsync" ? "노드(면당)" : "노드";
   return (
     <Dialog open={open} onOpenChange={setOpen} title={`${policy.tool} 정책 수정`} trigger={trigger} size="lg">
       <form className="space-y-3 text-sm" onSubmit={(e) => { e.preventDefault(); submit(); }}>
         {/* 병렬 자원은 두 묶음(2026-12-15 사용자 결정 「정책을 기본값·상한 둘로」): 기본값(단건·비운 배치)과 배치 지정 상한(배치가
-            지정할 때 올라갈 수 있는 끝). 기본값 칸의 접근 이름(「최대 노드」·「노드당 프로세스」)은 그대로다(시험·e2e 접점). 새 칸의
-            **보이는 라벨**에는 「최대」를 쓰지 않는다 -- 기존 「최대 노드」(= 기본값)·「최대 우선순위」와 겹친다. 새 칸의 접근 이름
-            「배치 지정 상한: 최대 노드」는 dms-k8s 와 같은 시험 접점이라 그대로 뒀다(정확히 일치로 찾는다 -- nsync 의 「(면당)」이 접근
-            이름에 없는 것까지 BACKLOG). */}
+            지정할 때 올라갈 수 있는 끝). 기본값 칸의 접근 이름(「최대 노드」·「노드당 프로세스」)은 그대로다(vitest 접점 — e2e 17 은
+            「배치 지정 상한: 노드당 프로세스」 칸만 정확히 일치로 찾는다). 새 칸에는
+            「최대」를 쓰지 않는다 -- 기존 「최대 노드」(= 기본값)·「최대 우선순위」와 겹친다. 새 칸의 접근 이름 = 「배치 지정 상한: 」 +
+            보이는 라벨 그대로(2026-12-15 dms-k8s d66 이식 -- ssc 이식 검토가 찾은 것: 예전 「배치 지정 상한: 최대 노드」는 nsync 의 보이는
+            「노드(면당)」를 담지 않아 WCAG 2.5.3 Label in Name 에 어긋났고 라벨에서 뺀 「최대」가 남았다 -- 음성 입력은 보이는 라벨로 칸을
+            부른다). */}
         <Group title="병렬 자원" caption={`${policy.tool === "nsync"
           ? "소스·목적지 각각이 쓸 수 있는 최대 노드 수(면당)와 노드당 MPI 프로세스 수입니다 — 양쪽 합계는 2배입니다."
           : "작업 하나가 쓸 수 있는 최대 노드 수와 노드당 MPI 프로세스 수입니다."} ${fanoutHelp(policy.tool === "nsync")}`}>
@@ -189,8 +193,8 @@ export function PolicyDialog({ policy, trigger }: { policy: Policy; trigger: Rea
           </div>
           <p className="mt-3 text-xs font-medium text-ink/80 break-keep">배치 지정 상한 — 배치가 노드·프로세스를 지정할 때</p>
           <div className="mt-1 grid gap-3 sm:grid-cols-2 sm:items-end">
-            <label className="block">{policy.tool === "nsync" ? "노드(면당)" : "노드"}
-              <input aria-label="배치 지정 상한: 최대 노드" type="number" min={1} className={field} value={overrideNodes}
+            <label className="block">{overrideNodesLabel}
+              <input aria-label={`배치 지정 상한: ${overrideNodesLabel}`} type="number" min={1} className={field} value={overrideNodes}
                      placeholder="비우면 기본값과 같음" onChange={(e) => setOverrideNodes(e.target.value)} />
               {errors.overrideNodes && <span className="block text-bad mt-1 break-keep">{errors.overrideNodes}</span>}</label>
             <label className="block">노드당 프로세스

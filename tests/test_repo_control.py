@@ -76,6 +76,8 @@ def test_policy_upsert_raise_gate_without_a_row(db):
     db.execute("DELETE FROM policies WHERE tool = 'dsync'")
     with pytest.raises(PolicyRaiseForbidden):
         repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=16, allow_raise=False, **_P)
+    with pytest.raises(PolicyRaiseForbidden):                                       # 노드 칸도 같다(dms-k8s d66 이 더한 갈래)
+        repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_nodes=3, allow_raise=False, **_P)
     assert repo.get_policy("dsync") is None                                         # 롤백 -- 행이 생기지 않았다
     repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=8, allow_raise=False, **_P)
     assert repo.get_policy("dsync")["override_max_procs_per_node"] is None          # = 기본값 -> NULL(올리기 아님)
@@ -101,7 +103,9 @@ def test_pg_a_keep_save_waits_for_a_concurrent_raise_and_keeps_it(db):
     holding, release = threading.Event(), threading.Event()
     try:
         b = ControlRepository(b_db)
-        a.upsert_policy("dsync", max_nodes=2, procs_per_node=8, **_P)                  # 상한 없음에서 시작
+        # 상한 없음에서 시작 -- 키 부재(유지)면 시드값에 기대므로 명시 None 으로 정하고 단언한다(dms-k8s d66 이 고친 모양)
+        a.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=None, **_P)
+        assert a.get_policy("dsync")["override_max_procs_per_node"] is None
         b_pid = b_db.query_one("SELECT pg_backend_pid() AS p")["p"]
         real_audit = a._audit
 

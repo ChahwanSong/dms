@@ -1,5 +1,10 @@
 {
   "_comment": "정책 배치 지정 상한 = batch_limit(기본값, override, 위생 상한) 의 공용 사례(2026-12-15). 서버 src/dms/placement.batch_limit 과 프런트 lib/fanoutLimits.batchLimit 이 이 파일 하나를 함께 읽는다(tests/test_fanout_limit_contract.py · fanoutLimits.test.ts) — 한쪽만 고치면 빨간불. expect \"invalid\" = 서버는 PlacementError('invalid_policy')(변조된 정책 행 — fail-closed 거부), 프런트는 null(모름 — 숫자 경고를 그리지 않는다). 32.0 같은 정수 모양 실수는 넣지 않는다: JSON 파서가 Python 은 float, JS 는 정수로 읽어 두 쪽 뜻이 갈린다.",
+  "kinds": {
+    "_comment": "worker_pool.fanout_limits 의 kind 어휘(2026-12-15 dms-ssc 이식 검토 — 서버에서만 이름이 바뀌면 포탈이 단계 줄을 조용히 생략했다). 서버 placement.resolve_fanout 이 실제로 내는 kind 는 면마다 이 목록과 정확히 같아야 하고(빠진 것도 남는 것도 빨간불 — tests/test_fanout_limit_contract.py), 포탈 jobTool.fanoutNotes 는 이 목록의 kind 마다 정책 단계를 그려야 한다(src/lib/jobTool.test.ts). 노드에는 cpu_unknown 이 없다(노드 수는 CPU 상한을 모를 때 접지 않는다).",
+    "procs_per_node": ["default", "batch", "cpu_unknown"],
+    "nodes": ["default", "batch"]
+  },
   "cases": [
     {"name": "override 없음(null) = 기본값", "default": 8, "override": null, "hi": 1024, "expect": 8},
     {"name": "override 가 기본보다 큼 = override", "default": 8, "override": 32, "hi": 1024, "expect": 32},

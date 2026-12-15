@@ -1706,16 +1706,20 @@ def test_post_plan_events_keep_the_ssc_order(db):
     assert order == list(watched)
 
 
-def test_no_policy_event_when_the_ask_equals_the_limit(db):
-    # 「정책 한도가 실제로 결정했을 때만」(_record_policy_clamp_event): 지정 = 한도면 줄지 않았으니 이벤트도, 화면 단계도 없다.
+@pytest.mark.parametrize("ask", [{"node_count": 4}, {"procs_per_node": 16}, {"node_count": 4, "procs_per_node": 16}],
+                         ids=["nodes", "procs", "both"])
+def test_no_policy_event_when_the_ask_equals_the_limit(db, ask):
+    # 「정책 한도가 실제로 결정했을 때만」(_record_policy_clamp_event): 지정 = 한도면 줄지 않았으니 이벤트도, 화면 단계도 없다(경계를
+    # <= 로 바꾸면 줄지 않은 배치마다 「16 → 16」 이벤트가 쌓인다). 칸마다 따로 친다(dms-k8s d66 -- 노드·프로세스 판정이 따로다).
     repos = Repositories(db)
     _seed_storage(repos); _seed_limited_policy(repos)    # 기본 노드 3 · 프로세스 8, 배치 지정 상한 노드 4 · 프로세스 16
     for node in ("n1", "n2", "n3", "n4", "n5"):
         _seed_report_cpu(repos, node)
-    rid = _batch_scan(repos, node_count=4, procs_per_node=16)
+    rid = _batch_scan(repos, **ask)
     assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
     wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
-    assert (wp["node_count"], wp["procs_per_node"]) == (4, 16)
+    assert (wp["node_count"], wp["procs_per_node"]) == (4 if "node_count" in ask else 3,
+                                                        16 if "procs_per_node" in ask else 8)
     assert _policy_events(repos, rid) == []
 
 
