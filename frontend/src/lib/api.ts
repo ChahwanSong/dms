@@ -166,6 +166,7 @@ export const REASON_MESSAGES: Record<string, string> = {
   invalid_denylist_subject_type: "대상 유형이 올바르지 않습니다",
   denylist_subject_empty: "대상을 입력하세요 — 앞뒤 공백만으로는 등재할 수 없습니다",
   policy_not_found: "정책을 찾을 수 없습니다",
+  policy_override_below_default: "배치 지정 상한은 기본값보다 작을 수 없습니다 — 비우면 기본값과 같습니다",
   artifact_not_found: "아티팩트를 찾을 수 없습니다",
   artifact_too_large: "파일이 다운로드 상한을 넘습니다 — 관리자에게 문의하세요",
   // 요청 본문 상한(2026-11-16 입구 교체 -- api/body_limit.py, DMS_MAX_REQUEST_BODY_BYTES 기본 20MiB): Envoy 입구의 비 JSON 413
@@ -262,7 +263,7 @@ export const REASON_MESSAGES: Record<string, string> = {
   account_username_mismatch: "요청한 계정과 본문의 아이디가 다릅니다 — 화면을 새로고침한 뒤 다시 시도하세요",
   invalid_event_filter: "이벤트 필터 값이 올바르지 않습니다 — 목록에 있는 종류·심각도만 고를 수 있습니다",
   confirm_session_required: "작업 실행 확인(컨펌)은 포탈에 로그인한 사용자만 할 수 있습니다(토큰 인증 불가)",
-  admin_session_required: "빌드·릴리스·컨트롤 상태·레지스트리 삭제·결과 폴더(artifact base) 변경·배치 기록 삭제·노드 기록 삭제·작업 삭제는 포탈에 로그인한 관리자만 할 수 있습니다(토큰 인증 불가)",
+  admin_session_required: "빌드·릴리스·컨트롤 상태·레지스트리 삭제·결과 폴더(artifact base) 변경·배치 기록 삭제·노드 기록 삭제·작업 삭제·정책 배치 지정 상한 올리기는 포탈에 로그인한 관리자만 할 수 있습니다(토큰 인증 불가)",
   preview_round_required: "배치 확인에는 확인한 미리보기 회차가 필요합니다 — 화면을 새로고침한 뒤 「배치 확인」을 다시 여세요",
   batch_preview_changed: "확인 대화상자를 연 뒤 배치 내용이 바뀌었습니다(항목 추가·재실행으로 다시 미리보기됨) — 대화상자를 닫고 다시 열어 바뀐 내용을 검토하세요",
   // rm 배치 확인은 「되돌릴 수 없음」 동의를 본문에 실어야 한다(2026-10-21 -- 그 체크가 없는 옛 포탈 탭의 확인을 막는다).

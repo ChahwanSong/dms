@@ -1,6 +1,7 @@
 import { CHOWN_NAME_ERROR } from "../../lib/syncOwnership";
 import { REASON_MESSAGES } from "../../lib/api";
 import type { Policy } from "../../lib/types";
+import { policyBatchLimit, type FanoutField } from "../../lib/fanoutLimits";
 // 서버 검증의 클라이언트 미러(즉답용) — 최종 심판은 서버 422 invalid_option 이다.
 // SubmitJob(단건 sync)과 BatchCreate(배치 옵션 스텝)가 공유한다(슬라이스 32 T8) —
 // 파일별 사본이면 미러가 발산한다(슬라이스 31 T3 formFields 이사와 같은 이유).
@@ -260,6 +261,86 @@ export function priorityCapText(byTool: PriorityPolicies, op: string, priority: 
   return `정책 — ${head}. 기본값 적용은 dsync 기준(제출 시점 도구 미정), ${overTail ?? "상한은 실행 도구 기준으로 조정됩니다"}`;
 }
 
+// ---- 노드·노드당 프로세스: 정책 기본값·배치 지정 상한(2026-12-15 사용자 결정 「정책을 기본값·상한 둘로」) ----------------------------
+// 단건 작업과 노드·프로세스를 비운 배치는 정책 기본값(max_nodes·procs_per_node)을 쓰고, 배치가 지정한 값은 배치 지정 상한
+// (override_* — NULL = 기본값과 같음, 실효 값은 lib/fanoutLimits.batchLimit)까지만 적용된다(placement.resolve_fanout). 그전의
+// 「요청은 정책을 줄일 수만」 규칙에서는 배치가 32 를 지정해도 기본값 8 로 조용히 잘렸다 -- 이 두 함수가 그 사실을 제출 전에 말한다.
+// 단일 작업(SubmitJob)·배치 생성(BatchCreate)·실행 설정 변경·배치 상세가 이 한 곳을 읽는다(옛 fmtPolicy 사본 둘이 갈라지던 자리).
+
+/** 배치 노드 수·노드당 프로세스 칸의 화면 상한 -- 서버 위생 상한(domain._validate_batch_overrides 1..1024)의 미러. 실제 한도는
+ *  정책 배치 지정 상한이 정하고 그것은 fanoutClampNote 가 말한다(예전 1..64 는 「지정은 정책을 줄일 수만」 시절의 값이라 64 를 넘는
+ *  배치 지정 상한에 폼이 닿지 못했다). */
+export const BATCH_FANOUT_MAX = 1024;
+
+type FanoutPolicies = Map<string, Pick<Policy, "max_nodes" | "procs_per_node" | "enabled" | "override_max_nodes"
+  | "override_max_procs_per_node">> | undefined;
+type FanoutPolicy = NonNullable<FanoutPolicies> extends Map<string, infer V> ? V : never;
+
+/** 「 · 배치 지정 상한 …」 꼬리(배치 캡션 전용 -- 단건은 지정할 수 없어 싣지 않는다). */
+function batchLimitTail(p: FanoutPolicy): string {
+  const nodes = policyBatchLimit(p, "node_count");
+  const procs = policyBatchLimit(p, "procs_per_node");
+  // 변조된 정책 값: 서버는 지정한 배치 자식의 계획을 invalid_policy 로 거부한다(비운 배치·단건은 기본값으로 돈다).
+  if (nodes === null || procs === null) return " · 배치 지정 상한 값이 올바르지 않음(지정한 배치는 계획 때 거부)";
+  if (nodes === p.max_nodes && procs === p.procs_per_node) return " · 배치 지정 상한 = 기본값";
+  return ` · 배치 지정 상한 ${nodes}노드 · 노드당 ${procs}프로세스`;
+}
+
+/** 정책 캡션 전문(단일 작업 「실행 설정」·배치 생성 ④ 노드 수 아래). 도구→정책 키는 placement.TOOL_TO_POLICY 미러: scan→"scan",
+ *  rm→"rm", sync→공존 노드가 있으면 "dsync", 없으면 "nsync" 폴백 -- 어느 쪽이 걸릴지는 런타임(노드 상태)에야 갈리므로 sync 는 둘 다
+ *  실값으로 병기한다. 로딩·부재·비활성은 "—" 로 뭉개지 않고 그대로 말한다(null(모름)≠0≠실패; 비활성 = resolve_fanout 이
+ *  policy_disabled 로 거부). batch 면 정책마다 배치 지정 상한을 붙인다. */
+export function fanoutPolicyText(byTool: FanoutPolicies, op: string,
+                                 { batch, loading = false }: { batch: boolean; loading?: boolean }): string {
+  if (loading) return "정책 조회 중…";
+  if (byTool === undefined) return "정책 미조회 — 정책 목록을 불러오지 못했습니다";
+  const fmt = (p: FanoutPolicy | undefined) => p === undefined ? "미조회"
+    : `최대 ${p.max_nodes}노드 · 노드당 ${p.procs_per_node}프로세스${batch ? batchLimitTail(p) : ""}${
+        p.enabled === 1 ? "" : " · 비활성(잡 배치 거부)"}`;
+  if (op !== "sync") {
+    const p = byTool.get(op);                  // scan→"scan", rm→"rm" — 도구 하나라 실값 하나
+    return p === undefined ? `정책 미조회 — ${op} 정책 행이 없습니다` : `정책 기본값: ${fmt(p)}`;
+  }
+  const dsync = byTool.get("dsync");
+  const nsync = byTool.get("nsync");
+  if (dsync === undefined && nsync === undefined) return "정책 미조회 — dsync/nsync 정책 행이 없습니다";
+  return `정책 기본값(dsync): ${fmt(dsync)} — 공존 노드가 없으면 nsync 정책(${fmt(nsync)})이 적용됩니다`;
+}
+
+/** 정수 뒤 주제 조사(은/는) -- 읽는 소리의 끝 받침으로 고른다(일·삼·육·칠·팔 / 십·백·천·만·영 = 받침 있음 → 「은」). 「13 는」이
+ *  아니라 「13 은」. */
+function topicParticle(n: number): string {
+  return [0, 1, 3, 6, 7, 8].includes(Math.abs(n) % 10) ? "은" : "는";
+}
+
+/** 배치가 지정한 노드 수·노드당 프로세스가 정책 배치 지정 상한을 넘으면 그 예고 한 문장, 아니면 null. 판정은 서버 batch_limit 의
+ *  미러(lib/fanoutLimits). 정책 미조회·행 부재·상한 모름(변조)은 null -- 모르면 말하지 않는다(늘 참인 문장은 호출측 캡션이 맡는다).
+ *  갈래는 priorityClampNote 를 따른다: sync 는 제출 시점에 도구가 정해지지 않으므로 넘는 도구만 말하고, 두 상한이 같고 둘 다 넘으면
+ *  하나로 줄인다. lead = 문장 머리(기본 「32 는 」 -- 배치 상세는 값이 바로 위에 있어 「지금 정책으로는 」).
+ *  노드 수는 sync 가 nsync 로 돌면 면당(소스·목적지 각각) 한도다 -- 그 사실은 NSYNC_PER_SIDE_NOTE 가 따로 말한다. */
+export function fanoutClampNote(byTool: FanoutPolicies, op: string, field: FanoutField, raw: string | number | null | undefined,
+                                { lead }: { lead?: string } = {}): string | null {
+  if (byTool === undefined || raw === null || raw === undefined) return null;
+  // 칸 검사(intFieldError)·요청 본문과 같은 읽기(Number(trim)) -- 「1e2」·「+32」 처럼 검사를 통과해 정수로 실리는 입력이 경고 없이
+  // 잘리면 이 기능이 드러내려던 조용한 축소가 그대로 남는다(2026-12-15 재검토).
+  const t = typeof raw === "number" ? "" : raw.trim();
+  const v = typeof raw === "number" ? raw : t === "" ? NaN : Number(t);
+  if (!Number.isInteger(v)) return null;
+  const rows: { tool: string; limit: number | null }[] = (op === "sync" ? ["dsync", "nsync"] : [op]).flatMap((tool) => {
+    const p = byTool.get(tool);
+    return p === undefined ? [] : [{ tool, limit: policyBatchLimit(p, field) }];
+  });
+  if (rows.length === 0 || rows.some((r) => r.limit === null)) return null;
+  const over = rows.filter((r) => v > (r.limit as number));
+  if (over.length === 0) return null;
+  const head = lead ?? `${v} ${topicParticle(v)} `;
+  if (op !== "sync") return `${head}정책 상한 ${over[0].limit} 까지만 적용됩니다`;
+  const limits = [...new Set(over.map((r) => r.limit))];
+  if (over.length === rows.length && rows.length > 1 && limits.length === 1)
+    return `${head}정책 상한 ${limits[0]} 까지만 적용됩니다(${rows.map((r) => r.tool).join("·")})`;
+  return `${head}${over.map((r) => `${r.tool} 로 돌면 ${r.limit}`).join(", ")} 까지만 적용됩니다(정책 상한)`;
+}
+
 /** 정책 캡션(단일 ③ 「실행 설정」·배치 ④ 노드 수 아래)을 「자세히」에 접지 않고 늘 펼칠 때인가 -- 캡션이 「이 요청은 잡 배치에서
  *  거부될 수 있다」는 경고를 담을 때다(2026-11-26 단계별 등록 뒤 지적: 옛 한 장 시트는 캡션이라 늘 보였는데 요약 + 자세히로 접히자
  *  관리자가 비활성 정책을 모른 채 제출할 수 있었다). 경고 = 정책 목록 조회 실패 · 걸릴 수 있는 정책 행이 비활성(resolve_fanout
@@ -288,13 +369,14 @@ export const HELP_SUMMARY = {
   quietSync: SUMMARY_QUIET,
   quietRm: SUMMARY_QUIET,
   maxErrors: SUMMARY_MAX_ERRORS,
-  // 요약 — 전문은 단일 작업 「실행 설정」의 정책 캡션 + NODE_CPU_CAP_NOTE(lib/jobTool).
-  policy: "노드 수·프로세스 수는 정책이 정합니다.",
+  // 요약 — 전문은 단일 작업 「실행 설정」의 정책 캡션(fanoutPolicyText batch:false) + NODE_CPU_CAP_NOTE(lib/jobTool). 단건은
+  // 노드·프로세스를 지정할 수 없다(요청 바디에 칸이 없다 -- 2026-12-15 배치 지정 상한은 배치 자식에만 걸린다).
+  policy: "노드 수·프로세스 수는 정책 기본값을 씁니다(지정은 배치에서만).",
   // 요약 — 전문은 배치 생성 「실행 신원」 칸 도움말(BatchCreate, rm·그 밖 두 갈래).
   runAs: "기록용 이름입니다 — 실행은 늘 root 입니다.",
-  // 요약 — 전문은 배치 생성 노드 수·노드당 프로세스 칸 아래 정책 캡션·NODE_CPU_CAP_NOTE·nsync 면당 문장(BatchCreate). 칸 오류는
-  // 요약과 무관하게 늘 보인다.
-  controlsPolicy: "비운 칸은 정책 기본이 적용됩니다.",
+  // 요약 — 전문은 배치 생성 노드 수·노드당 프로세스 칸 아래 정책 캡션(fanoutPolicyText batch:true)·NODE_CPU_CAP_NOTE·nsync 면당
+  // 문장(BatchCreate). 칸 오류와 정책 상한 초과 경고(fanoutClampNote)는 요약과 무관하게 늘 보인다.
+  controlsPolicy: "비우면 정책 기본값, 지정한 값은 정책 상한까지만 적용됩니다.",
   // 요약 — 전문은 배치 생성 「CSV 붙여넣기」 설명(BatchCreate)이고 이것은 그 첫 문장 그대로다.
   csvApply: "반영하면 표의 행을 통째로 바꿉니다(이어 붙이지 않음).",
 } as const;

@@ -756,6 +756,31 @@ CHANGELOG 「배치 소요 시간」. 지금 동작은 `batch_timing` 모듈 doc
 - 📝 **단계 구간 상한**(`SPAN_CAP` 40): 넘으면 가장 좁은 틈부터 메운다 — 막대에서 짧은 쉼이 안 보일 수 있다(시간 값은 메우기 전 값).
 - 💡 **dms-ssc 이식** — 사용자가 요청하면 프롬프트를 쓴다(서버 모듈·뷰·화면 셋·공용 사례가 공용 파일이 아니라 손 이식 대상이다).
 
+### 정책 기본값·배치 지정 상한 후속 — 2026-12-15
+
+CHANGELOG 「정책 기본값·배치 지정 상한 분리 + 줄어든 단계 표시」. 지금 동작은 `placement.resolve_fanout`·`placement.batch_limit` docstring 과
+`repositories.control.ControlRepository.upsert_policy` docstring, 운영은 deploy/README §6-4.
+
+- 🔧 **정책 기본값 칸 자체의 변조 검증** — 배치 지정 상한은 계획 때 검사하지만(`placement.batch_limit` — int 아님·bool·1 미만·위생 상한 초과 → `invalid_policy`),
+  기본값 칸(`max_nodes`·`procs_per_node`)은 지금도 읽은 그대로 쓴다. 저장 경로(`routes_policies.PolicyBody` — 1..int4·1..1024)는 막지만 DB 가 신뢰 경계다 — 행을
+  직접 고친 0·음수·1024 초과는 계획을 통과해 늦게(빌더 `ValueError` → `submit_failed`) 불투명하게 끝난다(코드 읽기). 처방: 같은 판정을 기본값에도(`invalid_policy`
+  거부 — `is None`·bool 구분).
+- 🔧 **단건 `RequestBody`·`BatchExecutionBody` 가 모르는 키를 버린다** — pydantic 기본(extra 무시)이라 단건 제출에 `node_count`·`procs_per_node` 를 실어도 조용히
+  빠지고(단건은 기본값 — 지정 칸이 없다는 것은 포탈 문구만 말한다), 실행 설정 PATCH 의 오타 키도 성공처럼 빠진다. 처방: `extra='forbid'`(422). 먼저 옛 포탈 탭·운영
+  스크립트가 싣는 키가 있는지 본다(롤링 배포 중 옛 탭이 422 를 받는다).
+- 🔒 **정책 기본값 올리기도 세션 전용?** — 배치 지정 상한 올리기 게이트(`PolicyRaiseForbidden`)는 상한 **칸**만 본다. 실효 상한이 max(기본값, 상한)이라
+  공유 토큰이 기본값을 올리면 배치가 받을 수 있는 값도 함께 오르고, 기본값을 올렸다 내리며 상한 칸을 남기는 두 번의 PUT 도 통과한다(2026-12-15 재검토 — 기존
+  능력이라 이번엔 문서를 그 범위로 고쳐 썼다). 완전한 경계로 하려면 토큰이면 「새 실효 상한 max(새 기본값, 새 상한) > 옛 실효 상한」 을 403 으로 — 토큰의 기본값
+  올리기를 막는 동작 변경이라 사용자 결정 필요(에이전트는 정책 경로를 부르지 않는다).
+- 🔧 **배치 자식 이벤트 양** — `fanout_clamped_to_policy` 는 계획마다 1건이라 같은 지정으로 잘리는 배치는 자식 수만큼 같은 info 이벤트가 쌓인다(5만 항목 배치면 5만 건 —
+  30일 보존, 요청 삭제가 함께 지워 고아는 없다). 같은 사실이 자식마다 worker_pool `fanout_limits` 에 이미 있다. 처방 후보: 배치 자식은 배치·회차당 한 번만, 또는 배치
+  상세에 묶어 보이고 이벤트는 생략.
+- 💡 **dms-ssc 이식** — 사용자 증상(sr5_500)은 프로덕션 dms-ssc 에서 났고 그쪽 `placement.resolve_fanout` 도 같은 min 이라 이 라인 출하만으로는 풀리지 않는다.
+  이식은 dms-ssc 세션 몫 — 이 라인 실증 뒤 프롬프트를 쓴다(관례 `~/dms-dev/handoff/<토픽>-ssc/PROMPT.md`). 서버·포탈·공용 사례 모두 공용 파일이 아니라 손 이식 대상이다.
+- ✅ **정책 upsert 를 UPDATE 로**(2026-12-15 같은 묶음에서 해소) — 잠근 행 병합이 PG 에서 직렬화되려면 DELETE+INSERT 로는 안 돼서 「잠근 행 전 칸 UPDATE,
+  없으면 INSERT」 로 바꿨다(`ControlRepository.upsert_policy` docstring). 그래서 **다음에** 정책 칸을 더할 때부터는 그 칸을 모르는 옛 이미지가 저장해도 남는다
+  (이번 두 칸은 ≤ d64 의 DELETE+INSERT 코드라 롤백 노트 그대로).
+
 ### ③ 공용 디렉터리(SHARED_DIR) 후속 — 2026-11-03
 
 CHANGELOG 「③ 공용 디렉터리」, 설계 v6(`docs/history/specs/2026-11-03-dms-k8s-prod-design.md`) 9절 「③ 공유 FS 세부」·10절 T3,

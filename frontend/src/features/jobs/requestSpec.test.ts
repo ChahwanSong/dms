@@ -336,15 +336,25 @@ test.each<[unknown, unknown, string]>([
 describe("실행 도구", () => {
   test("잡 1개 dsync: 요약·프로세스 꼬리·실행 노드(테스트베드 표본 4노드 8프로세스)", () => {
     const t = spec().tool;
-    expect(t).toEqual({ summary: "dsync · 4 노드", tail: "프로세스 8개(노드당 2)", fallback: null,
+    expect(t).toEqual({ summary: "dsync · 4 노드", tail: "프로세스 8개(노드당 2)", notes: [], fallback: null,
       nodes: [{ side: null, names: ["dms-w2", "dms-w3", "dms-w4", "dms-w5"], more: 0 }] });
     expect(nodesText(t?.nodes ?? [])).toBe("실행 노드 dms-w2, dms-w3, dms-w4, dms-w5");
   });
 
-  test("노드 CPU 상한(2026-10-16): 요약이 노드당 값·클램프를 말하면 꼬리는 총 프로세스 수만", () => {
+  test("노드 CPU 상한(2026-10-16): 요약이 노드당 값을 말하면 꼬리는 총 프로세스 수만 · 클램프는 줄(notes)로(2026-12-15)", () => {
     const t = spec({}, [JOB({ worker_pool: { node_count: 4, process_count: 4, procs_per_node: 1, procs_per_node_requested: 2,
       candidates: { primary: ["a", "b", "c", "d"] } } })]).tool;
-    expect([t?.summary, t?.tail]).toEqual(["dsync · 4 노드 × 1 프로세스 (요청 2 → 노드 CPU 상한 1)", "프로세스 4개"]);
+    expect([t?.summary, t?.tail]).toEqual(["dsync · 4 노드 × 1 프로세스", "프로세스 4개"]);
+    expect(t?.notes).toEqual(["프로세스: 2 → 노드 CPU 상한 1"]);      // 옛 행 -- 라벨 없이
+  });
+
+  test("정책 단계 기록(fanout_limits, 2026-12-15): 지정 → 정책 상한 → 노드 CPU 상한을 줄마다 -- 머리는 그대로", () => {
+    const t = spec({ batch_id: "b1" }, [JOB({ worker_pool: { node_count: 2, process_count: 16, procs_per_node: 8,
+      procs_per_node_requested: 16, candidates: { primary: ["a", "b"] },
+      fanout_limits: { policy: "dsync", procs_per_node: { asked: 32, limit: 16, kind: "batch" },
+                       nodes: { asked: 4, limit: 8, kind: "batch", per_side: false } } } })]).tool;
+    expect([t?.summary, t?.tail]).toEqual(["dsync · 2 노드 × 8 프로세스", "프로세스 16개"]);
+    expect(t?.notes).toEqual(["노드: 지정 4 → 쓸 수 있는 노드 2", "프로세스: 지정 32 → 정책 상한 16 → 노드 CPU 상한 8"]);
   });
 
   test("나누어떨어지지 않으면 (노드당 …) 없음, nsync 는 소스·목적지 노드", () => {
@@ -364,7 +374,7 @@ describe("실행 도구", () => {
 
   test("도구 null: 비종단은 「계획 중 — …」, 종단은 「기록 없음」(도구 이름으로 시작하지 않는다)", () => {
     expect(spec({}, [JOB({ tool: null, state: "Pending", worker_pool: null })]).tool)
-      .toEqual({ summary: null, tail: null, fallback: "계획 중 — 실행 노드가 정해지면 표시됩니다", nodes: null });
+      .toEqual({ summary: null, tail: null, notes: [], fallback: "계획 중 — 실행 노드가 정해지면 표시됩니다", nodes: null });
     expect(spec({}, [JOB({ tool: null, state: "Failed" })]).tool?.fallback).toBe("기록 없음");
   });
 
@@ -425,10 +435,12 @@ describe("목적지 소유", () => {
 });
 
 // ---- 10 노드 지정 -------------------------------------------------------------------------------------------------
+// 2026-12-15: 지정은 정책 상한(배치 지정 상한) 안에서, 노드당 프로세스는 그 뒤 노드 CPU 상한 안에서도 -- 노드만 지정했으면 CPU 는
+// 말하지 않는다(노드엔 CPU 상한이 걸리지 않는다).
 test.each<[unknown, unknown, string | null]>([
-  [4, 8, "노드 4 · 노드당 프로세스 8 — 정책 상한까지만 적용"],
-  [4, undefined, "노드 4 — 정책 상한까지만 적용"],
-  [undefined, 8, "노드당 프로세스 8 — 정책 상한까지만 적용"],
+  [4, 8, "노드 4 · 노드당 프로세스 8 — 정책 상한·노드 CPU 상한 안에서 적용"],
+  [4, undefined, "노드 4 — 정책 상한 안에서 적용"],
+  [undefined, 8, "노드당 프로세스 8 — 정책 상한·노드 CPU 상한 안에서 적용"],
   [undefined, undefined, null],
   ["4", 1.5, null],
   [0, -1, null],
@@ -436,20 +448,20 @@ test.each<[unknown, unknown, string | null]>([
   expect(spec({ batch_id: "b1", payload: { ...SYNC_PAYLOAD, node_count: nc, procs_per_node: ppn } }).nodeRequest).toBe(want);
 });
 
-test("노드 지정: nsync 는 출발·목적지 각각(총 최대 2배), 도구를 모르는 sync 는 조건문, scan 은 그대로", () => {
+test("노드 지정: nsync 는 소스·목적지 각각(총 최대 2배), 도구를 모르는 sync 는 조건문, scan 은 그대로", () => {
   const pl = { ...SYNC_PAYLOAD, node_count: 4 };
   const nsyncJob = JOB({ tool: "nsync", worker_pool: { tool: "nsync", source_count: 4, destination_count: 4, node_count: 8,
     process_count: 32, identity: ROOT_IDENT } });
-  expect(spec({ batch_id: "b1", payload: pl }, [nsyncJob]).nodeRequest).toBe("노드 4(출발·목적지 각각) — 정책 상한까지만 적용");
+  expect(spec({ batch_id: "b1", payload: pl }, [nsyncJob]).nodeRequest).toBe("노드 4(소스·목적지 각각) — 정책 상한 안에서 적용");
   // 모양만으로도(source_count) -- tool 이 비어 있는 변조·옛 행
   expect(spec({ batch_id: "b1", payload: pl }, [JOB({ tool: null, worker_pool: { source_count: 2, destination_count: 2 } })]).nodeRequest)
-    .toBe("노드 4(출발·목적지 각각) — 정책 상한까지만 적용");
+    .toBe("노드 4(소스·목적지 각각) — 정책 상한 안에서 적용");
   for (const jobs of [[], null, [JOB({ tool: null, state: "Pending", worker_pool: null })]]) {
     expect(spec({ batch_id: "b1", state: "Pending", payload: { ...pl, procs_per_node: 8 } }, jobs).nodeRequest)
-      .toBe("노드 4(nsync 로 돌면 출발·목적지 각각) · 노드당 프로세스 8 — 정책 상한까지만 적용");
+      .toBe("노드 4(nsync 로 돌면 소스·목적지 각각) · 노드당 프로세스 8 — 정책 상한·노드 CPU 상한 안에서 적용");
   }
   expect(spec({ batch_id: "b1", operation: "scan", payload: { storage: "s", target: "t", node_count: 4 } }, []).nodeRequest)
-    .toBe("노드 4 — 정책 상한까지만 적용");
+    .toBe("노드 4 — 정책 상한 안에서 적용");
 });
 
 // ---- 경로 조각 ----------------------------------------------------------------------------------------------------

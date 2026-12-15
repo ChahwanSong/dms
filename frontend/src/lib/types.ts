@@ -154,9 +154,21 @@ export interface WorkerPool {
   procs_per_node_requested?: number | null;
   node_cpu_caps?: Record<string, number | null> | null;
   cpu_cap_known?: boolean | null;
+  // 정책 단계 기록(2026-12-15 정책 기본값·배치 지정 상한 분리, placement.resolve_fanout): 배치가 지정한 값(asked, 없으면 null)과
+  // 그 단계에서 쓴 정책 수(limit — kind 가 출처: 정책 기본값 / 배치 지정 상한 / CPU 상한을 몰라 기본값으로 접음). 옛 행은 키가 없다 —
+  // 화면(lib/jobTool.fanoutNotes)은 이 키가 객체이고 limit 이 숫자일 때만 새 행으로 읽는다(모양을 믿지 않아 unknown 칸).
+  fanout_limits?: FanoutLimits | null;
   identity?: WorkerPoolIdentity | null;
   priority_class?: unknown;
   candidates?: unknown;
+}
+export interface FanoutLimitStep {
+  asked?: unknown; limit?: unknown; kind?: unknown;
+}
+export interface FanoutLimits {
+  policy?: unknown;
+  procs_per_node?: FanoutLimitStep | null;
+  nodes?: (FanoutLimitStep & { per_side?: unknown }) | null;
 }
 // 계획 시점 실행 신원(planner 의 ResolvedIdentity). 옛 스냅숏엔 LDAP 보조 그룹 키(supplementary_gids*)가 남아 있을 수 있지만
 // 화면은 읽지 않는다(2026-10-26 LDAP 정리).
@@ -721,6 +733,10 @@ export interface Policy {
   enabled: number;
   updated_at: string;
   updated_by: string;
+  // 배치 지정 상한(2026-12-15): 배치가 노드·프로세스를 **지정**했을 때 그 값이 올라갈 수 있는 끝. null = 기본값과 같음. 옵션(?) =
+  // 옛 서버 응답·픽스처(부재도 기본값과 같음으로 읽는다 — 실효 값은 lib/fanoutLimits.batchLimit).
+  override_max_nodes?: number | null;
+  override_max_procs_per_node?: number | null;
 }
 
 // 사용자 sync 허용 스토리지 쌍(2026-09-30, 서버 repositories/sync_pairs.py). 방향이 있다

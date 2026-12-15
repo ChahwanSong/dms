@@ -341,8 +341,9 @@ CACERT=$HOME/dms-dev/testbed/files/tls/ca.crt sh deploy/install.sh --context dms
 
 - 도구 넷 `scan`·`dsync`·`nsync`·`rm`(`repositories.control.POLICY_TOOLS`), 큐 `dms-data`. `max_nodes` 는 워커 수(2) 이하면 충분하다.
 - **`procs_per_node` ≤ 1**: 워커가 2 vCPU 라 allocatable 1800m(테스트베드 실측)에서 launcher 100m·예비 500m
-  (`node_cpu.DEFAULT_NODE_CPU_RESERVE_MILLICORES`)를 빼면 노드 CPU 상한이 1이다(`node_cpu.node_cpu_cap`). 더 큰 값은 「요청 N → 노드 CPU 상한
-  1」로 줄어 보인다(§6-3).
+  (`node_cpu.DEFAULT_NODE_CPU_RESERVE_MILLICORES`)를 빼면 노드 CPU 상한이 1이다(`node_cpu.node_cpu_cap`). 더 큰 값은 작업 도구 줄 아래에
+  「프로세스: 정책 기본값 N → 노드 CPU 상한 1」(배치가 지정했으면 「지정 N → 정책 상한 M → 노드 CPU 상한 1」)로 줄어 보인다(§6-3). 그래서 정책 배치 지정
+  상한(2026-12-15)의 라이브 실증은 노드 수로 한다(노드당 프로세스는 늘 1로 접힌다).
 - 사용자 sync 허용 쌍: k8s 신원 모드에서 일반 사용자의 PV 주소 sync 는 쌍 면제이고 직접 경로는 면제자(쌍 제한 없음)만 쓰므로 이
   테스트베드에서 쌍 목록은 실효가 거의 없다(deploy/README §10-1). 목록은 사용자가 관리한다 — 실증 전에 확인하고 바꾼 것만 되돌린다.
 - 그룹 denylist 규칙은 넣지 않는다(422 `denylist_group_unsupported` — 이름 규칙만).

@@ -340,6 +340,90 @@ def test_fanout_nsync_orders_each_side():
     assert (out["procs_per_node"], out["process_count"]) == (8, 16)
 
 
+# ---- ④b CPU 상한 모름 규칙(2026-12-15, placement.resolve_fanout docstring) -- 기본값 위로 올린 프로세스는 고른 노드의 상한을
+# 모두 알 때만. 배치 지정 상한이 fail-open 경로의 코어 요청을 감사된 기본값(8)에서 최대 1024 까지 넓히기 때문이다.
+
+BATCH32 = {**POLICY, "tool": "dsync", "max_nodes": 1, "override_max_procs_per_node": 32}
+
+
+def test_above_default_prefers_a_known_cap_node_over_an_unknown_one():
+    # 비판 재현(critique probe): 예전 키는 모름을 「담음」으로 쳐서 상한 16 인 n1 대신 모름 n2 를 골라 32 코어를 무클램프로
+    # 요청했다. 이제 모름은 못 담음 쪽이라 n1 을 고르고, n1 의 상한 16 으로 줄인다.
+    out = resolve_fanout(BATCH32, {"primary": ["n1", "n2"]}, priority="mid", allow_batch_limit=True,
+                         requested_procs_per_node=32, node_cpu_caps={"n1": 16, "n2": None})
+    assert out["candidates"] == {"primary": ["n1"]} and out["cpu_cap_known"] is True
+    assert (out["procs_per_node"], out["procs_per_node_requested"]) == (16, 32)
+    assert out["fanout_limits"]["procs_per_node"] == {"asked": 32, "limit": 32, "kind": "batch"}
+    # 이름이 뒤집혀도(모름 노드가 이름순 앞) 상한이 지정을 담는 노드를 먼저 고른다
+    out = resolve_fanout(BATCH32, {"primary": ["a-unknown", "z-big"]}, priority="mid", allow_batch_limit=True,
+                         requested_procs_per_node=32, node_cpu_caps={"a-unknown": None, "z-big": 64})
+    assert out["candidates"] == {"primary": ["z-big"]} and out["procs_per_node"] == 32
+
+
+def test_above_default_ranks_short_nodes_by_what_they_would_actually_give():
+    # 2026-12-15 재검토: 못 담는 노드끼리는 기대 노드당 프로세스(아는 상한 | 모르면 접힐 기본값) 큰 순 -- 이름·예약 순이 아니다.
+    # (a) 모름 vs 1코어: 지정 32 가 1코어 노드로 가서 지정하지 않은 배치(모름 노드 · 8)보다 덜 받는 역전이 없다
+    for names in (["a-small", "b-unknown"], ["z-small", "b-unknown"]):
+        out = resolve_fanout(BATCH32, {"primary": names}, priority="mid", allow_batch_limit=True,
+                             requested_procs_per_node=32, node_cpu_caps={names[0]: 1, "b-unknown": None})
+        assert out["candidates"] == {"primary": ["b-unknown"]}
+        assert (out["procs_per_node"], out["fanout_limits"]["procs_per_node"]["kind"]) == (8, "cpu_unknown")
+    # (b) nsync 양면이 같은 두 노드: 1코어 노드를 양면에 골라 1//2 = 0 → node_cpu_insufficient 로 거부되지 않는다
+    out = resolve_fanout({**BATCH32, "tool": "nsync"},
+                         {"source": ["a-small", "b-unknown"], "destination": ["a-small", "b-unknown"]},
+                         priority="mid", allow_batch_limit=True, requested_procs_per_node=32,
+                         node_cpu_caps={"a-small": 1, "b-unknown": None})
+    assert out["candidates"] == {"source": ["b-unknown"], "destination": ["b-unknown"]}
+    assert out["procs_per_node"] == 8
+    # (c) 상한 16 노드에 예약이 있거나 이름순이 뒤여도 모름 노드(→ 8)보다 먼저
+    out = resolve_fanout(BATCH32, {"primary": ["a-unknown", "z-16"]}, priority="mid", allow_batch_limit=True,
+                         requested_procs_per_node=32, node_cpu_caps={"a-unknown": None, "z-16": 16},
+                         node_load={"z-16": 1})
+    assert out["candidates"] == {"primary": ["z-16"]}
+    assert (out["procs_per_node"], out["cpu_cap_known"]) == (16, True)
+    # 기대값이 같으면(상한 = 기본값 8 vs 모름 → 8) 상한을 아는 쪽
+    out = resolve_fanout(BATCH32, {"primary": ["a-unknown", "z-8"]}, priority="mid", allow_batch_limit=True,
+                         requested_procs_per_node=32, node_cpu_caps={"a-unknown": None, "z-8": 8})
+    assert out["candidates"] == {"primary": ["z-8"]} and out["cpu_cap_known"] is True
+    # 못 담는 아는 노드끼리는 큰 상한 먼저(이름순 앞의 작은 상한이 아니라)
+    out = resolve_fanout(BATCH32, {"primary": ["a-12", "z-30"]}, priority="mid", allow_batch_limit=True,
+                         requested_procs_per_node=32, node_cpu_caps={"a-12": 12, "z-30": 30})
+    assert out["candidates"] == {"primary": ["z-30"]} and out["procs_per_node"] == 30
+
+
+def test_above_default_on_unknown_nodes_folds_to_the_default():
+    # 후보가 모름뿐 → 기본값(8)으로 접는다(kind cpu_unknown) -- 집합은 다시 고르지 않는다
+    out = resolve_fanout(BATCH32, {"primary": ["n2"]}, priority="mid", allow_batch_limit=True,
+                         requested_procs_per_node=32, node_cpu_caps={"n2": None})
+    assert out["candidates"] == {"primary": ["n2"]} and out["cpu_cap_known"] is False
+    assert (out["procs_per_node"], out["procs_per_node_requested"], out["process_count"]) == (8, 8, 8)
+    assert out["fanout_limits"]["procs_per_node"] == {"asked": 32, "limit": 8, "kind": "cpu_unknown"}
+    # 고른 노드 중 하나만 몰라도 접는다 -- 그 뒤 아는 노드의 상한 클램프는 그대로
+    two = {**BATCH32, "max_nodes": 2}
+    out = resolve_fanout(two, {"primary": ["n1", "n2"]}, priority="mid", allow_batch_limit=True,
+                         requested_procs_per_node=32, node_cpu_caps={"n1": 4, "n2": None})
+    assert out["candidates"] == {"primary": ["n1", "n2"]}
+    assert (out["procs_per_node"], out["procs_per_node_requested"]) == (4, 8)
+    assert out["fanout_limits"]["procs_per_node"]["kind"] == "cpu_unknown"
+
+
+def test_at_or_below_default_keeps_the_fail_open_order():
+    # per_node ≤ 기본값이면 지금과 같다 -- 모름은 담음 쪽(예전 키), 접기 없음
+    out = resolve_fanout(BATCH32, {"primary": ["a-infra", "z-new"]}, priority="mid", allow_batch_limit=True,
+                         requested_procs_per_node=8, node_cpu_caps={"a-infra": 3, "z-new": None})
+    assert out["candidates"] == {"primary": ["z-new"]}
+    assert (out["procs_per_node"], out["cpu_cap_known"]) == (8, False)
+    assert out["fanout_limits"]["procs_per_node"]["kind"] == "batch"
+
+
+def test_nsync_folds_when_either_side_is_unknown():
+    out = resolve_fanout({**BATCH32, "tool": "nsync"}, {"source": ["s1"], "destination": ["d1"]}, priority="mid",
+                         allow_batch_limit=True, requested_procs_per_node=32,
+                         node_cpu_caps={"s1": 64, "d1": None})
+    assert (out["procs_per_node"], out["process_count"]) == (8, 16)
+    assert out["fanout_limits"]["procs_per_node"]["kind"] == "cpu_unknown"
+
+
 def test_dms_node_load_counts_procs_per_node_on_every_candidate():
     pools = [
         {"candidates": {"primary": ["n1", "n2"]}, "process_count": 4, "procs_per_node": 2},
@@ -607,6 +691,21 @@ def test_stepper_reclamps_a_job_planned_before_the_cap_and_writes_it_back(db):
     specs = adapter.submitted_specs()
     assert [s.phase for s in specs] == ["preflight", "execution"] and specs[1].process_count == 2
     assert len(_events(repos, rid, "procs_clamped_to_node_cpu")) == 1
+
+
+def test_stepper_reclamp_keeps_the_planner_fanout_limits(db):
+    # 2026-12-15: 재클램프는 {**wp} 로 다시 쓴다 -- 정책 단계의 기록(fanout_limits)은 계획 때 그대로 남아야 화면이 「지정 32 →
+    # 정책 상한 16 → 노드 CPU 상한 1」 연쇄를 그린다.
+    limits = {"policy": "scan", "procs_per_node": {"asked": 32, "limit": 16, "kind": "batch"},
+              "nodes": {"asked": 2, "limit": 4, "kind": "batch", "per_side": False}}
+    repos = Repositories(db)
+    rid, jid = _planned_scan(repos, process_count=32,
+                             extra_wp={"procs_per_node": 16, "procs_per_node_requested": 16, "fanout_limits": limits})
+    _ingest(repos, {"n1": 1800, "n2": 1800})
+    JobStepper(repos, StubExecutionAdapter(), settings=_SSettings()).run_once()
+    wp = repos.data_jobs.get_job(jid)["worker_pool"]
+    assert (wp["procs_per_node"], wp["procs_per_node_requested"], wp["process_count"]) == (1, 16, 2)
+    assert wp["fanout_limits"] == limits
 
 
 def test_stepper_never_raises_processes(db):

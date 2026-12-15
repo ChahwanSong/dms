@@ -613,6 +613,45 @@ def test_failure_evidence_is_declared_in_the_create_table_block():
     assert re.search(r"^\s*failure_evidence\s+TEXT\s*,\s*$", sql, re.M)
 
 
+def test_migrate_adds_batch_limit_columns_to_existing_policies(db):
+    # 2026-12-15 정책 배치 지정 상한: policies 는 처음부터 있던 표라 기배포 DB 는 CREATE 를 다시 안 탄다 -- _ensure_columns 를
+    # 빼먹으면 라이브에서만 두 칸이 없어 정책 PUT(쓰기가 두 칸을 쓴다)이 500 이다. 기존 행은 NULL(= 기본값과 같음, 종전
+    # 동작). 백필하지 않는다. 시드는 이미 있는 행을 덮지 않는다(운영자 값 보존).
+    db.execute("DROP TABLE policies")
+    db.execute("""CREATE TABLE policies (tool TEXT PRIMARY KEY, max_nodes INTEGER NOT NULL,
+        procs_per_node INTEGER NOT NULL, queue TEXT NOT NULL DEFAULT 'dms-data',
+        default_priority TEXT NOT NULL DEFAULT 'mid', max_priority TEXT NOT NULL DEFAULT 'high',
+        preview_timeout_seconds INTEGER, execution_timeout_seconds INTEGER NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL)""")
+    db.execute("""INSERT INTO policies (tool, max_nodes, procs_per_node, execution_timeout_seconds, updated_at, updated_by)
+                  VALUES ('dsync', 2, 16, 86400, '2026-12-01T00:00:00Z', 'ops')""")
+    from dms.migrations import _column_exists, migrate
+    migrate(db)
+    for col in ("override_max_nodes", "override_max_procs_per_node"):
+        assert _column_exists(db, "policies", col)
+        if db.dialect == "sqlite":
+            assert _declared_type(db, "policies", col) == "INTEGER"
+    row = db.query_one("SELECT * FROM policies WHERE tool = 'dsync'")
+    assert (row["max_nodes"], row["procs_per_node"], row["updated_by"]) == (2, 16, "ops")
+    assert (row["override_max_nodes"], row["override_max_procs_per_node"]) == (None, None)
+    # 시드가 채운 다른 도구 행도 두 칸은 NULL 이다
+    assert db.query_one("SELECT override_max_nodes, override_max_procs_per_node FROM policies WHERE tool = 'scan'") == {
+        "override_max_nodes": None, "override_max_procs_per_node": None}
+
+
+def test_batch_limit_columns_are_declared_in_the_create_table_block():
+    # 신규 DB 에선 CREATE 누락도 _ensure_columns 가 흡수한다 -- CREATE 쪽은 소스로 고정한다(diag_logs 와 같은 방식).
+    import inspect
+    import re
+    from dms import migrations
+    src = inspect.getsource(migrations._apply_migrations)
+    block = re.search(r'CREATE TABLE IF NOT EXISTS policies \(.*?"""', src, re.S)
+    assert block is not None
+    sql = re.sub(r"--[^\n]*", "", block.group(0))
+    assert re.search(r"^\s*override_max_nodes\s+INTEGER\s*,\s*$", sql, re.M)
+    assert re.search(r"^\s*override_max_procs_per_node\s+INTEGER\s*\)", sql, re.M)
+
+
 def test_all_tables_is_nineteen_tables_not_columns():
     # len(ALL_TABLES) 는 **테이블** 수 계약이다(슬라이스 25 가 20 으로 박제,
     # 슬라이스 27 의 runs 제거로 19). 늘든 줄든 명시 결정 없이는 여기가 먼저
@@ -880,6 +919,11 @@ _V1_COLUMNS = {
     # 2026-09-30 에 이중 경로로 태어났다 -- ensure 목록에 있다).
     "storages": {"storage_name", "mount_path", "managed_root", "backend_type", "enabled",
                  "status", "status_detail", "created_at", "updated_at", "updated_by"},
+    # 2026-12-15 편입(정책 배치 지정 상한 override_max_nodes·override_max_procs_per_node 추가 때): v1 policies 는 첫 스키마
+    # 커밋(134e1138)의 CREATE 와 같은 모양이다 -- 그 뒤 칸이 늘지 않았다. 편입 전에는 이 등식이 policies 를 보지 않아, CREATE
+    # 에만 칸을 넣고 _ensure_columns 를 빠뜨려도 신규 DB 시험은 전부 초록이었다(기배포 DB 만 정책 PUT 500).
+    "policies": {"tool", "max_nodes", "procs_per_node", "queue", "default_priority", "max_priority",
+                 "preview_timeout_seconds", "execution_timeout_seconds", "enabled", "updated_at", "updated_by"},
 }
 
 
@@ -893,7 +937,7 @@ def test_every_post_v1_column_rides_both_migration_paths(tmp_path):
     db = Database.connect(f"sqlite:///{tmp_path}/t.db")
     migrate(db)
     pairs = _ensure_pairs()
-    assert len(pairs) == 61      # 추출 자기 검증 -- 0 매치면 등식이 공허해진다(프록시 3 + 호스트 네트워크 1 + CA 1 + storages.user_enabled 1 + portal_subtitle 1 + batches.preview_round 1 + batches.auto_confirm_by 1 + accounts.root_granted 1 + data_jobs.pods_gc_at 1 + storages.kind 1 + requests.target_label 1 + storages.default_uid·default_gid 2 + builds.pods_gc_at 1 + data_jobs.artifacts_expired_at·request_purges.kind 2 + k8s_clusters.check_requested_at 1 + accounts.session_epoch 1 + batch_schedules.pruned_at·pruned_total 2 + request_purges.purge_group 1 + control_state.artifact_base_check_node 1 + data_jobs.skip_preview_grant·batches.skip_preview_by 2 + batch_items.failure_evidence 1 + releases.redeploy 1)
+    assert len(pairs) == 63      # 추출 자기 검증 -- 0 매치면 등식이 공허해진다(프록시 3 + 호스트 네트워크 1 + CA 1 + storages.user_enabled 1 + portal_subtitle 1 + batches.preview_round 1 + batches.auto_confirm_by 1 + accounts.root_granted 1 + data_jobs.pods_gc_at 1 + storages.kind 1 + requests.target_label 1 + storages.default_uid·default_gid 2 + builds.pods_gc_at 1 + data_jobs.artifacts_expired_at·request_purges.kind 2 + k8s_clusters.check_requested_at 1 + accounts.session_epoch 1 + batch_schedules.pruned_at·pruned_total 2 + request_purges.purge_group 1 + control_state.artifact_base_check_node 1 + data_jobs.skip_preview_grant·batches.skip_preview_by 2 + batch_items.failure_evidence 1 + releases.redeploy 1 + policies.override_max_nodes·override_max_procs_per_node 2)
     for table, v1 in _V1_COLUMNS.items():
         cols = {r["name"] for r in db.query(f"PRAGMA table_info({table})")}
         ensured = {c for t, c, _ in pairs if t == table}
@@ -910,7 +954,7 @@ def test_ensure_columns_types_match_create_declarations(tmp_path):
     pairs = _ensure_pairs()
     # 추출 자기 검증을 이 테스트에도 둔다 -- 위 등식 테스트가 지워지거나 홀로
     # 실행될 때 정규식이 0 매치면 아래 루프가 공허하게 통과하기 때문이다.
-    assert len(pairs) == 61      # + releases.redeploy(2026-12-12)
+    assert len(pairs) == 63      # + releases.redeploy(2026-12-12) + policies 배치 지정 상한 둘(2026-12-15)
     for table, column, coltype in pairs:
         assert _declared_type(db, table, column) == coltype, (table, column)
 

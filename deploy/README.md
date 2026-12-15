@@ -120,7 +120,7 @@
 | 워커(매시간) | pg_dump | 100m / 256Mi | 1 / 1Gi |
 | DMS 노드마다(taint 없는 마스터 포함) | dms-agent | 25m / 64Mi | 250m / 256Mi |
 | 빌드 노드 | 포탈 빌드 파드 | 250m / 128Mi(임시 저장소 10Gi) | 1000m / 2Gi(12Gi) — 2026-11-23 1Gi → 2Gi(프런트 빌드 Node 힙 1024MB 고정, §8 3c) |
-| 워커 | 데이터 잡 | 노드당 `procs_per_node` 코어 + launcher 100m | — |
+| 워커 | 데이터 잡 | 노드당 프로세스 수만큼 코어(정책 기본값 `procs_per_node` — 배치가 지정하면 배치 지정 상한 `override_max_procs_per_node` 까지, §6-4) + launcher 100m | — |
 
 - 셋이 한 마스터에 몰리면 그 마스터의 DMS requests 는 약 1.3 CPU / 4.9Gi 다. 여기에 etcd·apiserver·CNI 몫이 더해진다. 입구 Traefik(클러스터
   것 — RKE2 는 모든 노드의 DaemonSet)의 몫은 이 표에 없다 — 사이트의 Traefik 설정을 본다.
@@ -2101,7 +2101,8 @@ dms-api·dms-controller 에는 initContainer `migrate` 가 있다(`deploy/k8s/40
       모른다. 특히 같은 태그 재배포·배치 일시중단(2026-12-12)이 처음 들어가는 릴리스: 둘 다 `Applied` 가 된 **뒤에야** 같은 태그 재배포(§9-3)를 쓴다(그 첫
       릴리스는 옛 api 가 내므로 새 태그로 하고, digest 로 고정되지 않는다). 「일시중단」도 dms-controller 까지 `Applied` 된 뒤에 쓴다 — 그 전에 누른 배치는
       「일시중단 중」에 머물고(재시작은 409 `batch_pausing`, 취소는 된다) 새 컨트롤러가 뜨면 이어서 「일시중단됨」이 된다. 설치 호스트의 체크아웃도 같은 커밋이어야 한다 — 옛 `render.sh`·`install.sh` 는 고정된
-      이미지의 태그를 읽지 못하고 S11 이 고정을 푼다(4-2 1).
+      이미지의 태그를 읽지 못하고 S11 이 고정을 푼다(4-2 1). 정책 배치 지정 상한(2026-12-15)이 처음 들어가는 릴리스도 둘 다 `Applied` 된 뒤에 상한을 정한다 —
+      옛 api 는 저장할 때 상한을 지우고, 옛 controller 는 상한을 보지 않는다(§6-4 「배치 지정 상한 — 롤아웃·롤백」).
 - [ ] 점검 창을 사용자에게 알렸다.
 
 ## 5. 롤백·복구
@@ -2139,7 +2140,8 @@ dms-api·dms-controller 에는 initContainer `migrate` 가 있다(`deploy/k8s/40
 - **스키마는 되돌아가지 않는다.** 새 이미지의 initContainer `migrate` 가 이미 스키마를 바꿨다. 옛 이미지가 새 스키마에서 도는지는 변경마다 다르다 —
   일반 보장은 없다(**미검증**). 그 커밋의 CHANGELOG 항목을 먼저 본다(예: §12 「정리 대기 중 이미지 롤백 금지」, §12 「롤백 노트(2026-11-19 백그라운드
   배치 삭제)」 — 묘비 `Deleting` 은 옛 컨트롤러가 끝내지 못한다, §12 「롤백 노트(2026-12-12 배치 일시중단·같은 태그 재배포)」 — 일시중단된 배치를 먼저 비우고 이미지
-  태그를 지우지 않는다, §12b — api 와 controller 둘 다 새 이미지여야 한다). 옛 이미지가 새 스키마에서 못 돌면 업그레이드 직전 덤프로 DB 를 되돌린다(5-3 — 그 뒤의 쓰기는 잃는다).
+  태그를 지우지 않는다, §12b — api 와 controller 둘 다 새 이미지여야 한다, §6-4 「배치 지정 상한 — 롤아웃·롤백」 — ≤ d64 로 내린 동안 정책을 저장하면
+  배치 지정 상한이 지워진다). 옛 이미지가 새 스키마에서 못 돌면 업그레이드 직전 덤프로 DB 를 되돌린다(5-3 — 그 뒤의 쓰기는 잃는다).
   - 예: 배치 스케줄러(2026-11-16, 커밋 a5cc398f — 테이블 `batch_schedules`·`batch_schedule_runs`, 새 설정 키 없음)가 없는 옛 이미지로 내리면 회차만
     멈추고 행은 남는다. 다시 올리면 유예를 넘긴 슬롯은 missed 로 한 번 기록하고 다음 슬롯부터 돈다. 그사이 옛 api 로 지운 배치의 스케줄은
     `batch_not_found` 로 자동 일시정지되고, 작업 → 배치 스케줄러에서 세션 관리자가 지운다(코드 읽기 — **미검증**).
@@ -2382,30 +2384,63 @@ GET 한 값에서 바꿀 칸만 고쳐 전 필드를 보낸다(빠진 칸은 NUL
 
 | 칸 | 뜻 |
 |---|---|
-| `max_nodes` | 잡 하나가 쓰는 노드 수 상한 |
-| `procs_per_node` | 노드당 프로세스 = 워커가 **요청하는 CPU 코어 수**(1..1024). 노드 CPU 상한 = floor((allocatable − launcher 100m − `DMS_NODE_CPU_RESERVE_MILLICORES`(기본 500m)) / 1000) 보다 크면 그 상한으로 줄어들고, 한 코어도 못 담는 노드는 후보에서 빠진다(다 빠지면 `node_cpu_insufficient`). 의도대로 돌리려면 상한 이하로 둔다(예: 테스트베드 워커 allocatable 1800m → 상한 1) |
+| `max_nodes` | **기본값** — 잡 하나가 쓰는 노드 수 상한(단건 작업과 노드 수를 비운 배치). 후보 노드가 적으면 더 적게 쓴다. nsync 는 소스·목적지 각각 |
+| `procs_per_node` | **기본값** — 노드당 프로세스 = 워커가 **요청하는 CPU 코어 수**(1..1024, 단건 작업과 노드당 프로세스를 비운 배치). 노드 CPU 상한 = floor((allocatable − launcher 100m − `DMS_NODE_CPU_RESERVE_MILLICORES`(기본 500m)) / 1000) 보다 크면 그 상한으로 줄어들고, 한 코어도 못 담는 노드는 후보에서 빠진다(다 빠지면 `node_cpu_insufficient`). 의도대로 돌리려면 상한 이하로 둔다(예: 테스트베드 워커 allocatable 1800m → 상한 1) |
+| `override_max_nodes`·`override_max_procs_per_node` | **배치 지정 상한**(2026-12-15 — 포탈 정책 창의 「배치 지정 상한」 칸, 비우면 NULL = 기본값과 같음). 배치가 노드 수·노드당 프로세스를 **지정**했을 때 그 값이 올라갈 수 있는 끝이다: 적용 = min(지정, max(기본값, 상한)). 노드당 프로세스는 그 뒤 노드 CPU 상한으로 더 줄어들 수 있고, 고른 노드 중 하나라도 상한을 모르면(`cpu_cap_known: false`) 기본값보다 올리지 않는다. 단건 작업에는 쓰이지 않는다(지정할 칸이 없다). 범위는 노드 1..2147483647 · 프로세스 1..1024, 기본값보다 작으면 422 `policy_override_below_default`, 기본값과 같으면 NULL 로 저장한다. 줄어든 단계(예: 「프로세스: 지정 32 → 정책 상한 16 → 노드 CPU 상한 8」)는 작업·배치 항목의 실행 도구 줄 아래와 진단 이벤트 `fanout_clamped_to_policy` 에 보인다 |
 | `queue` | `dms-data`(DMS 가 만드는 Volcano Queue). 저장할 때 앞뒤 공백을 지우고, k8s 이름 규칙(DNS-1123 subdomain, 253자 이하) 밖이면 422 `invalid_policy` |
 | `default_priority`·`max_priority` | `low`·`mid`·`high`. 우선순위를 생략한 sync 는 **dsync 정책의 `default_priority`** 를 쓴다(제출 때는 도구가 정해지지 않았다 — `domain.resolve_priority`). nsync 행의 `default_priority` 는 읽히지 않고 nsync 에는 `max_priority`(상한)만 걸린다(포탈은 그 칸을 잠그고 「dsync 따름」으로 보인다) |
 | `execution_timeout_seconds`·`preview_timeout_seconds` | 실행·미리보기 시한(초, 1 이상 2147483647 이하 — policies 의 int4). scan 은 미리보기가 없어 scan 행의 `preview_timeout_seconds` 는 쓰이지 않는다(사전 점검·실행 전 재점검은 정책과 무관한 고정 10분 — `stepper.PREFLIGHT_DEADLINE_SECONDS`) |
 | `enabled` | 끄면 그 도구의 잡이 계획되지 않는다 |
 
 정책 4개는 **migrate 가 이미 시드한다**(`migrations` 의 정책 시드 — 행이 없을 때만 넣고 고친 값은 덮지 않는다): `scan`·`rm` max_nodes 4,
-`dsync`·`nsync` 8, 넷 다 `procs_per_node` 8 · 큐 `dms-data` · `mid`/`high` · 미리보기 12시간(43200) · 실행 24시간(86400) · 켜짐. 보통 고칠 것은
-**`procs_per_node` 하나**다(위 노드 CPU 상한 이하로). `execution_timeout_seconds` 를 줄이면 큰 sync 가 중간에 죽고 rm 은 부분 삭제로 남는다.
+`dsync`·`nsync` 8, 넷 다 `procs_per_node` 8 · 큐 `dms-data` · `mid`/`high` · 미리보기 12시간(43200) · 실행 24시간(86400) · 켜짐. 배치 지정 상한 두
+칸은 시드하지 않는다(NULL = 기본값과 같음 — 업그레이드한 사이트의 기존 행도 NULL 로 시작해 동작이 그대로다). 보통 고칠 것은
+**`procs_per_node` 하나**다(위 노드 CPU 상한 이하로). 배치에서 기본값보다 크게 돌려야 할 때만 배치 지정 상한을 정한다(아래 「배치 지정 상한 — 롤아웃·롤백」을
+먼저 본다). `execution_timeout_seconds` 를 줄이면 큰 sync 가 중간에 죽고 rm 은 부분 삭제로 남는다.
 
-PUT 은 **전체 치환**이다(`repositories.control.upsert_policy` — 행을 지우고 다시 넣는다). 보내지 않은 칸은 기본값이 되고, 특히
-`preview_timeout_seconds` 를 빼면 None(미리보기 시한 없음)이 된다(`routes_policies.PolicyBody`). 그래서 포탈 관리 → 정책에서 고치거나, API 로는
-GET 으로 받은 행에서 바꿀 칸만 고쳐 그대로 PUT 한다:
+**큐 용량**: 배치 지정 상한 노드 × 노드당 프로세스만큼의 코어(+ launcher 100m — nsync 는 노드 한도가 면당이고 gang 하나가 양면을 다 쥐어
+2 × 노드 × 프로세스)를 그 정책의 `queue` 가 받을 수 있어야 한다 — 넘으면 그 배치 잡은 큐에
+들어가지 못하고 기다린다(데이터 잡에는 Pending 상한이 없다). base Queue `dms-data`(`deploy/k8s/05-volcano-queue-priorityclass.yaml`)에는 capability 가
+없어 클러스터 총량이 한도지만, 사이트가 그 큐에 capability 를 주거나 다른 큐에 guarantee 를 주면 그 값과 맞춘다.
+
+PUT 은 **전체 치환**이다(`repositories.control.upsert_policy` — 있는 행의 모든 칸을 다시 쓴다). 보내지 않은 칸은 기본값이 되고, 특히
+`preview_timeout_seconds` 를 빼면 None(미리보기 시한 없음)이 된다(`routes_policies.PolicyBody`). **예외는 배치 지정 상한 두 칸**(2026-12-15)이다 —
+칸마다 따로: 키가 없으면 **지금 값 유지**, 명시 `null` 이면 비움(NULL = 기본값과 같음), 값이면 그 값(롤링 배포 중 옛 포탈 탭의 저장이 상한을 지우지 않게 — 병합은
+잠근 행 위에서 한다). 저장 규칙(새 기본값 기준):
+
+- 보낸 상한 < 기본값 → 422 `policy_override_below_default`. 보낸 상한 = 기본값 → NULL 로 저장(같은 뜻).
+- 보내지 않아 유지된 상한이 새 기본값 이하가 되면(기본값을 올린 저장) → NULL 로 저장한다(422 가 아니다 — 감사 행에 전·후가 남는다).
+- 저장할 상한이 지금 실효 상한(옛 행의 max(기본값, 상한), 행이 없었으면 새 기본값)보다 크면 — **올리기는 세션 관리자만**이다. 공유 토큰이면 403
+  `admin_session_required`(§10-4). 이 게이트는 **배치 지정 상한 칸만** 본다 — 배치 실행 설정은 특권 3중 게이트인데, 모든 노드 에이전트가 가진 토큰이
+  정책 화면에서 「배치만」 키우는 손잡이를 새로 쥐지 못하게. 낮추기·비우기·기본값 변경은 지금처럼 토큰도 된다 — 그리고 실효 상한이 max(기본값, 상한)이라
+  **토큰이 기본값을 올리면 배치가 받을 수 있는 값도 함께 오른다**(모든 잡에 보이게 걸리는 기존 능력 — 이 변경 전에도 같았다. 기본값을 올렸다가 내리며
+  상한 칸을 남기는 두 번의 PUT 도 실효 상한을 넘지 않으니 통과한다). 그러니 완전한 경계가 아니다 — 기본값 올리기까지 세션 전용으로 막을지는 BACKLOG.
+
+그래서 포탈 관리 → 정책에서 고치거나, API 로는 GET 으로 받은 행에서 바꿀 칸만 고쳐 그대로 PUT 한다:
 
 ```sh
 TOOL=dsync                                          # scan · dsync · nsync · rm 중 하나씩
 curl --noproxy '*' -sf "$API/api/admin/policies/$TOOL" -H @"$AUTH" > policy.json
 python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); p["procs_per_node"]=int(sys.argv[2]); json.dump(p,open(sys.argv[1],"w"))' policy.json <노드 CPU 상한 이하>
 curl --noproxy '*' -sf -X PUT "$API/api/admin/policies/$TOOL" -H @"$AUTH" -H 'content-type: application/json' -d @policy.json
-# 성공: 응답 JSON 의 procs_per_node 가 바뀌고 preview_timeout_seconds·execution_timeout_seconds 는 그대로다
+# 성공: 응답 JSON 의 procs_per_node 가 바뀌고 preview_timeout_seconds·execution_timeout_seconds·override_* 는 그대로다
+# GET 이 준 override_* 도 그대로 실려 가므로(명시값) procs_per_node 를 override_max_procs_per_node 보다 크게 올리면 422
+# policy_override_below_default — 같은 파일에서 그 칸을 null 로 두거나 더 큰 값으로(더 큰 값 = 올리기 → 세션 관리자, 포탈에서) 함께 고친다
 ```
 
 > 예(테스트베드): 워커 2 vCPU 라 `procs_per_node` 1 — 값과 이유는 `deploy/testbed/README.md` §5-2.
+
+**배치 지정 상한 — 롤아웃·롤백**(2026-12-15, 코드 읽기 — **미검증**):
+
+- **롤아웃 순서**: dms-api 와 dms-controller 가 **둘 다** 이 버전으로 `Applied` 된 뒤에 상한을 정한다(§4-5). 옛 api 는 모르는 키를 버리고 행을
+  다시 써서(DELETE+INSERT) 두 칸을 NULL 로 만든다 — 새 포탈은 저장 응답에 두 키가 없거나 보낸 값(정규화 뒤)과 다르면 창을 닫지 않고 「서버가 아직
+  배치 지정 상한을 모르는 버전입니다(배포 중) — 잠시 뒤 다시 저장하세요」를 보인다. 옛 controller(planner)는 상한을 보지 않으므로 그 사이 계획된 배치
+  자식은 기본값으로 굳는다(stepper 는 줄이기만 한다) — 그 항목은 롤아웃 뒤 배치를 취소하고 다시 실행해야 바뀐다(끝난 배치는 전체 재실행).
+- **적용 시점**: 바뀐 값은 이후 계획되는 작업부터다. 진행 중 배치의 아직 시작하지 않은 항목도 받고(자식을 만들 때 계획된다), 이미 계획된 항목(미리보기
+  확인 대기 포함)은 그대로다 — 그 항목까지 바꾸려면 배치를 취소하고 다시 실행한다.
+- **≤ d64 로 롤백**: 옛 이미지는 두 칸을 쓰지 않는다(기본값이 곧 상한 — 예전 동작, 기본값보다 큰 지정은 다시 조용히 잘린다). 되돌린 동안 그 도구의
+  정책을 **한 번이라도 저장하면** 두 칸이 NULL 로 지워진다(옛 upsert 가 두 칸을 모른다 — 지워지기 전 값은 그 저장의 감사 행 before 에 남는다). 다시 올린
+  뒤 정책 화면에서 다시 정한다. 칸 자체는 남고 옛 이미지에 무해하다.
 
 - **사용자 sync 허용 스토리지 쌍**은 dms-k8s 에서 실효가 없다. 일반 사용자는 PV 주소만 낼 수 있고 양쪽이 PV 면 쌍 검사가 면제되며
   (`k8s_access.pair_gate_exempt`), 관리자 역할은 쌍 검사를 받지 않는다(`routes_requests.submit`). 비워 둔다.
@@ -3036,7 +3071,7 @@ dms-k8s 는 **k8s 신원 모드 전용**이다. 동작의 근거는 `docs/ARCHIT
 | 되는 것(`require_admin`) | 안 되는 것 |
 |---|---|
 | 관리 조회 전반(`GET /api/admin/...` — 계정·메일 설정·k8s 연동·릴리스 대상·작업 정리 상태 등) | 계정 변경 — 403 `accounts_session_required`(생성·역할·비활성화·삭제·root 부여·관리자 비밀번호 재설정·인증 잠금 해제) |
-| 스토리지 등록·수정·삭제, 정책, 허용 쌍 | 빌드·릴리스·컨트롤 상태·아티팩트 경로 변경·레지스트리 이미지 삭제·작업(요청) 삭제·배치 기록 삭제·배치 스케줄 삭제 — 403 `admin_session_required`(`auth.require_session_admin`) |
+| 스토리지 등록·수정·삭제, 정책(기본값 변경, 배치 지정 상한 낮추기·비우기), 허용 쌍 | 빌드·릴리스·컨트롤 상태·아티팩트 경로 변경·레지스트리 이미지 삭제·작업(요청) 삭제·배치 기록 삭제·배치 스케줄 삭제·정책 배치 지정 상한 올리기(저장할 상한 > 지금 실효 상한, 2026-12-15 — §6-4, 그 상한은 특권 배치의 실효 자원이다) — 403 `admin_session_required`(`auth.require_session_admin`, 상한 올리기는 `routes_policies`) |
 | 노드 배치 제외(`PUT /api/admin/nodes/{name}/exclusion`), 포탈 부제 | 메일 설정 저장·연결 확인·테스트 메일 — 403 `mail_settings_session_required` |
 | k8s 연동 「지금 동기화」·보조 연결 확인 | k8s 연동 변경(호출 노드·클러스터·토큰·StorageClass 매핑) — `require_session_admin` |
 | 배치 CSV 해석·템플릿, 배치 스케줄 끄기(`:disable`) | 잡 제출 — 403 `privileged_not_authorized`. 배치 생성·배치 스케줄 무장(생성·수정·켜기) — 특권 세션만 |
@@ -3671,6 +3706,7 @@ kubectl --context <ctx> get pv | grep dms-pgdata                        # Releas
 | 413 `request_too_large`(포탈 「요청 본문이 서버 상한(기본 20 MiB)을 넘습니다 — …」) | 요청 본문 > `DMS_MAX_REQUEST_BODY_BYTES`(기본 20MiB) — 클러스터 안 에이전트 요청에도 걸린다. 사용자 요청이면 배치를 나눠 제출, 에이전트 요청(api 로그의 413)이면 키를 올린다 | §2g-2·§3-4 (b) |
 | 잡이 오래 Pending(미리보기·실행 vcjob 이 시작하지 않음) | 포탈 운영 → 대시보드 「큐 현황」: 큐 `dms-data` 배지(Closed = Volcano 쪽에서 닫혔다 — 클러스터 운영자)와 「지금 대기 중」의 PodGroup 사유(`queue_reader`). 클러스터에서: `kubectl --context <ctx> get queue dms-data -o jsonpath='{.status.state}'`(Open 이어야 한다), `kubectl --context <ctx> -n dms get vcjob,podgroup \| grep <job id 앞 12자>` → `kubectl --context <ctx> -n dms describe vcjob <이름>`(이벤트의 Unschedulable 사유). 흔한 원인: 노드 CPU 상한(`procs_per_node`), 다른 잡이 코어를 차지함, 후보 노드 cordon·배치 제외, Volcano 스케줄러 장애. **DMS 의 시한(미리보기·실행·점검 600초)은 파드가 노드에 붙은 뒤부터 센다**(`execution_manifests._apply_task_deadlines`, `stepper.PREFLIGHT_DEADLINE_SECONDS`) — 노드 CPU 상한이 제출 크기보다 작다고 알려진 경우만 `node_cpu_insufficient` 로 끝내고(`stepper._raise_if_cpu_short`), 그 밖의 이유로 끝내 배치되지 않는 잡은 스스로 끝나지 않는다 — 원인을 풀거나 요청 상세에서 취소한다 | §6-4·§14-3 |
 | `node_cpu_insufficient` | 정책의 `procs_per_node` 를 노드 CPU 상한 이하로 | §6-4 |
+| 배치에서 지정한 노드 수·노드당 프로세스보다 작게 돈다(설정을 바꿨는데 적용되지 않는 것 같다) | 그 항목·작업의 실행 도구 줄 아래 줄어든 단계(「지정 → 정책 상한·정책 기본값 → 노드 CPU 상한」, 노드는 「쓸 수 있는 노드」)와 진단 이벤트 `fanout_clamped_to_policy`·`procs_clamped_to_node_cpu`. 정책 상한이면 정책의 배치 지정 상한을(세션 관리자), 「노드 CPU 상한 모름」이면 에이전트의 노드 CPU 보고를 본다. 이미 계획된 항목은 바뀐 정책을 받지 않는다 — 취소 뒤 다시 실행 | §6-4 |
 | 잡이 Pending 인 채 `updated_at` 이 생성 시각 그대로(제출 0)·Running 이 많을 때 완료가 늦게 잡힌다 | stepper claim 순환(2026-12-07) 뒤에는 스윕 상한(⌈N/10⌉×5s) 안에 풀린다. 넘으면 이벤트 `stepper_rotation_failed`(DB 쓰기)·`claim_row_unreadable`(깨진 잡 행)과 컨트롤러 로그 `stepper: tick …s claimed=… saturated=…` | §12f |
 | `no_ready_sync_candidate` | 에이전트 보고가 오래됐거나 그 스토리지 마운트가 없다. 재부팅 직후면 1~2분 뒤 | 14-3 |
 | 노드 화면에 옛 이름(호스트 이름 변경·클러스터에서 뺀 노드)이 「리포트 지연」으로 영원히 남음 | 노드 화면의 행은 보고가 올 때만 바뀐다 — 「기록 삭제」(세션 관리자, 409 `node_fresh`·`node_in_use:<근거>`) 또는 자동 정리(`DMS_AGENT_NODE_FORGET_SECONDS`, 기본 꺼짐) | §14-3 |

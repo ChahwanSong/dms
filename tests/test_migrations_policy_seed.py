@@ -24,6 +24,9 @@ def test_seeds_four_default_policies(db):
         assert row["max_priority"] == "high"
         assert row["enabled"] == 1
         assert row["updated_by"] == "migration-seed"
+        # 배치 지정 상한(2026-12-15)은 시드가 쓰지 않는다 -- NULL = 기본값과 같음(종전 동작)
+        assert row["override_max_nodes"] is None
+        assert row["override_max_procs_per_node"] is None
 
 
 def test_seed_is_idempotent_and_never_overwrites(db):
@@ -33,3 +36,11 @@ def test_seed_is_idempotent_and_never_overwrites(db):
     assert row["max_nodes"] == 99
     assert row["updated_by"] == "ops"
     assert len(db.query("SELECT * FROM policies")) == 4
+
+
+def test_seed_never_overwrites_an_operator_batch_limit(db):
+    # 재배포 migrate 가 운영자가 정한 배치 지정 상한을 지우지 않는다(행이 있으면 시드 INSERT 자체가 없다).
+    db.execute("UPDATE policies SET override_max_nodes = 16, override_max_procs_per_node = 32 WHERE tool = 'dsync'")
+    migrate(db)
+    row = db.query_one("SELECT override_max_nodes, override_max_procs_per_node FROM policies WHERE tool = 'dsync'")
+    assert row == {"override_max_nodes": 16, "override_max_procs_per_node": 32}

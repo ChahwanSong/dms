@@ -89,12 +89,12 @@ def _apply_migrations(db: Database) -> None:
             failed_count INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            -- 슬라이스 32 배치 실행 제어: NULL = 미지정(정책 기본) — null≠0.
+            -- 슬라이스 32 배치 실행 제어: NULL = 미지정(정책 기본값) — null≠0.
             -- orchestrator 가 batch 행을 읽어 자식 request 에 전달한다.
             priority TEXT,
             node_count INTEGER,
             -- 노드당 프로세스 수 override: node_count 와 같은 규칙의 미러 —
-            -- NULL = 미지정(정책 procs_per_node), planner 가 min(정책, 요청) 캡.
+            -- NULL = 미지정(정책 기본값), planner 가 정책 배치 지정 상한으로 캡.
             procs_per_node INTEGER,
             -- 배치 특권 실행: 단건 제출의 owner_username 경로 이식. NULL = 비특권
             -- 현행(자식 payload 에 키 자체가 실리지 않는다 — null≠0).
@@ -388,7 +388,12 @@ def _apply_migrations(db: Database) -> None:
             execution_timeout_seconds INTEGER NOT NULL,
             enabled INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL,
-            updated_by TEXT NOT NULL)""",
+            updated_by TEXT NOT NULL,
+            -- 배치 지정 상한(2026-12-15): 배치가 노드·프로세스를 지정했을 때 올라갈 수 있는 끝.
+            -- NULL = 기본값과 같음(시드는 칸을 쓰지 않는다), 실효값은 placement.batch_limit.
+            -- max_nodes·procs_per_node 는 정책 기본값(단건과 비운 배치)이다.
+            override_max_nodes INTEGER,
+            override_max_procs_per_node INTEGER)""",
         """CREATE TABLE IF NOT EXISTS identity_denylist (
             subject_type TEXT NOT NULL,
             subject TEXT NOT NULL,
@@ -1109,6 +1114,11 @@ def _ensure_columns(db):
         # 배치 항목 실패 근거(2026-12-09) -- 이중 경로 규약. 기배포 행은 NULL = 근거를 남기지 않은 옛 항목(사유 요약이 예전처럼
         # result_summary 로 읽는다 -- batch_reasons 「항목 근거」). 백필하지 않는다(5만 항목 배치의 잡 summary 를 migrate 가 읽지 않게).
         ("batch_items", "failure_evidence", "TEXT"),
+        # 정책 배치 지정 상한(2026-12-15) -- 이중 경로 규약(policies 는 처음부터 있던 표라 기배포 DB 는 CREATE 를 다시 안 탄다 --
+        # 빠지면 라이브에서만 정책 PUT 의 쓰기가 없는 칸을 참조해 500 이다). 기배포 행은 NULL = 기본값과 같음(종전 동작).
+        # 백필하지 않는다.
+        ("policies", "override_max_nodes", "INTEGER"),
+        ("policies", "override_max_procs_per_node", "INTEGER"),
     ):
         if not _column_exists(db, table, column):
             db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")

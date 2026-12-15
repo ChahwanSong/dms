@@ -30,12 +30,11 @@ import type { DirectDestOwner, PvOwnerRule } from "../../lib/syncOwnership";
 // (사본이면 미러가 발산한다).
 import { BUFSIZE_HELP, CHMOD_RE, chownFieldError, DIRECT_HELP, directBufsizeError, OPEN_NOATIME_HELP, PRIV_ROOT_HEAD, PRIV_ROOT_SYNC,
          PRIV_ROOT_SYNC_DIRECT_BOTH, PRIV_ROOT_SYNC_PV, PRIV_ROOT_SYNC_PV_ROOT, QUIET_HELP, SCAN_INT_FIELDS, SYNC_INT_FIELDS,
-         SYNC_MAX_ERRORS_NOTE, SYNC_OPTION_HELP, policyCaptionAlert, priorityCapText, priorityClampNote, scanIntFieldError,
-         syncIntFieldError, HELP_SUMMARY, OPERATION_LABEL, SYNC_DSYNC_SPECIAL_FILE_NOTE }
+         SYNC_MAX_ERRORS_NOTE, SYNC_OPTION_HELP, fanoutPolicyText, policyCaptionAlert, priorityCapText, priorityClampNote,
+         scanIntFieldError, syncIntFieldError, HELP_SUMMARY, OPERATION_LABEL, SYNC_DSYNC_SPECIAL_FILE_NOTE }
   from "./optionRules";
 // 정책 기본값 캡션(슬라이스 37: 배치 생성과 같은 표시 배선 — 백엔드 무변경).
 import { usePolicies } from "../policies/usePolicies";
-import type { Policy } from "../../lib/types";
 import { NODE_CPU_CAP_NOTE } from "../../lib/jobTool";
 // dms-k8s(설계 §7, 2026-10-25): PV 주소 고르기. 2026-10-26 LDAP 정리로 이 라인은 k8s 신원 모드 전용이다 -- 옛 ldap 모드
 // 화면(스토리지 직접 고르기·실행 신원·root 체크박스·sync 허용 쌍 필터)은 지웠다.
@@ -337,25 +336,11 @@ export function SubmitJob() {
   // --- 정책 기본값 캡션(슬라이스 37: BatchCreate 미러 — 표시 배선만) ---
   // 정책은 관리자 전용 API -- 사용자에겐 캡션·우선순위가 없으니 조회하지 않는다(요약은 "(정책 기본)").
   const policiesQ = usePolicies(isAdmin);
-  const fmtPolicy = (p: Policy | undefined) => p === undefined ? "미조회"
-    : `최대 ${p.max_nodes}노드 · 노드당 ${p.procs_per_node}프로세스${
-        p.enabled === 1 ? "" : " · 비활성(잡 배치 거부)"}`;
   const byTool = policiesQ.data === undefined
     ? undefined : new Map(policiesQ.data.map((p) => [p.tool, p]));
-  const policyCaption = (() => {
-    if (policiesQ.isLoading) return "정책 조회 중…";
-    if (byTool === undefined) return "정책 미조회 — 정책 목록을 불러오지 못했습니다";
-    if (f.operation === "sync") {
-      const dsync = byTool.get("dsync"); const nsync = byTool.get("nsync");
-      if (dsync === undefined && nsync === undefined)
-        return "정책 미조회 — dsync/nsync 정책 행이 없습니다";
-      return `정책 기본(dsync): ${fmtPolicy(dsync)} — 공존 노드가 없으면 `
-        + `nsync 정책(${fmtPolicy(nsync)})이 적용됩니다`;
-    }
-    const p = byTool.get(f.operation);   // scan→"scan", rm→"rm"(TOOL_TO_POLICY 미러)
-    return p === undefined ? `정책 미조회 — ${f.operation} 정책 행이 없습니다`
-      : `정책 기본: ${fmtPolicy(p)}`;
-  })();
+  // 문장은 배치 생성과 같은 함수(optionRules.fanoutPolicyText -- 예전 fmtPolicy 사본 둘이 갈라지던 자리). 단건은 노드·프로세스를
+  // 지정할 수 없어(요청 바디에 칸이 없다) 정책 기본값만 말하고 배치 지정 상한은 싣지 않는다(batch: false, 2026-12-15).
+  const policyCaption = fanoutPolicyText(byTool, f.operation, { batch: false, loading: policiesQ.isLoading });
   // 캡션이 거부 경고(조회 실패·비활성·행 부재)를 담으면 「자세히」에 접지 않고 펼친 채 둔다(optionRules.policyCaptionAlert).
   const policyAlert = policyCaptionAlert(byTool, f.operation, policiesQ.isLoading);
   // 우선순위 "" = (정책 기본): resolve_priority 미러 — sync 는 dsync 정책 대표.

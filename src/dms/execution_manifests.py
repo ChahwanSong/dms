@@ -493,7 +493,8 @@ def _worker_affinity(spec, task_name, nodes):
     병합한다.
 
     required 로 거는 근거(설계 §2.4): resolve_fanout 이 node_count =
-    min(len(candidates), max_nodes)(placement.py)라 레플리카가 후보 노드 수를 절대
+    min(len(candidates), 한도)(placement.py -- 한도는 정책 기본값 또는, 배치 자식이
+    지정했을 때 min(지정, 배치 지정 상한), 2026-12-15)라 레플리카가 후보 노드 수를 절대
     넘지 않는다 -- 산개 불가로 인한 영구 Pending 이 구조적으로 없다. 이것이 없으면
     max_nodes 가 노드가 아니라 레플리카만 제한해 MPI 팬아웃이 한 노드로 붕괴할 수
     있다(원본 설계 §181 위반). 셀렉터를 같은 job 의 같은 task 로 좁히는 이유:

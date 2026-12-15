@@ -199,7 +199,8 @@ test("c-F 배치 자식 계획 전: 배지 없음 + 배치 문구 + 노드 지�
     .toBe("배치 항목 — 배치를 만든 관리자에게 root 자격이 있으면 root(특권)로 실행되고, 없으면 계획 단계에서 거부됩니다");
   expect(cell(region, "실행 신원").textContent).toBe("mason (요청자 본인) · uid/gid 는 계획 단계에서 정해집니다");
   // 계획 전이라 도구(dsync/nsync)를 모른다 -- nsync 면 면당 상한이라는 사실을 조건문으로
-  expect(cell(region, "노드 지정").textContent).toBe("노드 4(nsync 로 돌면 출발·목적지 각각) · 노드당 프로세스 8 — 정책 상한까지만 적용");
+  expect(cell(region, "노드 지정").textContent)
+    .toBe("노드 4(nsync 로 돌면 소스·목적지 각각) · 노드당 프로세스 8 — 정책 상한·노드 CPU 상한 안에서 적용");
 });
 
 test("c-H 배치 자식 강등(token 배치): 실행 신원 권한 + 배치·토큰 보조 줄", async () => {
@@ -223,6 +224,22 @@ test("c 배치 자식 root(테스트베드 표본: identity 에 보조 그룹 �
   expect(within(cell(region, "실행 권한")).getByText("배치 항목 — 배치를 만든 관리자의 root 자격이 적용됐습니다.")).toBeInTheDocument();
   expect(cell(region, "실행 도구").textContent).toBe("dsync · 5 노드 · 프로세스 10개(노드당 2)");
   expect(within(region).queryByText("보조 그룹(gid)")).toBeNull();
+});
+
+test("c 배치 자식: 실행 도구 머리 아래 줄어든 단계(지정 → 정책 → 노드 CPU 상한)를 break-keep 줄로(2026-12-15)", async () => {
+  serve({ ...REQ, requester_id: "mason", batch_id: "b77",
+          payload: { ...PAYLOAD_A, owner_username: undefined, node_count: 1, procs_per_node: 32 } },
+    [{ ...JOB, worker_pool: { tool: "dsync", node_count: 1, process_count: 8, procs_per_node: 8, procs_per_node_requested: 16,
+      fanout_limits: { policy: "dsync", procs_per_node: { asked: 32, limit: 16, kind: "batch" },
+                       nodes: { asked: 1, limit: 8, kind: "batch", per_side: false } },
+      identity: { gid: 0, groups: [], privileged: true, uid: 0, username: "mason" } } }]);
+  renderAt();
+  const region = await specRegion();
+  expect(cell(region, "노드 지정").textContent).toBe("노드 1 · 노드당 프로세스 32 — 정책 상한·노드 CPU 상한 안에서 적용");
+  const tool = cell(region, "실행 도구");
+  expect(tool.textContent).toBe("dsync · 1 노드 × 8 프로세스 · 프로세스 8개프로세스: 지정 32 → 정책 상한 16 → 노드 CPU 상한 8");
+  const line = within(tool).getByText("프로세스: 지정 32 → 정책 상한 16 → 노드 CPU 상한 8");
+  expect(line).toHaveClass("block", "break-keep");
 });
 
 test("d 잡 1개: 도구 라벨·보조 그룹은 잡 카드에 없고, 아티팩트 줄은 「상태 전이」 버튼과 같은 줄 컨테이너에", async () => {

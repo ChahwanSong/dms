@@ -154,7 +154,7 @@ test("전체 실패(403 admin_session_required)는 창 안에 보이고, 닫았�
   let dlg = await open();
   await userEvent.click(within(dlg).getByLabelText(ACK));
   await userEvent.click(within(dlg).getByRole("button", { name: "1개 영구 삭제" }));
-  expect(await within(dlg).findByRole("alert")).toHaveTextContent(/작업 삭제는 포탈에 로그인한 관리자만/);
+  expect(await within(dlg).findByRole("alert")).toHaveTextContent(/작업 삭제.*포탈에 로그인한 관리자만/);
   expect(screen.getByRole("dialog")).toBeInTheDocument();   // 실패면 창이 남는다
   expect(onDeleted).not.toHaveBeenCalled();
   await userEvent.click(within(dlg).getByRole("button", { name: "닫기" }));

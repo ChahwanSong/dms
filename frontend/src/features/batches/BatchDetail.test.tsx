@@ -21,6 +21,8 @@ import { REASON_MESSAGES } from "../../lib/api";
 const server = setupServer(
   http.get("/api/user/storages", () => HttpResponse.json([])),
   http.get("/api/user/requests/:rid/jobs", () => HttpResponse.json([])),
+  // 실행 설정(BatchSettings)·실행 설정 변경 창이 정책 배치 지정 상한을 읽는다(2026-12-15) -- 기본은 빈 목록(숫자 경고 없음).
+  http.get("/api/admin/policies", () => HttpResponse.json([])),
   parseCsvHandler());
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
 const batch = (over: any = {}) => ({ batch_id:"b1", operation:"sync", status:"PreviewReady",
@@ -818,6 +820,20 @@ test("펼침 전에는 잡 조회가 없다(lazy) — 펼치면 도구 행이 �
   expect(screen.getByText("dscan · 3 노드")).toBeInTheDocument();
 });
 
+test("항목 도구 행: 머리 아래 줄어든 단계(지정 → 정책 → 노드 CPU 상한)를 줄마다(2026-12-15)", async () => {
+  server.use(http.get("/api/user/requests/r1/jobs", () => HttpResponse.json([jobRow({ tool: "dscan",
+    worker_pool: { node_count: 1, process_count: 8, procs_per_node: 8, procs_per_node_requested: 8,
+                   fanout_limits: { policy: "scan", procs_per_node: { asked: 32, limit: 8, kind: "cpu_unknown" },
+                                    nodes: { asked: null, limit: 4, kind: "default", per_side: false } } } })])));
+  renderDetailed();
+  await userEvent.click(await screen.findByRole("button", { name: "항목 0 상세" }));
+  const head = await screen.findByText("dscan · 1 노드 × 8 프로세스");
+  const line = screen.getByText("프로세스: 지정 32 → 정책 기본값 8(노드 CPU 상한 모름)");
+  expect(line.tagName).toBe("SPAN");
+  expect(line).toHaveClass("block", "break-keep");
+  expect(head.closest("dd")).toContainElement(line);
+});
+
 test("nsync 항목은 양면 노드 수까지 — 요청 상세와 같은 문구", async () => {
   server.use(http.get("/api/user/requests/r1/jobs", () => HttpResponse.json([
     jobRow({ operation: "sync", tool: "nsync",
@@ -1482,14 +1498,16 @@ test("실행 설정: 지정값 표시 + 옵션 키=값 요약 + 실행 신원", 
   expect(dd("실행 신원")).toBe("alice");
 });
 
-test("실행 설정: 미지정(null)은 '정책 기본' — 0·빈값으로 뭉개지 않는다(null≠0)", async () => {
+test("실행 설정: 미지정(null)은 '정책 기본값' — 0·빈값으로 뭉개지 않는다(null≠0)", async () => {
   renderBatch({ operation: "scan", status: "Completed", priority: null,
     node_count: null, procs_per_node: null, options: {},
     items: [{ seq: 0, payload: { storage: "s1", target: "a" }, status: "Succeeded",
       request_id: "r1", reason_code: null }] });
   await screen.findByText("실행 설정");
-  // priority/node_count/procs_per_node 세 항목 모두 "정책 기본"
-  expect(screen.getAllByText("정책 기본")).toHaveLength(3);
+  // priority/node_count/procs_per_node 세 항목 모두 "정책 기본값"(2026-12-15 -- 같은 dl 안 일관)
+  expect(screen.getAllByText("정책 기본값")).toHaveLength(3);
+  // 각주: 노드·프로세스는 계획 때 정책 상한·노드 CPU 상한 안에서 적용된다는 것까지
+  expect(screen.getByText(/노드·프로세스는 계획 때 정책 상한과 노드 CPU 상한 안에서 적용되고/)).toBeInTheDocument();
   expect((screen.getByText("옵션").nextElementSibling as HTMLElement).textContent)
     .toBe("없음");
   // 실행 신원은 있을 때만 — 없으면 행 자체가 없다
@@ -2023,11 +2041,11 @@ test("실행 설정 변경: 노드 칸의 숫자 아닌 글자는 오류(빈칸 
   const q = within(await screen.findByRole("dialog", { name: "실행 설정 변경" }));
   await userEvent.clear(q.getByLabelText("노드 수"));
   await userEvent.type(q.getByLabelText("노드 수"), "8e");
-  expect(q.getByText("노드 수는 1..64 범위의 정수여야 합니다")).toBeInTheDocument();
+  expect(q.getByText("노드 수는 1..1024 범위의 정수여야 합니다")).toBeInTheDocument();
   expect(q.getByRole("button", { name: "저장" })).toBeDisabled();
 });
 
-test("실행 설정 변경: 저장된 64 초과 노드 수(API 생성)는 그대로 두면 다른 설정 저장을 막지 않는다", async () => {
+test("실행 설정 변경: 저장된 노드 수는 그대로 두면 다른 설정 저장을 막지 않는다 · 새 값은 1..1024(서버 위생 상한)", async () => {
   let sent: any = null;
   server.use(http.patch("/api/admin/batches/b1/execution", async ({ request }) => {
     sent = await request.json(); return HttpResponse.json(batch());
@@ -2041,12 +2059,78 @@ test("실행 설정 변경: 저장된 64 초과 노드 수(API 생성)는 그대
   await waitFor(() => expect(sent).not.toBeNull());
   expect(sent.node_count).toBe(100);
   expect(sent.procs_per_node).toBe(128);
-  // 새로 64 를 넘기면 화면 상한(생성 폼과 같은 1..64)
+  // 새로 1024 를 넘기면 화면 상한(생성 폼과 같은 1..1024 -- 2026-12-15, 예전 1..64 는 배치 지정 상한에 닿지 못했다)
   await userEvent.click(await screen.findByRole("button", { name: "실행 설정 변경" }));
   const q2 = within(await screen.findByRole("dialog", { name: "실행 설정 변경" }));
   await userEvent.clear(q2.getByLabelText("노드 수"));
-  await userEvent.type(q2.getByLabelText("노드 수"), "99");
+  await userEvent.type(q2.getByLabelText("노드 수"), "1025");
   expect(q2.getByRole("button", { name: "저장" })).toBeDisabled();
+  await userEvent.clear(q2.getByLabelText("노드 수"));
+  await userEvent.type(q2.getByLabelText("노드 수"), "99");
+  expect(q2.getByRole("button", { name: "저장" })).toBeEnabled();
+});
+
+// ---- 정책 기본값·배치 지정 상한(2026-12-15): 지정값이 지금 정책 상한을 넘으면 실행 설정·변경 창이 그 사실을 말한다 ----
+
+const POLICY_ROWS = [
+  { tool: "scan", max_nodes: 4, procs_per_node: 8, queue: "dms-data", default_priority: "mid", max_priority: "high",
+    preview_timeout_seconds: null, execution_timeout_seconds: 3600, enabled: 1, updated_at: "", updated_by: "admin",
+    override_max_nodes: null, override_max_procs_per_node: 16 },
+  { tool: "dsync", max_nodes: 8, procs_per_node: 8, queue: "dms-data", default_priority: "mid", max_priority: "high",
+    preview_timeout_seconds: null, execution_timeout_seconds: 3600, enabled: 1, updated_at: "", updated_by: "admin",
+    override_max_nodes: null, override_max_procs_per_node: 16 },
+  { tool: "nsync", max_nodes: 8, procs_per_node: 8, queue: "dms-data", default_priority: "mid", max_priority: "high",
+    preview_timeout_seconds: null, execution_timeout_seconds: 3600, enabled: 1, updated_at: "", updated_by: "admin" },
+];
+
+test("실행 설정: 저장값이 지금 정책 상한을 넘으면 값 아래 한 줄(값 칸은 저장값 그대로) -- sync 는 넘는 도구만", async () => {
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json(POLICY_ROWS)));
+  renderBatch({ operation: "sync", status: "Completed", priority: null, node_count: 2, procs_per_node: 32, options: {} });
+  await screen.findByText("실행 설정");
+  const procs = screen.getByText("노드당 프로세스").nextElementSibling as HTMLElement;
+  expect(await within(procs).findByText("지금 정책으로는 dsync 로 돌면 16, nsync 로 돌면 8 까지만 적용됩니다(정책 상한)"))
+    .toHaveClass("text-xs", "break-keep");
+  expect(within(procs).getByText("32")).toBeInTheDocument();     // 값은 저장값(실제 값처럼 보이는 「→ 16」을 만들지 않는다)
+  // 노드 2 는 어느 상한도 넘지 않아 줄이 없다
+  expect((screen.getByText("노드 수").nextElementSibling as HTMLElement).textContent).toBe("2");
+});
+
+test("실행 설정: 정책을 못 읽으면 줄이 없다(모르면 말하지 않는다)", async () => {
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json({ detail: "boom" }, { status: 500 })));
+  renderBatch({ operation: "scan", status: "Completed", priority: null, node_count: 99, procs_per_node: 32, options: {} });
+  await screen.findByText("실행 설정");
+  await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+  expect(screen.queryByText(/^지금 정책으로는/)).toBeNull();
+});
+
+test("실행 설정 변경: 늘 참인 폴백 문장 · 정책을 읽으면 칸 아래 숫자 경고 · 「정책보다 줄이기만」 문장 없음", async () => {
+  let policyCalls = 0;
+  server.use(http.get("/api/admin/policies", () => { policyCalls += 1; return HttpResponse.json(POLICY_ROWS); }));
+  renderExec({ ...scanExec, node_count: null });
+  await userEvent.click(await screen.findByRole("button", { name: "실행 설정 변경" }));
+  const q = within(await screen.findByRole("dialog", { name: "실행 설정 변경" }));
+  expect(q.getByText("비우면 정책 기본값, 지정한 값은 정책의 배치 지정 상한까지만 적용됩니다 — 노드당 프로세스는 계획 때 "
+    + "노드 CPU 상한으로 더 줄어들 수 있습니다.")).toBeInTheDocument();
+  expect(q.queryByText(/줄이기만/)).toBeNull();
+  expect(q.getByRole("option", { name: "정책 기본값" })).toBeInTheDocument();
+  expect(q.getByLabelText("노드 수")).toHaveAttribute("placeholder", "비우면 정책 기본값");
+  await userEvent.type(q.getByLabelText("노드당 프로세스 수"), "32");
+  expect(await q.findByText("32 는 정책 상한 16 까지만 적용됩니다")).toHaveClass("text-muted");
+  await userEvent.type(q.getByLabelText("노드 수"), "5");
+  expect(q.getByText("5 는 정책 상한 4 까지만 적용됩니다")).toBeInTheDocument();
+  expect(q.getByRole("button", { name: "저장" })).toBeEnabled();          // 경고는 게이트가 아니다
+  expect(policyCalls).toBeGreaterThan(0);
+});
+
+test("실행 설정 변경: 정책 조회 실패면 숫자 경고 없이 폴백 문장만", async () => {
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json({ detail: "boom" }, { status: 500 })));
+  renderExec(scanExec);
+  await userEvent.click(await screen.findByRole("button", { name: "실행 설정 변경" }));
+  const q = within(await screen.findByRole("dialog", { name: "실행 설정 변경" }));
+  await userEvent.type(q.getByLabelText("노드당 프로세스 수"), "32");
+  await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+  expect(q.queryByText(/까지만 적용됩니다$/)).toBeNull();
+  expect(q.getByText(/정책의 배치 지정 상한까지만 적용됩니다/)).toBeInTheDocument();
 });
 
 test("실행 설정 변경: 이름 chown(옛 배치)·빈 동시 실행 상한은 즉답 오류로 저장 잠김, 숫자로 고치면 풀린다", async () => {

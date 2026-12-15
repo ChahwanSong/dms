@@ -10,13 +10,12 @@ import type { ScanRow, SyncRow } from "../../lib/csv";
 import { BatchStorageCards } from "./BatchStoragePicker";
 import { useUserStorages } from "../storages/useUserStorages";
 import { usePolicies } from "../policies/usePolicies";
-import type { Policy } from "../../lib/types";
 import { NODE_CPU_CAP_NOTE } from "../../lib/jobTool";
 import { field } from "../jobs/formFields";
 import {
-  BUFSIZE_HELP, CHMOD_RE, chownFieldError, DIRECT_HELP, directBufsizeError, HELP_SUMMARY, OPEN_NOATIME_HELP, OPERATION_LABEL_BATCH,
-  QUIET_HELP, SCAN_INT_FIELDS, SYNC_DSYNC_SPECIAL_FILE_NOTE, SYNC_INT_FIELDS, SYNC_MAX_ERRORS_NOTE, SYNC_OPTION_HELP, intFieldError,
-  policyCaptionAlert, priorityCapText, scanIntFieldError, syncIntFieldError,
+  BATCH_FANOUT_MAX, BUFSIZE_HELP, CHMOD_RE, chownFieldError, DIRECT_HELP, directBufsizeError, fanoutClampNote, fanoutPolicyText,
+  HELP_SUMMARY, OPEN_NOATIME_HELP, OPERATION_LABEL_BATCH, QUIET_HELP, SCAN_INT_FIELDS, SYNC_DSYNC_SPECIAL_FILE_NOTE, SYNC_INT_FIELDS,
+  SYNC_MAX_ERRORS_NOTE, SYNC_OPTION_HELP, intFieldError, policyCaptionAlert, priorityCapText, scanIntFieldError, syncIntFieldError,
 } from "../jobs/optionRules";
 import { Button } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
@@ -106,7 +105,7 @@ const initial = {
   bufsize: SYNC_INT_FIELDS.bufsize.prefill,
   chmod: "", chown: "",
   // 실행 제어: priority "" = "(정책 기본)" = 바디에서 생략(null≠0).
-  // nodeCount/procsPerNode "" = 생략 = 정책값. mc 상한 64 는 서버 위생 상한의 미러.
+  // nodeCount/procsPerNode "" = 생략 = 정책 기본값(지정하면 정책 배치 지정 상한까지 -- 2026-12-15). mc 상한 64 는 서버 위생 상한의 미러.
   // mc 도 문자열 상태다: number 상태 + Number(e.target.value) 는 지우면 0 이
   // 그려지고 이어 친 숫자가 "08"로 남는다(type=number 숫자 동등 비교) — 정책
   // 다이얼로그에서 잡은 결함과 같은 유형. 변환은 제출 시점 한 곳.
@@ -134,7 +133,7 @@ export function BatchCreate() {
   // 연산을 바꿨으면 그 결과는 버린다(모양이 다른 행을 표에 넣지 않게) — 마지막 연산은 ref 로 본다.
   const parse = useParseBatchCsv();
   const storagesQ = useUserStorages();
-  const policiesQ = usePolicies();          // 정책 기본값 캡션(표시 전용 배선)
+  const policiesQ = usePolicies();          // 정책 기본값·배치 지정 상한 캡션 + 상한 초과 경고(표시 전용 배선)
   // 폼 값은 단일 useState(SubmitJob 관례). 연산을 바꿔도 행·CSV 상태는 초기화하지 않는다(현행).
   const [f, setF] = useState(initial);
   const opRef = useRef(f.op);
@@ -215,10 +214,11 @@ export function BatchCreate() {
     ? "chmod 형식이 올바르지 않습니다 (예: D770,F660)" : null;
   const chownError = f.op === "sync" ? chownFieldError(f.chown) : null;
   const advancedError = batchFilesError ?? bufsizeError ?? chmodError ?? chownError;
-  // 1..64 는 서버 위생 상한(1024)의 보수적 부분집합 — 실제 캡은 정책 max_nodes.
-  const nodeCountError = intFieldError("노드 수", f.nodeCount, 1, 64);
-  // 노드당 프로세스 수도 같은 부분집합 — 실제 캡은 정책 procs_per_node(min).
-  const procsPerNodeError = intFieldError("노드당 프로세스 수", f.procsPerNode, 1, 64);
+  // 범위는 서버 위생 상한(domain._validate_batch_overrides 1..1024)의 미러다 -- 실제 한도는 정책 배치 지정 상한(placement:
+  // min(지정, max(기본값, 배치 지정 상한)))이 정하고 그 초과는 아래 경고(fanoutClampNote)가 말한다. 예전 1..64 는 「지정은 정책을
+  // 줄일 수만」 시절의 값이라 64 를 넘는 배치 지정 상한에 닿을 수 없었다(2026-12-15).
+  const nodeCountError = intFieldError("노드 수", f.nodeCount, 1, BATCH_FANOUT_MAX);
+  const procsPerNodeError = intFieldError("노드당 프로세스 수", f.procsPerNode, 1, BATCH_FANOUT_MAX);
   // 필수 필드라 빈 값도 오류다 — intFieldError(빈 값 = 미입력 허용)와 다르다.
   const mcError = f.mc.trim() === ""
     ? "동시 실행 상한은 1..64 범위의 정수여야 합니다"
@@ -251,34 +251,17 @@ export function BatchCreate() {
   });
   const blocked = gates.blocked;
 
-  // --- 정책 기본값 캡션(백엔드 무변경 — 표시 배선만) ---
-  // 도구→정책 키는 placement.py TOOL_TO_POLICY 의 미러: scan→"scan", rm→"rm", sync→공존
-  // 노드가 있으면 "dsync", 없으면 "nsync" 폴백. 어느 쪽이 걸릴지는 런타임(노드
-  // 상태)에야 갈리므로 sync 는 둘 다 실값으로 병기한다. 로딩·부재·비활성은
-  // "—" 로 뭉개지 않고 그대로 말한다 — null(모름)≠0≠실패. 비활성 문구의 근거:
-  // resolve_fanout 이 PlacementError("policy_disabled") 로 잡 배치를 거부한다.
-  const fmtPolicy = (p: Policy | undefined) => p === undefined ? "미조회"
-    : `최대 ${p.max_nodes}노드 · 노드당 ${p.procs_per_node}프로세스${
-        p.enabled === 1 ? "" : " · 비활성(잡 배치 거부)"}`;
-  // 도구→정책 행 인덱스 — 노드 수 캡션과 우선순위 라벨·상한 캡션이 공유한다
+  // --- 정책 기본값·배치 지정 상한 캡션(표시 배선) ---
+  // 문장은 optionRules.fanoutPolicyText 한 곳(단일 작업과 같은 함수 -- 예전 fmtPolicy 사본 둘이 갈라지던 자리). 배치는 정책마다
+  // 배치 지정 상한을 붙인다(batch: true). 도구→정책 행 인덱스 — 노드 수 캡션·상한 초과 경고와 우선순위 라벨·상한 캡션이 공유한다
   // (중복 조회 금지). undefined = 미조회(로딩·실패) — 거짓값 금지, null≠0.
   const byTool = policiesQ.data === undefined
     ? undefined : new Map(policiesQ.data.map((p) => [p.tool, p]));
-  const policyCaption = (() => {
-    if (policiesQ.isLoading) return "정책 조회 중…";
-    if (byTool === undefined) return "정책 미조회 — 정책 목록을 불러오지 못했습니다";
-    if (f.op !== "sync") {
-      const p = byTool.get(f.op);               // scan→"scan", rm→"rm" — 도구 하나라 실값 하나
-      return p === undefined ? `정책 미조회 — ${f.op} 정책 행이 없습니다`
-        : `정책 기본: ${fmtPolicy(p)}`;
-    }
-    const dsync = byTool.get("dsync");
-    const nsync = byTool.get("nsync");
-    if (dsync === undefined && nsync === undefined)
-      return "정책 미조회 — dsync/nsync 정책 행이 없습니다";
-    return `정책 기본(dsync): ${fmtPolicy(dsync)} — 공존 노드가 없으면 `
-      + `nsync 정책(${fmtPolicy(nsync)})이 적용됩니다`;
-  })();
+  const policyCaption = fanoutPolicyText(byTool, f.op, { batch: true, loading: policiesQ.isLoading });
+  // 지정한 노드 수·노드당 프로세스가 정책 상한을 넘으면 늘 보이는 경고(「자세히」 안이 아니다 -- 이번 사고는 32 를 넣고 8 로 도는
+  // 것을 아무 데서도 말하지 않아서 났다). 범위 오류가 있는 칸은 오류가 먼저 말한다(같은 칸에 두 문장을 겹치지 않는다).
+  const nodeCountClamp = nodeCountError === null ? fanoutClampNote(byTool, f.op, "node_count", f.nodeCount) : null;
+  const procsPerNodeClamp = procsPerNodeError === null ? fanoutClampNote(byTool, f.op, "procs_per_node", f.procsPerNode) : null;
   // 캡션이 거부 경고(조회 실패·비활성·행 부재)를 담으면 「자세히」에 접지 않고 펼친 채 둔다(optionRules.policyCaptionAlert).
   const policyAlert = policyCaptionAlert(byTool, f.op, policiesQ.isLoading);
 
@@ -940,21 +923,26 @@ export function BatchCreate() {
           라벨 길이가 달라도 입력 상자가 한 줄에 서도록 아래 정렬(items-end), 오류는 그 아래. */}
       <div className="space-y-1">
         <div className="grid gap-x-6 gap-y-3 sm:grid-cols-2 sm:items-end">
-          <label className="text-sm block">노드 수 (선택 · 1..64, 빈값 = 정책 기본)
-            {/* text + inputMode(위 batch_files 칸 주석 — 「8e」가 빈값(= 정책 기본)으로 조용히 실렸다) */}
+          <label className="text-sm block">노드 수 (선택)
+            {/* text + inputMode(위 batch_files 칸 주석 — 「8e」가 빈값(= 정책 기본값)으로 조용히 실렸다) */}
             <input aria-label="노드 수" inputMode="numeric" className={field} aria-invalid={nodeCountError !== null || undefined}
-                   placeholder="비우면 정책 기본"
+                   placeholder="비우면 정책 기본값"
                    value={f.nodeCount} onChange={on("nodeCount")} />
           </label>
-          {/* 요청은 정책을 줄일 수만 있다(planner min-캡) — 늘리려면 정책 수정 */}
-          <label className="text-sm block">노드당 프로세스 수 (선택 · 1..64, 빈값 = 정책 기본)
+          {/* 지정한 값은 정책 배치 지정 상한까지만 적용된다(planner -- min(지정, max(기본값, 배치 지정 상한)), 2026-12-15). 범위
+              (1..1024)는 오류 문구로만 말하고 라벨은 짧게 둔다(반폭 열에서 두 줄로 접히면 입력 상자가 어긋난다). */}
+          <label className="text-sm block">노드당 프로세스 (선택)
             <input aria-label="노드당 프로세스 수" inputMode="numeric" aria-invalid={procsPerNodeError !== null || undefined}
-                   className={field} placeholder="비우면 정책 기본"
+                   className={field} placeholder="비우면 정책 기본값"
                    value={f.procsPerNode} onChange={on("procsPerNode")} />
           </label>
         </div>
         {nodeCountError && <p className="text-bad text-sm">{nodeCountError}</p>}
         {procsPerNodeError && <p className="text-bad text-sm">{procsPerNodeError}</p>}
+        {/* 정책 상한 초과 경고 -- 오류와 같은 자리(그리드 뒤: 한 칸 아래에 넣으면 sm:items-end 정렬이 깨진다), 칸 이름을 붙여
+            muted 톤(오류·게이트가 아니다 -- 생성은 막지 않는다, 서버가 상한까지 적용한다). */}
+        {nodeCountClamp && <p className="text-muted text-sm break-keep">{`노드 수 ${nodeCountClamp}`}</p>}
+        {procsPerNodeClamp && <p className="text-muted text-sm break-keep">{`노드당 프로세스 ${procsPerNodeClamp}`}</p>}
         {/* 정책 실값 캡션 + 노드 CPU 상한(2026-10-16: 위 두 칸의 값은 노드가 담을 수 있는 만큼까지만 -- src/dms/node_cpu.py) + sync 의
             nsync 면당 문장 -- 요약 한 줄 뒤 자세히. 캡션이 거부 경고면 펼친 채 고정한다(policyAlert). */}
         <MoreText summary={HELP_SUMMARY.controlsPolicy} forceOpen={policyAlert}
@@ -1123,9 +1111,13 @@ export function BatchCreate() {
         <ReviewCard title="옵션·실행 제어" onEdit={() => wizard.go("controls")}>
           <SummaryList>
             <SummaryRow label="옵션"><OptionTokens options={body.options} /></SummaryRow>
-            <SummaryRow label="우선순위">{body.priority ?? "(정책 기본)"}</SummaryRow>
-            <SummaryRow label="노드 수">{body.node_count ?? "(정책 기본)"}</SummaryRow>
-            <SummaryRow label="노드당 프로세스">{body.procs_per_node ?? "(정책 기본)"}</SummaryRow>
+            {/* 노드·프로세스는 초과면 값 아래에 ④ 와 같은 경고(마지막 확인이 「32」만 되풀이하면 이번 사고의 착각 그대로다 --
+                2026-12-15). 미지정은 「(정책 기본값)」 -- 우선순위도 같은 말(같은 카드 안 일관). */}
+            <SummaryRow label="우선순위">{body.priority ?? "(정책 기본값)"}</SummaryRow>
+            <SummaryRow label="노드 수">{body.node_count ?? "(정책 기본값)"}
+              {nodeCountClamp && <span className="block text-xs text-muted break-keep">{nodeCountClamp}</span>}</SummaryRow>
+            <SummaryRow label="노드당 프로세스">{body.procs_per_node ?? "(정책 기본값)"}
+              {procsPerNodeClamp && <span className="block text-xs text-muted break-keep">{procsPerNodeClamp}</span>}</SummaryRow>
             {/* 실행 신원 행은 값이 있을 때만(빈값 = 생성자 본인) */}
             {body.owner_username && <SummaryRow label="실행 신원">{body.owner_username}</SummaryRow>}
             {/* 실행 확인 방식(sync·rm — scan 은 확인 단계가 없다). 바디에서 파생(화면 거짓말 금지). */}
@@ -1310,10 +1302,11 @@ const RUN_AS_HELP_RM = "배치는 관리자 이관·정리용이라 root 로 실
   + "않아, 실행 신원이 지울 수 없는 파일도 지웁니다.";
 const RUN_AS_HELP = "배치는 관리자 이관·정리용이라 root 로 실행됩니다 — 실행 신원은 기록용 이름이며 파일 권한 검사는 적용되지 "
   + "않고, sync 는 목적지(이미 있는 디렉토리 포함)의 소유자·권한을 소스와 같게 바꿉니다(chown·chmod 지정 시 그 값).";
-// nsync 면당 캡(placement.py:121-122): resolve_fanout 은 nsync(공존 노드 없음 폴백)에서 max_nodes·요청 node_count 를 출발·목적지
-// **각각**에 min-캡한다 — 입력값이 면당 상한이라 총 노드는 최대 2배. dsync 는 공존 노드 단일 집합(primary)이라 해당 없음. 정책 조회
-// 상태와 무관한 배치 메커니즘 사실이라 sync 에선 항상 싣는다.
-const NSYNC_PER_SIDE_NOTE = "nsync 폴백 시 입력한 노드 수는 출발·목적지 각각(면당)의 상한이라 총 노드는 최대 2배가 될 수 있습니다.";
+// nsync 면당 캡(placement.resolve_fanout): nsync(공존 노드 없음 폴백)에서 노드 한도(정책 기본값 또는 min(지정, 배치 지정 상한))를
+// 소스·목적지 **각각**에 건다 — 입력값이 면당 한도라 총 노드는 최대 2배. dsync 는 공존 노드 단일 집합(primary)이라 해당 없음. 정책
+// 조회 상태와 무관한 배치 메커니즘 사실이라 sync 에선 항상 싣는다. 면당 표기는 화면 공통 「소스·목적지 각각」(2026-12-15 통일 --
+// 요청 상세·정책 화면·도구 줄이 같은 말).
+const NSYNC_PER_SIDE_NOTE = "nsync 폴백 시 입력한 노드 수는 소스·목적지 각각의 한도라 총 노드는 최대 2배가 될 수 있습니다.";
 // 자동 실행 도움말(④). 켜면 무엇을 생략하는지를 그대로 말한다(실행은 root). 요약 — 전문은 바로 아래 AUTO_RUN_HELP(_RM) 의 첫 절.
 const AUTO_RUN_SUMMARY_RM = "켜면 미리보기가 끝나는 즉시 「배치 확인」 없이 삭제(root)됩니다.";
 const AUTO_RUN_SUMMARY = "켜면 미리보기가 끝나는 즉시 「배치 확인」 없이 실행(root)됩니다.";

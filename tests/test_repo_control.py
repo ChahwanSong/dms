@@ -21,6 +21,87 @@ def test_policy_upsert_and_get(db):
                            enabled=True, actor="admin")
 
 
+_P = dict(queue="dms-data", default_priority="mid", max_priority="high", preview_timeout_seconds=3600,
+          execution_timeout_seconds=86400, enabled=True, actor="admin")
+
+
+def test_policy_upsert_keeps_batch_limits_for_callers_that_do_not_know_them(db):
+    # 2026-12-15: 두 칸의 기본 인자는 _KEEP(저장값 유지) -- 두 칸을 모르는 기존 호출(시험 _seed_policy 들)이 저장된 배치 지정
+    # 상한을 조용히 지우지 않는다. 행이 없을 때 KEEP = NULL.
+    repo = ControlRepository(db)
+    db.execute("DELETE FROM policies WHERE tool = 'dsync'")
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, **_P)
+    row = repo.get_policy("dsync")
+    assert (row["override_max_nodes"], row["override_max_procs_per_node"]) == (None, None)
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_nodes=4, override_max_procs_per_node=32, **_P)
+    repo.upsert_policy("dsync", max_nodes=3, procs_per_node=8, **_P)
+    row = repo.get_policy("dsync")
+    assert (row["max_nodes"], row["override_max_nodes"], row["override_max_procs_per_node"]) == (3, 4, 32)
+    # 기본값을 유지한 상한 이상으로 올리면 그 칸은 NULL 로 접힌다(422 아님)
+    repo.upsert_policy("dsync", max_nodes=4, procs_per_node=32, **_P)
+    row = repo.get_policy("dsync")
+    assert (row["override_max_nodes"], row["override_max_procs_per_node"]) == (None, None)
+
+
+def test_policy_upsert_rejects_an_explicit_limit_below_the_default(db):
+    repo = ControlRepository(db)
+    with pytest.raises(DomainValidationError) as e:
+        repo.upsert_policy("dsync", max_nodes=4, procs_per_node=8, override_max_nodes=2, **_P)
+    assert e.value.reason_code == "policy_override_below_default"
+
+
+def test_policy_upsert_raise_gate(db):
+    from dms.repositories.control import PolicyRaiseForbidden
+    repo = ControlRepository(db)
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=16, **_P)
+    # allow_raise=False: 옛 실효 상한(16)보다 큰 값만 막는다 -- 새로 정하는 칸(노드: 옛 실효 = 기본 2)도
+    with pytest.raises(PolicyRaiseForbidden):
+        repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=17, allow_raise=False, **_P)
+    with pytest.raises(PolicyRaiseForbidden):
+        repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_nodes=3, allow_raise=False, **_P)
+    assert repo.get_policy("dsync")["override_max_procs_per_node"] == 16          # 롤백
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=16, allow_raise=False, **_P)
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=12, allow_raise=False, **_P)
+    assert repo.get_policy("dsync")["override_max_procs_per_node"] == 12
+    # 기본값을 옛 실효 상한 위로 올리는 것은 상한 올리기가 아니다(기본값 변경 -- 상한 칸은 NULL 로 접힌다)
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=32, allow_raise=False, **_P)
+    assert repo.get_policy("dsync")["override_max_procs_per_node"] is None
+
+
+def test_policy_upsert_locks_the_row_and_updates_it_in_place_on_postgres():
+    # 잠근 행 병합(2026-12-15): 키 부재 = 유지를 잠금 밖에서 병합하면 동시 PUT 둘이 서로의 상한을 지운다. PostgreSQL 에서
+    # FOR UPDATE 로 읽고, 있던 행은 지우지 않고 UPDATE 한다 -- DELETE 하면 기다리던 쪽이 「행 없음」을 읽어 잠금이 무의미하다.
+    # sqlite 시험 DB 로는 두 경로를 못 본다 -- 문장을 기록하는 가짜 DB 로 모양을 고정한다.
+    import contextlib
+
+    row = {"tool": "dsync", "max_nodes": 2, "procs_per_node": 8, "override_max_nodes": None,
+           "override_max_procs_per_node": 32}
+
+    class Rec:
+        dialect = "postgresql"
+
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, sql, params=None):
+            self.calls.append(sql)
+
+        def query_one(self, sql, params=None):
+            self.calls.append(sql)
+            return dict(row)
+
+        def transaction(self):
+            self.calls.append("BEGIN")
+            return contextlib.nullcontext()
+
+    rec = Rec()
+    ControlRepository(rec).upsert_policy("dsync", max_nodes=2, procs_per_node=8, **_P)
+    assert rec.calls[0] == "BEGIN"
+    assert "FROM policies" in rec.calls[1] and rec.calls[1].rstrip().endswith("FOR UPDATE")
+    writes = [c for c in rec.calls if "DELETE" in c or "INSERT INTO policies" in c or "UPDATE policies" in c]
+    assert len(writes) == 1 and "UPDATE policies SET" in writes[0]
+
+
 def test_denylist_matching(db):
     repo = ControlRepository(db)
     repo.deny("requester", "Mallory", reason="incident", actor="admin")

@@ -6,6 +6,7 @@ import { Button } from "../../components/ui/Button";
 import { ApiError } from "../../lib/api";
 import { kstStampOrDash } from "../../lib/datetime";
 import type { Policy } from "../../lib/types";
+import { policyBatchLimit } from "../../lib/fanoutLimits";
 
 export function humanSeconds(s: number | null): string {
   if (s === null) return "—";
@@ -65,21 +66,39 @@ function PolicyCard({ p }: { p: Policy }) {
         </div>
         <PolicyDialog policy={p} trigger={<Button variant="ghost">수정</Button>} />
       </header>
-      {/* 지표 다섯 칸(병렬·우선순위·큐·타임아웃 둘)은 한 격자(사용자 요청 2026-10-02: "한 줄에 다 들어갈 것 같은데
-          두 줄에 걸쳐 있다 -- 부족하면 자연스럽게 두 줄로"). auto-fit + 최소 폭 11rem: 넓으면 한 줄 다섯 칸,
+      {/* 지표 여섯 칸(노드·노드당 프로세스·우선순위·큐·타임아웃 둘 -- 2026-12-15 병렬 한 칸을 둘로)은 한 격자(사용자 요청 2026-10-02: "한 줄에 다 들어갈 것 같은데
+          두 줄에 걸쳐 있다 -- 부족하면 자연스럽게 두 줄로"). auto-fit + 최소 폭 11rem: 넓으면 한 줄에 다,
           좁아지면 칸 수가 줄며 줄바꿈된다(고정 3열+2열 두 격자였다). */}
       <div aria-label="정책 지표" className="mt-3 grid gap-2 grid-cols-[repeat(auto-fit,minmax(11rem,1fr))]">
-        {/* nsync 는 최대 노드가 **면당**(소스·목적지 각각) 상한이다(placement.resolve_fanout) --
-            합계는 2배. dsync·scan·rm 은 한 노드 집합이라 1배. */}
-        {p.tool === "nsync" ? (
-          <Metric label="병렬 실행(소스·목적지 각각)"
-                  value={`${p.max_nodes}노드 × ${p.procs_per_node}프로세스`}
-                  sub={`양쪽 합계 최대 ${2 * p.max_nodes}노드 · ${2 * p.max_nodes * p.procs_per_node}개 프로세스`} />
-        ) : (
-          <Metric label="병렬 실행"
-                  value={`${p.max_nodes}노드 × ${p.procs_per_node}프로세스`}
-                  sub={`최대 ${p.max_nodes * p.procs_per_node}개 프로세스`} />
-        )}
+        {/* 노드·노드당 프로세스는 「기본 / 배치 지정 상한」 두 지표(2026-12-15 사용자 결정 「정책을 기본값·상한 둘로」 -- 옆의
+            「우선순위(기본 / 최대)」 모양). 상한이 기본값과 같아도 생략하지 않는다: 이번 사고(배치가 32 를 지정했는데 8 로 잘림)는
+            「8 이 기본값이자 상한」이라는 사실이 안 보여서 났다. nsync 는 노드가 **면당**(소스·목적지 각각) 한도다
+            (placement.resolve_fanout) -- 합계는 2배. dsync·scan·rm 은 한 노드 집합이라 1배. */}
+        {(() => {
+          const nodesCap = policyBatchLimit(p, "node_count");
+          const procsCap = policyBatchLimit(p, "procs_per_node");
+          const capSub = (cap: number | null, def: number) => cap === null
+            ? "배치 지정 상한 값이 올바르지 않습니다 — 지정한 배치는 계획 때 거부됩니다"
+            : cap === def ? "배치 지정 상한을 따로 정하지 않음 — 기본값과 같음" : "배치가 더 크게 지정하면 상한으로 낮춰집니다";
+          const side = p.tool === "nsync" ? 2 : 1;
+          const total = (n: number, ppn: number) => (side === 2
+            ? `양쪽 합계 ${2 * n}노드 · ${2 * n * ppn}개 프로세스` : `${n * ppn}개 프로세스`);
+          // 배치 지정 시 최대는 상한이 기본값보다 클 때만(같으면 같은 수를 되풀이할 뿐이다)
+          const raised = nodesCap !== null && procsCap !== null
+            && (nodesCap !== p.max_nodes || procsCap !== p.procs_per_node) ? total(nodesCap, procsCap) : null;
+          return (<>
+            <Metric label="노드(기본 / 배치 지정 상한)"
+                    value={`${p.max_nodes} / ${nodesCap ?? "?"}`}
+                    sub={`${side === 2 ? "소스·목적지 각각 · " : ""}${capSub(nodesCap, p.max_nodes)}`} />
+            <Metric label="노드당 프로세스(기본 / 배치 지정 상한)"
+                    value={`${p.procs_per_node} / ${procsCap ?? "?"}`}
+                    sub={<>
+                      <span className="block">{capSub(procsCap, p.procs_per_node)}</span>
+                      <span className="block">{`기본 최대 ${total(p.max_nodes, p.procs_per_node)}${raised === null
+                        ? "" : ` · 배치 지정 시 최대 ${raised}`}`}</span>
+                    </>} />
+          </>);
+        })()}
         {/* sync 의 기본 우선순위는 늘 dsync 정책 값이다(domain.resolve_priority -- 제출 시점엔 도구가 정해지지 않는다, 2026-11-11).
             nsync 행의 기본값은 어디에서도 읽히지 않으니 값 대신 그 사실을 보이고, dsync 쪽엔 nsync 실행에도 적용됨을 단다. */}
         <Metric label="우선순위(기본 / 최대)"
@@ -113,8 +132,10 @@ export function PoliciesList() {
         <h1 className="text-2xl font-bold">정책</h1>
         <p className="mt-1 text-sm text-muted">
           도구별 실행 한도입니다 — 작업이 쓸 노드·프로세스 수, 스케줄링 큐·우선순위, 타임아웃을 정합니다.
-          노드·프로세스·큐·최대 우선순위는 이후 계획되는 작업부터, 기본 우선순위는 이후 제출되는 작업부터,
-          타임아웃은 진행 중 작업의 다음 단계부터 적용됩니다.
+          노드·프로세스는 기본값을 쓰고, 배치가 지정하면 배치 지정 상한까지 올라갈 수 있습니다.
+          노드·프로세스(기본값·배치 지정 상한)·큐·최대 우선순위는 이후 계획되는 작업부터(진행 중인 배치의 아직 시작하지 않은 항목
+          포함 — 이미 계획된 항목은 그대로), 기본 우선순위는 이후 제출되는 작업부터, 타임아웃은 진행 중 작업의 다음 단계부터
+          적용됩니다.
           워커는 노드당 프로세스 수만큼 CPU 코어를 요청합니다 — 노드가 담을 수 있는 만큼(노드 CPU 상한)을 넘으면 계획 때
           그 상한으로 줄어들고, 1코어도 못 담는 노드는 후보에서 빠집니다.
         </p>

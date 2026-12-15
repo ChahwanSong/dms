@@ -299,7 +299,7 @@ test("막힌 단계의 Enter 는 단계를 옮기지 않는다 — 빨간 칸이
   expectNextBlocked("경로가 빈 항목 1개를 채우거나 지우세요");
   await userEvent.type(screen.getByLabelText("1행 경로"), "a");
   await toControls();
-  await userEvent.type(screen.getByLabelText("노드 수"), "99");
+  await userEvent.type(screen.getByLabelText("노드 수"), "1025");     // 범위 밖(1..1024 -- 2026-12-15)
   await userEvent.click(screen.getByLabelText("동시 실행 상한"));
   await userEvent.keyboard("{Enter}");
   expect(stepHeading()).toHaveTextContent("옵션·실행 제어");
@@ -487,8 +487,8 @@ test("placeholder 힌트(scan): 경로·CSV·실행 제어 필드", async () => 
     .toHaveAttribute("placeholder", "비우면 기본 1,000,000 적용 · 0 = 배칭 끔");
   expect(screen.getByLabelText("broken_limit")).toHaveAttribute("placeholder", "비우면 기본 100 적용");
   expect(screen.getByLabelText("실행 신원(선택)")).toHaveAttribute("placeholder", "예: cocoa.song");
-  expect(screen.getByLabelText("노드 수")).toHaveAttribute("placeholder", "비우면 정책 기본");
-  expect(screen.getByLabelText("노드당 프로세스 수")).toHaveAttribute("placeholder", "비우면 정책 기본");
+  expect(screen.getByLabelText("노드 수")).toHaveAttribute("placeholder", "비우면 정책 기본값");
+  expect(screen.getByLabelText("노드당 프로세스 수")).toHaveAttribute("placeholder", "비우면 정책 기본값");
   expect(screen.getByLabelText("동시 실행 상한")).toHaveAttribute("placeholder", "예: 32");
   await toReviewStep();
   expect(screen.getByLabelText("메모")).toHaveAttribute("placeholder", "예: 8월 정기 스캔");
@@ -528,10 +528,11 @@ test("정책 캡션(scan): scan 정책 실값이 노드 수 아래에 뜬다", a
   renderPage();
   await fillScan();
   await toControls();
+  // 배치 캡션은 정책마다 배치 지정 상한을 붙인다(2026-12-15 -- 상한을 정하지 않은 행은 「= 기본값」, 생략하지 않는다)
   expect(await screen.findByText(
-    "정책 기본: 최대 4노드 · 노드당 8프로세스")).toBeInTheDocument();
+    "정책 기본값: 최대 4노드 · 노드당 8프로세스 · 배치 지정 상한 = 기본값")).toBeInTheDocument();
   // 정상(활성) 정책은 요약 한 줄 뒤 「자세히」에 접혀 있다(아래 비활성·부재는 펼친다)
-  expect(screen.getByText("정책 기본: 최대 4노드 · 노드당 8프로세스")).not.toBeVisible();
+  expect(screen.getByText("정책 기본값: 최대 4노드 · 노드당 8프로세스 · 배치 지정 상한 = 기본값")).not.toBeVisible();
   // 노드 CPU 상한(2026-10-16): 정책·입력값은 노드가 담을 수 있는 만큼까지만 -- 정책 캡션 옆 한 줄(SubmitJob 과 같은 문장)
   expect(screen.getByText(NODE_CPU_CAP_NOTE)).toBeInTheDocument();
 });
@@ -541,8 +542,8 @@ test("정책 캡션(sync): dsync 실값 + nsync 폴백 실값 병기", async () 
   await fillSync();
   await toControls();
   expect(await screen.findByText(
-    "정책 기본(dsync): 최대 6노드 · 노드당 4프로세스 — 공존 노드가 없으면 "
-    + "nsync 정책(최대 2노드 · 노드당 2프로세스)이 적용됩니다")).toBeInTheDocument();
+    "정책 기본값(dsync): 최대 6노드 · 노드당 4프로세스 · 배치 지정 상한 = 기본값 — 공존 노드가 없으면 "
+    + "nsync 정책(최대 2노드 · 노드당 2프로세스 · 배치 지정 상한 = 기본값)이 적용됩니다")).toBeInTheDocument();
 });
 
 test("정책 행이 없으면 생략·'—' 대신 정직한 미조회 문구", async () => {
@@ -559,7 +560,7 @@ test("정책 disabled 는 캡션에 그 사실이 표기되고, 「자세히」�
   await fillScan();
   await toControls();
   expect(await screen.findByText(
-    "정책 기본: 최대 4노드 · 노드당 8프로세스 · 비활성(잡 배치 거부)")).toBeVisible();
+    "정책 기본값: 최대 4노드 · 노드당 8프로세스 · 배치 지정 상한 = 기본값 · 비활성(잡 배치 거부)")).toBeVisible();
   expect(screen.getByText(NODE_CPU_CAP_NOTE)).toBeVisible();
   expect(within(screen.getByText(HELP_SUMMARY.controlsPolicy).closest("p")!).queryByRole("button", { name: "자세히" })).toBeNull();
 });
@@ -649,7 +650,9 @@ test("정책 부재 시 우선순위: 실값 없는 '(정책 기본)' + 상한 �
   await fillScan();
   await toControls();
   expect(screen.getByRole("option", { name: "(정책 기본)" })).toBeInTheDocument();
-  expect(screen.queryByText(/정책 상한/)).toBeNull();
+  // 우선순위 상한 캡션이 없다(노드·프로세스 요약 문장 「… 정책 상한까지만 적용됩니다.」는 정책과 무관하게 늘 참인 문장이라 제외)
+  expect(screen.queryByText(/^정책 상한/)).toBeNull();
+  expect(screen.queryByText(/^정책 —/)).toBeNull();
 });
 
 test("상한 초과 선택 즉답: 같은 캡션 자리에 조정될 실값이 뜬다", async () => {
@@ -690,14 +693,94 @@ test("노드당 프로세스 수: 바디 조립·검토 행", async () => {
   expect(captured.body).toMatchObject({ procs_per_node: 4 });
 });
 
-test("노드당 프로세스 수 즉답 검증: 범위 밖이면 문구 + 「다음」 잠금", async () => {
+test("노드당 프로세스 수 즉답 검증: 범위 밖이면 문구 + 「다음」 잠금(범위 = 서버 위생 상한 1..1024 -- 2026-12-15)", async () => {
   renderPage();
   await fillScan();
   await toControls();
-  await userEvent.type(screen.getByLabelText("노드당 프로세스 수"), "65");
+  await userEvent.type(screen.getByLabelText("노드당 프로세스 수"), "1025");
   expect(screen.getByText(
-    "노드당 프로세스 수는 1..64 범위의 정수여야 합니다")).toBeInTheDocument();
+    "노드당 프로세스 수는 1..1024 범위의 정수여야 합니다")).toBeInTheDocument();
+  // 오류인 칸은 정책 상한 경고를 겹쳐 그리지 않는다
+  expect(screen.queryByText(/^노드당 프로세스 \d+ [은는] /)).toBeNull();
   expectNextBlocked();
+  // 65 는 이제 범위 안이다(예전 1..64 는 배치 지정 상한에 폼이 닿지 못하게 했다)
+  await userEvent.clear(screen.getByLabelText("노드당 프로세스 수"));
+  await userEvent.type(screen.getByLabelText("노드당 프로세스 수"), "65");
+  expect(screen.queryByText(/노드당 프로세스 수는 1\.\.1024/)).toBeNull();
+});
+
+// ---- 정책 기본값·배치 지정 상한(2026-12-15): 지정한 값이 정책 상한을 넘으면 늘 보이는 경고 + 검토 행 ----
+
+const OVERRIDE_POLICIES = [
+  { ...policyRow("scan", 4, 8, "low", "mid"), override_max_nodes: null, override_max_procs_per_node: 16 },
+  { ...policyRow("dsync", 6, 4, "high", "high"), override_max_nodes: 12, override_max_procs_per_node: 16 },
+  { ...policyRow("nsync", 2, 2, "mid", "mid"), override_max_nodes: null, override_max_procs_per_node: 8 },
+];
+
+test("scan: 지정이 정책 상한을 넘으면 칸 이름을 붙인 muted 경고가 늘 보이고, 검토 행 아래에도 같은 경고", async () => {
+  const captured = captureCreate();
+  renderPage(OVERRIDE_POLICIES);
+  await fillScan();
+  await toControls();
+  // 캡션: 정책 기본값 + 배치 지정 상한(노드 null = 기본값 4)
+  expect(await screen.findByText("정책 기본값: 최대 4노드 · 노드당 8프로세스 · 배치 지정 상한 4노드 · 노드당 16프로세스"))
+    .toBeInTheDocument();
+  await userEvent.type(screen.getByLabelText("노드당 프로세스 수"), "32");
+  const warn = screen.getByText("노드당 프로세스 32 는 정책 상한 16 까지만 적용됩니다");
+  expect(warn).toBeVisible();                        // 「자세히」 안이 아니다
+  expect(warn).toHaveClass("text-muted");            // 오류(text-bad)가 아니다 -- 생성은 막지 않는다
+  await userEvent.type(screen.getByLabelText("노드 수"), "5");
+  expect(screen.getByText("노드 수 5 는 정책 상한 4 까지만 적용됩니다")).toBeInTheDocument();
+  // 상한 이하는 경고 없음
+  await userEvent.clear(screen.getByLabelText("노드당 프로세스 수"));
+  await userEvent.type(screen.getByLabelText("노드당 프로세스 수"), "16");
+  expect(screen.queryByText(/노드당 프로세스 \d+ 는/)).toBeNull();
+  await userEvent.clear(screen.getByLabelText("노드당 프로세스 수"));
+  await userEvent.type(screen.getByLabelText("노드당 프로세스 수"), "32");
+  await toReviewStep();
+  expect(summaryRow("노드당 프로세스")).toHaveTextContent("32" + "32 는 정책 상한 16 까지만 적용됩니다");
+  expect(summaryRow("노드 수")).toHaveTextContent("5" + "5 는 정책 상한 4 까지만 적용됩니다");
+  await userEvent.click(createButton());
+  await screen.findByRole("heading", { name: "배치 b9" });
+  // 바디는 지정값 그대로(서버가 상한까지 적용한다 -- 화면은 미리 말할 뿐)
+  expect(captured.body).toMatchObject({ node_count: 5, procs_per_node: 32 });
+});
+
+test("sync: 넘는 도구만 말한다 -- 둘 다 같은 상한 / 한쪽만 / 둘 다 다른 상한", async () => {
+  renderPage(OVERRIDE_POLICIES);
+  await fillSync();
+  await toControls();
+  const ppn = screen.getByLabelText("노드당 프로세스 수");
+  await userEvent.type(ppn, "12");                     // dsync 16 통과, nsync 8 초과
+  expect(screen.getByText("노드당 프로세스 12 는 nsync 로 돌면 8 까지만 적용됩니다(정책 상한)")).toBeInTheDocument();
+  await userEvent.clear(ppn);
+  await userEvent.type(ppn, "32");                     // 둘 다 초과, 상한 다름
+  expect(screen.getByText("노드당 프로세스 32 는 dsync 로 돌면 16, nsync 로 돌면 8 까지만 적용됩니다(정책 상한)"))
+    .toBeInTheDocument();
+  const nc = screen.getByLabelText("노드 수");
+  await userEvent.type(nc, "13");                      // dsync 12·nsync 2(null = 기본값) 둘 다 초과, 다름
+  // 조사는 수의 끝소리로(13 → 「은」)
+  expect(screen.getByText("노드 수 13 은 dsync 로 돌면 12, nsync 로 돌면 2 까지만 적용됩니다(정책 상한)")).toBeInTheDocument();
+});
+
+test("sync: 두 상한이 같고 둘 다 넘으면 하나로 줄인다(dsync·nsync)", async () => {
+  renderPage([OVERRIDE_POLICIES[0], { ...OVERRIDE_POLICIES[1], override_max_procs_per_node: 8 }, OVERRIDE_POLICIES[2]]);
+  await fillSync();
+  await toControls();
+  await userEvent.type(screen.getByLabelText("노드당 프로세스 수"), "32");
+  expect(screen.getByText("노드당 프로세스 32 는 정책 상한 8 까지만 적용됩니다(dsync·nsync)")).toBeInTheDocument();
+});
+
+test("정책을 못 읽으면 숫자 경고는 그리지 않는다(모르면 말하지 않는다) -- 요약 문장은 늘 참", async () => {
+  server.use(http.get("/api/user/storages", () => HttpResponse.json(STORAGES)),
+             http.get("/api/admin/policies", () => HttpResponse.json({ detail: "boom" }, { status: 500 })));
+  mount();
+  await fillScan();
+  await toControls();
+  await userEvent.type(screen.getByLabelText("노드당 프로세스 수"), "32");
+  expect(screen.queryByText(/^노드당 프로세스 \d+ [은는] /)).toBeNull();
+  expect(screen.getByText(HELP_SUMMARY.controlsPolicy)).toBeVisible();
+  expect(HELP_SUMMARY.controlsPolicy).toBe("비우면 정책 기본값, 지정한 값은 정책 상한까지만 적용됩니다.");
 });
 
 test("동시 실행 상한 캡션: 배치 항목(잡) 수 의미 — 노드 수와 무관", async () => {
@@ -737,7 +820,7 @@ test("숫자 칸(노드 수·노드당 프로세스·batch_files·broken_limit)�
     expect(screen.getByLabelText(label)).not.toHaveAttribute("type", "number");
   await userEvent.type(screen.getByLabelText("노드 수"), "8e");
   expect(screen.getByLabelText("노드 수")).toHaveValue("8e");
-  expect(screen.getByText("노드 수는 1..64 범위의 정수여야 합니다")).toBeInTheDocument();
+  expect(screen.getByText("노드 수는 1..1024 범위의 정수여야 합니다")).toBeInTheDocument();
   expectNextBlocked();
   await userEvent.clear(screen.getByLabelText("노드 수"));
   await userEvent.clear(screen.getByLabelText("batch_files"));
@@ -856,7 +939,7 @@ test("실행 제어의 긴 캡션(실행 신원·정책·CPU 상한·nsync 면�
   await toControls();
   expect(screen.getByText(HELP_SUMMARY.runAs)).toBeVisible();
   expect(screen.getByText(HELP_SUMMARY.controlsPolicy)).toBeVisible();
-  const policy = await screen.findByText(/^정책 기본\(dsync\): 최대 6노드/);
+  const policy = await screen.findByText(/^정책 기본값\(dsync\): 최대 6노드/);
   expect(policy).not.toBeVisible();
   expect(screen.getByText(NODE_CPU_CAP_NOTE)).not.toBeVisible();
   const box = screen.getByText(HELP_SUMMARY.controlsPolicy).closest("div") as HTMLElement;
@@ -950,9 +1033,9 @@ test("선택 입력들이 라벨에 (선택) 을 단다(scan)", async () => {
     .toBeInTheDocument();
   expect(screen.getByText(
     "broken_limit (선택 · 0..10,000 · 리포트에 보관할 파손 경로 수)")).toBeInTheDocument();
-  expect(screen.getByText("노드 수 (선택 · 1..64, 빈값 = 정책 기본)")).toBeInTheDocument();
-  expect(screen.getByText("노드당 프로세스 수 (선택 · 1..64, 빈값 = 정책 기본)"))
-    .toBeInTheDocument();
+  // 범위는 오류 문구로만 말한다(2026-12-15 -- 라벨이 반폭 열에서 두 줄로 접히지 않게, 빈값의 뜻은 placeholder 가)
+  expect(screen.getByText("노드 수 (선택)")).toBeInTheDocument();
+  expect(screen.getByText("노드당 프로세스 (선택)")).toBeInTheDocument();
   // 동시 실행 상한은 항상 바디에 실리는 값이라 (선택) 이 아니다 — 표기 남발 금지.
   expect(screen.getByText("동시 실행 상한 (1..64)")).toBeInTheDocument();
   await toReviewStep();
@@ -989,8 +1072,9 @@ test("노드 수 면당 캡션(sync): nsync 폴백 시 면당 상한·총 최대
   renderPage();
   await fillSync();
   await toControls();
+  // 면당 표기는 화면 공통 「소스·목적지 각각」(2026-12-15 통일)
   expect(screen.getByText(
-    "nsync 폴백 시 입력한 노드 수는 출발·목적지 각각(면당)의 상한이라 "
+    "nsync 폴백 시 입력한 노드 수는 소스·목적지 각각의 한도라 "
     + "총 노드는 최대 2배가 될 수 있습니다.")).toBeInTheDocument();
 });
 
@@ -998,7 +1082,7 @@ test("노드 수 면당 캡션은 scan 에 없다(sync 전용)", async () => {
   renderPage();
   await fillScan();
   await toControls();
-  expect(screen.queryByText(/면당/)).toBeNull();
+  expect(screen.queryByText(/소스·목적지 각각/)).toBeNull();
 });
 
 test("파일 업로드: 로컬 FileReader 로 파싱해 테이블에 반영", async () => {
@@ -1582,7 +1666,7 @@ test("rm: 정책 캡션·우선순위 기본·상한이 rm 정책 실값이다(d
   renderPage(RM_POLICIES);
   await fillRm();
   await toControls();
-  expect(screen.getByText("정책 기본: 최대 3노드 · 노드당 2프로세스")).toBeInTheDocument();
+  expect(screen.getByText("정책 기본값: 최대 3노드 · 노드당 2프로세스 · 배치 지정 상한 = 기본값")).toBeInTheDocument();
   expect(screen.getByRole("option", { name: "(정책 기본: mid)" })).toBeInTheDocument();
   expect(screen.getByText(/^정책 상한: high/)).toBeInTheDocument();
   expect(screen.queryByText(/dsync/)).toBeNull();

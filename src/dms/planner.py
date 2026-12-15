@@ -13,6 +13,7 @@ from .identity import IdentityRejected, owner_override_allowed, privilege_policy
 from .repositories.storages import storage_open_to_users
 from .privileged import privileged_names
 from .repositories.sync_pairs import sync_pair_allowed
+from .execution_manifests import MAX_PROCESSES_PER_WORKER
 from .node_cpu import DEFAULT_NODE_CPU_RESERVE_MILLICORES
 from .placement import (
     PlacementError, TOOL_TO_POLICY, dms_node_load, resolve_fanout, select_tool_and_candidates)
@@ -287,11 +288,13 @@ class Planner:
                 not isinstance(requested, int) or isinstance(requested, bool)
                 or requested < 1):
             return self._reject(rid, "invalid_node_count")
-        # procs_per_node 도 같은 방어 — 있는데 비정상이면 fail-closed 거부.
+        # procs_per_node 도 같은 방어 — 있는데 비정상이면 fail-closed 거부. 위생 상한 MAX_PROCESSES_PER_WORKER(1024 --
+        # domain._validate_batch_overrides 와 같은 규칙)도 본다(2026-12-15): 배치 지정 상한이 기본값 위로 열리면서 지정값이
+        # 계획에 그대로 실릴 수 있게 됐다 -- 넘는 변조값이 사전 점검까지 돈 뒤 빌더 ValueError 로 늦게 죽지 않게 여기서 거부한다.
         requested_ppn = payload.get("procs_per_node")
         if requested_ppn is not None and (
                 not isinstance(requested_ppn, int) or isinstance(requested_ppn, bool)
-                or requested_ppn < 1):
+                or not 1 <= requested_ppn <= MAX_PROCESSES_PER_WORKER):
             return self._reject(rid, "invalid_procs_per_node")
         try:
             fanout = resolve_fanout(policy, placement["candidates"],
@@ -300,7 +303,10 @@ class Planner:
                                     requested_procs_per_node=requested_ppn,
                                     node_cpu_caps=placement["node_cpu_caps"],
                                     # 노드 선택 순서: 상한 충족 → DMS 예약 코어 적은 순 → 이름(placement._pick_nodes)
-                                    node_load=self._node_load())
+                                    node_load=self._node_load(),
+                                    # 배치 지정 상한은 배치 자식에만(2026-12-15, placement 모듈 docstring) -- 단건은 지정이
+                                    # 있어도(변조·시험 경로) 정책 기본값까지다.
+                                    allow_batch_limit=bool(req.get("batch_id")))
         except PlacementError as exc:
             return self._reject(rid, exc.reason_code)
         # 7. emit -- 신원 스냅숏은 다섯 키(username·uid·gid·groups·privileged -- stepper.identity_problem 이 이 모양을 다시
@@ -309,7 +315,7 @@ class Planner:
                          "groups": list(identity.groups), "privileged": identity.privileged}
         # candidates 는 fanout 이 고른 노드다(상한 충족 → DMS 예약 적은 순 → 이름) -- CPU 상한을 본 노드 집합과 굳히는 노드
         # 집합이 같은 한 곳(placement.resolve_fanout docstring). procs_per_node·procs_per_node_requested·node_cpu_caps·
-        # cpu_cap_known 도 함께.
+        # cpu_cap_known·fanout_limits(줄어든 정책 단계의 기록, 2026-12-15)도 함께.
         worker_pool = {"tool": placement["tool"], "identity": identity_dict,
                        "rejections": placement["rejections"], **fanout}
         precondition = {"requester_id": req["requester_id"],
@@ -328,8 +334,42 @@ class Planner:
         if job_id is None:
             return "gone"
         self._account_load(fanout)
+        self._record_policy_clamp_event(rid, fanout, placement["candidates"])
         self._record_cpu_clamp_event(rid, fanout)
         return "planned"
+
+    def _record_policy_clamp_event(self, rid, fanout, candidates):
+        """정책 한도가 지정값을 **실제로 결정**했으면 계획 성공 뒤 1회 남긴다(2026-12-15 -- 조용히 줄이지 않는다; 화면은
+        worker_pool.fanout_limits 로 같은 사실을 그린다). 판정: 프로세스 = 지정이 있고 한도 < 지정. 노드 = 지정이 있고 한도 <
+        지정이고 그 면의 후보 수 > 한도(후보가 모자라서 준 것은 정책 탓이 아니다 -- nsync 는 면마다). 메시지 모양은 기존
+        CPU 이벤트(「A → B (원인)」)와 같다. payload = fanout_limits 모양 + applied(정책 단계 뒤 값: 프로세스 =
+        procs_per_node_requested, 노드 = 면당 min(지정, 한도) -- 그 뒤의 CPU 클램프는 procs_clamped_to_node_cpu 가 따로
+        말한다). record_event 는 예외를 삼키므로 계획 결과를 바꾸지 않는다."""
+        limits = fanout.get("fanout_limits")
+        if not isinstance(limits, dict):
+            return
+        name = limits.get("policy")
+        procs = dict(limits["procs_per_node"])
+        nodes = dict(limits["nodes"])
+        procs["applied"] = fanout["procs_per_node_requested"]
+        nodes["applied"] = nodes["limit"] if nodes["asked"] is None else min(nodes["asked"], nodes["limit"])
+        parts = []
+        if procs["asked"] is not None and procs["limit"] < procs["asked"]:
+            cause = {"batch": "정책 배치 지정 상한", "default": "정책 기본값",
+                     "cpu_unknown": "정책 기본값 — 노드 CPU 상한 모름"}[procs["kind"]]
+            parts.append(f"노드당 프로세스 {procs['asked']} → {procs['limit']} ({name} {cause})")
+        if nodes["asked"] is not None and nodes["limit"] < nodes["asked"] and any(
+                len(side) > nodes["limit"] for side in candidates.values()):
+            cause = "정책 배치 지정 상한" if nodes["kind"] == "batch" else "정책 기본값"
+            label = "노드 수(소스·목적지 각각)" if nodes["per_side"] else "노드 수"
+            parts.append(f"{label} {nodes['asked']} → {nodes['limit']} ({name} {cause})")
+        if not parts:
+            return
+        self._repos.observability.record_event(
+            component="planner", severity="info", event_type="fanout_clamped_to_policy",
+            message=" · ".join(parts),
+            payload={"policy": name, "procs_per_node": procs, "nodes": nodes},
+            request_id=rid)
 
     def _record_cpu_clamp_event(self, rid, fanout):
         """노드 CPU 상한으로 노드당 프로세스를 줄였으면 계획 성공 뒤 1회 남긴다(조용히 줄이지 않는다 -- 화면은 worker_pool 의
