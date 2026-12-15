@@ -667,6 +667,9 @@ CHANGELOG 「정책 기본값·배치 지정 상한 분리 + 줄어든 단계 �
 - 📝 **정책 창 「배치 지정 상한」 노드 칸의 접근 이름이 nsync 의 보이는 라벨 「노드(면당)」를 담지 않는다**(같은 검토, dms-k8s 도 같다) — 접근 이름은
   「배치 지정 상한: 최대 노드」(시험·e2e 가 정확히 일치로 찾는다)라 nsync 에서 WCAG 2.5.3(Label in Name)에 어긋나고, 보이는 라벨에서 뺀 「최대」가 남아 있다. 면당이라는
   뜻은 묶음 설명이 말한다. 처방: `배치 지정 상한: 노드${nsync ? "(면당)" : ""}` + vitest·e2e 찾기 넷 수정(두 라인 함께).
+- 📝 **ssc 6b(LDAP 신원 배치 자식의 신원 유예 목표 = min(지정, 배치 상한))는 라이브로 타지 않았다**(d214 실증) — 테스트베드 배치 자식은 특권
+  요청자(mason)라 root 로 돌아 유예를 건너뛴다. 단위 시험(`test_planner.py::test_identity_grace_target_uses_the_batch_limit_for_batch_children`)이 목표 노드 수를 고정한다. 라이브로 보려면 자격 없는 요청자(alice 등)의 배치 자식이
+  필요한데, 테스트베드 계정·자격은 사용자 관리값이라 바꾸지 않았다.
 - ~~**정책 upsert 를 UPDATE 로**~~ — **해소**(같은 묶음) — 잠근 행 병합이 PostgreSQL 에서 직렬화되려면 DELETE+INSERT 로는 안 돼서 「잠근 행 전 칸 UPDATE, 없으면
   INSERT」 로 바꿨다(`ControlRepository.upsert_policy` docstring). 그래서 **다음에** 정책 칸을 더할 때부터는 그 칸을 모르는 옛 이미지가 저장해도 남는다(이번 두 칸은
   이 기능 전 이미지(d213 등)의 DELETE+INSERT 코드라 deploy/README §12h-5 의 롤백 노트 그대로).

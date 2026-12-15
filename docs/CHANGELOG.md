@@ -167,6 +167,17 @@ dms-k8s 의 740eb78f(그 라인의 2026-12-15 구현, d65 실증)를 ssc 코드�
 - **시험**: 백엔드 5384 passed·52 skipped(손대지 않은 33404eb3 보다 92건 많다 — 이식 87 + 검토 5), PG 열세 파일(정책 갈래 아홉 + CLAUDE.md 의 넷)
   508 passed·실패 6(전부 `test_migrations.py` 의 sqlite 전용 시험 — 33404eb3 에서도 같은 6건), tsc 0, vitest 2230(118 파일), e2e 40(최종 트리 4.3분 — 새 17-batch-fanout-limits 3건
   포함).
+- **출하**(2026-12-15): 607a32f2 → 포탈 빌드 `dms` d214(빌드 노드 dms-w1, Succeeded) → 포탈 릴리스 dms-api·dms-controller 함께 `Applied`(50초) —
+  라이브 `pkg-01:5000/dms:d214@sha256:a24695eb…`, 에이전트·잡 이미지 d210 그대로. migrate 두 파드 `migrated`, 재시작 0.
+- **실증**(테스트베드 ssc, `--context dms`): ① 릴리스 뒤 정책 넷 모두 `override_max_nodes`·`override_max_procs_per_node` 키가 null 로 실린다 ② 공유 토큰으로
+  상한을 올리면 403 `admin_session_required`(행 그대로), 세션 관리자 저장 200(dsync 기본 노드 1·프로세스 2, 상한 노드 2·프로세스 4) ③ sync 배치 둘(cephfs-dms,
+  목적지 다름): A(노드 2·프로세스 8 지정) → node_count 2(w1·w2), `fanout_limits` nodes {2, 2, batch}·procs {8, 4, batch}, 노드당 4 → 노드 CPU 상한 1, vcjob 워커
+  2·`DMS_JR_PROCESS_COUNT=2`, 이벤트 「노드당 프로세스 8 → 4 (dsync 정책 배치 지정 상한)」·「4 → 1 (노드 CPU 상한)」 / B(지정 없음) → 노드 1, kind default, 정책
+  이벤트 없음. 두 자식 모두 root(uid 0) — LDAP 신원 자식의 6b 유예는 라이브로 타지 않았다(단위 시험 몫) ④ 1440·375: 정책 카드 「1 / 2」·「2 / 4」와 편집 창 두 칸,
+  배치 상세 실행 설정 「지금 정책으로는 dsync 로 돌면 4, nsync 로 돌면 2 까지만 적용됩니다(정책 상한)」, 항목·요청 상세 도구 줄 「프로세스: 지정 8 → 정책 상한 4 →
+  노드 CPU 상한 1」, 배치 생성(sync) ④ 32 → 「노드당 프로세스 32 는 dsync 로 돌면 4, nsync 로 돌면 2 까지만 적용됩니다(정책 상한)」·⑤ 검토 행 같은 문장(생성은 막지
+  않는다 — 만들지 않았다), 가로 넘침 없음·콘솔 오류 0 ⑤ 정리: 취소 → 조용한 60초 뒤 배치 단위 삭제(자식 요청·잡까지), 픽스처 삭제, 정책은 바꾼 dsync 세 칸만
+  원래 값(노드 8·상한 null·null)으로 되돌려 GET 대조 일치, vcjob·잡 파드 0 ⑥ api·controller 로그 Traceback·step_error 0, 재시작 0.
 
 ### ✅ dms-api 메모리 상한 1Gi → 16Gi(요청 256Mi → 512Mi) — 프로덕션 OOM (2026-12-14, dms-ssc)
 
