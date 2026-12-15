@@ -135,6 +135,16 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
 - **시험**: 백엔드 5398 passed·52 skipped(d214 보다 14), PG 열세 파일 522 passed·실패 6(늘 같은 sqlite 전용
   `test_migrations`, PG 경합 시험은 PG 에서 실제로 돈다), tsc 0, vitest 2244(118 파일, +14), e2e 40(4.3분).
 - **dms-k8s 에 넘길 것**: 위 시험 빈칸 (가)·(나)·(다) — 코드는 같고(`_pick_nodes`·`resolve_fanout` 바이트 동일, PolicyDialog 같은 모양) 시험만 없다.
+- **출하**(2026-12-15): 0f46af60 → 포탈 빌드 `dms` d215(빌드 노드 dms-w1, Succeeded) → 포탈 릴리스 dms-api·dms-controller 함께 `Applied`(40초) — 라이브
+  `pkg-01:5000/dms:d215@sha256:6f35f752…`, 에이전트·잡 이미지 d210 그대로. migrate 두 파드 `migrated`, 재시작 0.
+- **실증**(테스트베드 ssc, `--context dms`): ③ 실 브라우저 1440·375 — 정책 → dsync 편집 창의 배치 지정 상한 노드 칸이 접근 이름 「배치 지정 상한: 노드」(보이는
+  라벨 「노드」), nsync 는 「배치 지정 상한: 노드(면당)」(보이는 라벨 「노드(면당)」)로 정확히 찾히고, 옛 「배치 지정 상한: 최대 …」 칸 0, 노드당 프로세스 칸 그대로,
+  가로 넘침 0·콘솔 오류 0(저장하지 않았다). ② 회귀(기본값 위 지정 — 새 규칙이 도는 경로): dsync 를 잠시 기본 노드 1 · 상한 노드 2 · 프로세스 4 로 두고(공유 토큰
+  올리기 403 `admin_session_required`·세션 저장 200 다시 확인) 노드 2 · 프로세스 8 지정 sync 배치 A → d214 와 같다 — dms-w1·dms-w2, `fanout_limits` nodes
+  {2, 2, batch}·procs {8, 4, batch}, 4 → 노드 CPU 상한 1, 미리보기 vcjob 워커 2·`DMS_JR_PROCESS_COUNT=2`, 이벤트 정책 → CPU 차례 / B(지정 없음) → dms-w3, kind
+  default. 테스트베드 워커는 CPU 상한을 모두 알아(1) 모름 노드 동점 자체는 라이브로 만들 수 없다 — 단위 시험·무작위 대조 몫. ①·④ 는 시험만 바뀌었다.
+  정리: 취소 → 조용한 60초 뒤 배치 단위 삭제(자식 요청·잡까지), 픽스처 삭제, dsync 바꾼 세 칸만 원래 값(노드 8·상한 null·null)으로 되돌려 GET 대조 일치(네 정책
+  모두 바뀐 칸 0), vcjob·잡 파드 0, api·controller 로그 Traceback·step_error 0.
 
 ### ✅ 정책 기본값·배치 지정 상한 분리 + 줄어든 단계 표시(지정 → 정책 상한 → 노드 CPU 상한)(dms-k8s 이식) — **d214 출하**(2026-12-15, dms-ssc)
 
