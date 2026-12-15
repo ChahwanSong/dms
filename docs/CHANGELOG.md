@@ -54,6 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
+| 12-15 | — (구현 중) | 겹치는 nsync 에도 집합 동점 규칙 — 조합 넷의 잡 전체 값 비교 |
 | 12-15 | d66 | 정책 기본값·배치 지정 상한 후속 — dms-ssc 이식 검토의 넷(노드 동점·kind 계약·nsync 접근 이름·빠진 시험) |
 | 12-15 | d65 | 정책 기본값·배치 지정 상한 분리 + 줄어든 단계 표시(지정 → 정책 상한 → 노드 CPU 상한) |
 | 12-15 | d64 | 배치 소요 시간(단계별·항목별, 진행 중은 1초마다)·실패·거부·취소 사유는 접어 두고 펼치기 |
@@ -127,6 +128,97 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 ## 상세 기록 (최신순)
 
+### 🔧 겹치는 nsync 에도 집합 동점 규칙 — 조합 넷의 잡 전체 값 비교 — **구현 중(미출하)**(2026-12-15)
+
+출처: d66(아래 「정책 기본값·배치 지정 상한 후속」 ②)은 양면 후보가 겹치는 nsync 에서 집합 동점 규칙을 통째로 껐고, 그 자리를 BACKLOG 「정책 기본값·배치 지정
+상한 후속」의 💡 「양면 후보가 겹치는 nsync 의 집합 동점」(겹쳐도 잡 전체 실효값을 비교한 뒤 규칙을 적용할지 — 결정 필요)으로 남겼다. 사용자 결정(2026-12-15):
+「어 nsync에 규칙 적용해.」
+
+- **바꾼 것**(`placement._pick_nsync`·`placement._fit_chosen`):
+  - d66 의 겹침 가드(`resolve_fanout` 의 `pick["set_ties"] = not set(candidates["source"]) & set(candidates["destination"])`)와 그 주석을 지웠다. nsync 는 겹침과 상관없이 한 경로다 — 면마다
+    규칙을 쓴 선택 T(`set_ties=True`)와 끈 선택 G(예전 탐욕)를 구하고, 조합 (T, T)·(T, G)·(G, T)·(G, G) 마다 `resolve_fanout` 의 「고른 뒤」 계산(CPU 상한 모름
+    접기 → `node_cpu.per_node_limit` 클램프 → limit < 1 이면 `node_cpu_insufficient`)을 돌려 잡 전체 노드당 프로세스를 얻는다. 그 계산을 `_fit_chosen` 으로
+    뺐다(primary 도 같은 함수를 한 번 부른다).
+  - 고르는 차례: 잡 전체 값 큰 것 → 상한 모름 **워커** 수 적은 것 → 규칙을 더 쓴 것((T, T) → (T, G) → (G, T) → (G, G), `itertools.product` 차례). 오류 난 조합은
+    빼고, 모든 조합이 오류면 (G, G) 의 오류 — 예전 탐욕과 같은 거부 — 를 낸다. T == G 인 면은 한 번만 센다 — 기본값 이하(strict 아님)는 `_pick_nodes` 가 규칙을
+    쓰지 않아 양면 다 T == G 라 조합이 하나이고 예전 계산 그대로다(면마다 `_pick_nodes` 를 두 번 부르는 비용은 무시할 만해 strict 판정을 따로 두지 않았다).
+  - 모름 수는 양면 워커 목록으로 센다(같은 모름 노드가 양면이면 2 — 구현 결정, 설계가 구현자에게 맡김): 모름 접기의 이유인 영구 Pending 위험은 워커마다 생기고,
+    면별 합이라 T 가 G 와 다른 면은 모름이 반드시 줄어 (G, G) 에서 바뀌는 선택은 늘 모름 워커가 준다(화면의 None 노드 수도 늘지 않는다). 고유 노드로 세면 수가 같아
+    차례만으로 바뀌는 선택이 생기고 같은 모름 노드에 워커 둘을 앉히는 조합이 이길 수 있다 — `test_nsync_counts_unknown_workers_not_unique_unknown_nodes` 가 고정한다
+    (고유 노드 쪽도 방어할 수 있는 대안이라 바꾸려면 사용자 확인).
+  - `resolve_fanout` 반환의 모양·키·값 의미(candidates·process_count·procs_per_node·procs_per_node_requested·node_cpu_caps·cpu_cap_known·`fanout_limits` 의
+    kind/limit/asked/per_side)는 그대로다 — 포탈 jobTool·stepper 재클램프·planner 이벤트·공용 kinds 계약(`fanoutLimitCases.json`)이 본다. 조합마다 `_fit_chosen`
+    결과를 들고 다녀 고른 조합의 접기 kind(`cpu_unknown` 여부)·limit·`procs_per_node_requested`·`node_cpu_caps` 를 그대로 돌려준다(조합을 고른 뒤 다시 계산하지
+    않는다 — 「상한을 본 집합 == 굳힌 집합」).
+  - primary 는 d66 과 반환이 같다(규칙이 그 면의 실효값을 바꾸지 않음은 d66 에서 증명했다). 서로소 nsync 도 d66 과 같다 — 잡 전체 값이 면별 m 의 최솟값이라 네 조합이
+    같은 값이고 (T, T) 의 모름이 가장 적어 늘 이긴다.
+- **잡 전체 값·거부는 규칙을 끈 탐욕과 같다**: (G, G) 가 늘 후보라 나빠지지 않고, 실제로는 같다 — T 는 그 면 G 의 아는 노드를 모두 담고 G 의 모름 노드 일부만 아는
+  노드로 바꾼다(이 성질을 `_pick_nodes` docstring 에 적었다). 그래서 어느 조합도 (G, G) 의 상한 나누기를 줄이지 못하고, 모름을 없앤 면의 새 최솟값은 그 면의
+  m ≤ 기본값이라 접힘이 풀려도 (G, G) 의 값을 넘지 못한다. (G, G) 가 거부되면(1코어 노드를 양면이 나눔) 다른 조합도 그 노드를 양면에 담아 거부된다. 설계가 허용해
+  둔 「겹치는 nsync 에서 값이 오르는 조합」·「예전엔 `node_cpu_insufficient` 이던 요청이 계획됨」은 생기지 않는다(무작위 대조 0건 — 아래) — 그래서 그 모양을 고정하는
+  시험 대신 불변식 시험을 두었다. 그래도 값을 비교하는 것은 이 증명이 `_pick_nodes` 꼬리 정렬의 세부에 기대서다 — 그것이 바뀌어도 「줄지 않음」은 `_pick_nsync` 가
+  지킨다. 바뀌는 것은 기본값 위 지정 + 양면 후보가 겹치는 nsync 의 노드 선택뿐이고, 바뀌면 늘 모름 워커가 준다.
+- **d66 반례(6 → 3)는 여전히 탐욕이 이긴다** — 이제 「그래서 조합을 비교한다」의 근거다: 기본 8 · 배치 지정 상한 16, 노드 2 · 프로세스 12 지정, 소스 a(모름)·b(6)·
+  c(6) 중 2대, 목적지 c 하나. 목적지는 T == G == [c] 라 조합은 둘 — 소스 T [b, c]+[c] 는 c 의 상한 6 을 두 워커가 나눠 6 // 2 = 3, 소스 G [a, b]+[c] 는 접힘 8 →
+  상한 6. 잡 전체 값이 먼저라 G 가 이긴다(노드당 프로세스 6 · 접기 뒤 클램프 전 8 · process_count 18, kind `cpu_unknown` limit 8). b·c 가 1코어면 T 조합은
+  1 // 2 = 0 으로 오류가 나 빠지고 G 로 노드당 프로세스 1 계획 — 거부가 아니다(오류를 후보에 남기거나 바로 던지면 탐욕이 계획하던 요청이 거부된다). 반대로 규칙이
+  이기는 겹침: 소스 a(모름)·b·c·d(6) 중 2대 + 목적지 c(6)·e(7)·f(7) 중 2대 → [b, c]+[e, f](c 는 목적지에 뽑히지 않는다) 6 · 상한 다 앎 · kind `batch`(limit 16) —
+  d66 은 후보가 겹친다는 이유만으로 [a, b]+[e, f] 와 「노드 CPU 상한 모름」 단계를 냈다.
+- **시험**(`tests/test_node_cpu_cap.py` 「④c 집합 동점 규칙」 절 — 바꾼 것 하나 + 새로 여섯):
+  - `test_nsync_shared_candidates_skip_the_rule_on_a_side_where_it_lowers_the_job_value` — d66 의 `test_set_tie_rule_is_off_when_nsync_sides_share_candidates` 를
+    바꿨다(위 반례 + 1코어 변형).
+  - `…use_the_rule_when_it_keeps_the_job_value`(위 규칙이 이기는 겹침, `node_cpu_caps` 단언 포함), `test_nsync_rule_on_one_side_only_when_both_sides_would_share_a_node`
+    (네 경우 — (G, T) 만 이김, 양면을 맞바꾸면 (T, G), 차례만 다른 동점이면 (T, G), 모름 워커 수가 차례보다 먼저라 (G, T)), `…counts_unknown_workers_not_unique_unknown_nodes`,
+    `test_nsync_rejects_with_the_greedy_error_when_every_combination_splits_a_one_core_node`(네 조합 모두 1코어 b 를 양면이 나눔 → `node_cpu_insufficient`, rejections {}).
+  - `test_nsync_rule_combinations_keep_the_greedy_job_value_and_rejections` — 노드 a~d · 상한 {모름, 1, 6, 7} · 겹침 모양 여섯 = 1536 사례를 규칙을 끈 탐욕
+    (monkeypatch 로 `set_ties` 늘 False)과 전수 대조: 값·process_count·거부가 같고 면별 모름 ≤. 격자가 공허하지 않은지 자기 검증(바뀐 선택 146 ≥ 100, 거부 96 ≥ 50 —
+    그 안에 (T, T) 가 값을 줄이는 사례 44·(T, T) 오류 27).
+  - `test_nsync_known_limits_keep_an_unknown_node_that_a_cross_side_pick_would_drop` — 남는 한계 두 모양(아래 검증 ②)을 고정하고, 같은 값에 상한을 다 아는 대안이
+    정말 있는지도 `resolve_fanout` 으로 확인한다(면을 넘어 다시 고르게 바꾸면 빨강 — 그때 문서를 함께 고친다).
+- **무작위 대조**(저장소 밖 스크립트 — 위반은 모두 0):
+  - 구현: 새 코드 · d66 사본 · 규칙 끔(d66 에서 `set_ties` 를 primary 포함 늘 False) 셋을 최종 코드로 120만 사례 — 일반 60만(primary 20%·서로소 15%·겹침 65%,
+    섞인 예약·상한 = 기본값·caps 키 부재·None·1·2코어·노드/프로세스 지정 유무·배치 지정 상한 유무) + strict 집중 60만(기본값 위 지정만, 겹침 약 85%). 같은 코드의
+    앞선 회차까지 약 300만. 120만의 구성: primary 180,525(strict 85,073)·서로소 nsync 127,615(73,556)·겹침 nsync 891,860(563,318).
+    - primary·서로소 nsync·비 strict 의 반환이 d66 과 다름 0.
+    - 규칙 끔 대비: 계획된 1,165,413건 모두 값이 같고(오름·내림 0), 둘 다 거부인 34,587건은 사유도 같다(`node_cpu_insufficient`). 거부 → 계획·계획 → 거부 0.
+    - 면별 모름 노드가 규칙 끔보다 많음 0(고유 노드 기준도 0), 후보 입력 순서를 섞어 결과가 바뀜 0, 설계 문장 그대로 짠 독립 구현과 차이 0, kind 일관성(strict 이고
+      모름이 있으면 그리고 그때만 `cpu_unknown`) 위반 0. 변이 「primary 에도 조합 적용」은 primary 149,869건에서 차이 0(무해).
+    - 겹치는 nsync 891,860건 중 d66 과 같음 889,511(비 strict 328,542 는 전부 같음). 바뀐 2,349건은 모두 strict 이고 「값 같고 모름 감소」 — 상한을 다 아는 조합이 됨
+      (`cpu_cap_known` false → true) 827, 모름이 남지만 고유 모름 노드 감소 341, 고유 모름 노드는 같고 모름 워커만 감소 1,181.
+  - 검토(구현자 스크립트를 쓰지 않은 독립 생성기 + 오라클 — d66 사본의 `_pick_nodes` 로 면마다 T·G 를 구하고 접기·클램프·조합 선택을 직접 짬): 이름순이 헷갈리는
+    이름(n1·n10·n2·B·z-1·aa), 상한 0·키 부재·caps 전체 None, 후보 밖 예약 키, 겹침 모양 일곱, 기본값 1~16. mixed 90만 + tie(strict·동점 값 집중) 120만 + brute
+    (작은 사례) 7만 — 오라클과 반환 dict·거부 사유 같음, primary·서로소 = d66(30만 사례는 JSON 바이트·키 순서까지), 후보·caps·load 순서 섞기, 규칙 끔 대비 값·거부
+    같음, 모름 증가(워커·고유 노드·면별 기준) 0, stepper 재계산(`per_node_limit(candidate_nodes, node_cpu_caps)` ≥ procs_per_node)·`processes_per_node` 왕복,
+    모양 일관성(`node_cpu_caps` 키 == 고른 워커, kind `cpu_unknown` ⇔ 모름이 있고 limit = 기본값 = requested) — 위반 0. tie seed 21 에서 바뀐 4,503건 중 1,613건이
+    상한을 다 아는 조합이 됐다. 이긴 조합(nsync 60만 중 조합이 여럿인 사례): 서로소는 늘 (T, T), 겹침에서는 (T, T) 오류 982건·(T, T) 의 값이 낮음 860건,
+    넷 중에서는 (T, G) 72·(G, T) 51, (G, G) 는 넷 중 한 번도 이기지 않았다 — 증명과 맞다. brute(정보용): 같은 노드 수의 모든 부분집합 쌍을 뒤지면 값을 지키며 모름
+    워커가 더 적은 선택이 strict 4만 중 99건 있었다 — 대부분 면을 넘는 동점(아래 한계)이거나 네 조합 밖의 다른 노드로 나누기를 피하는 것이라 범위 밖이다.
+  - 검증: 따로 2,949,600 사례 — 코드 문제 0, 문서 문제 둘(아래).
+- **변이**(검토 — 워크트리 src 사본, `test_node_cpu_cap`·`test_placement`·`test_fanout_limit_contract`·`test_planner`): 20개 중 빨강 17 — (T, G)↔(G, T) 차례
+  맞바꿈, 모름 수를 한 면만 셈(소스·목적지 각각), 클램프 전 값으로 비교, 마지막 조합의 결과를 돌려줌, 워커 중복 제거(양면 상한 나누기 없음), 모름을 키 부재로만,
+  모름 수를 값보다 먼저, 소스·목적지 노드 수 맞바꿈, 한쪽 면에서 G 를 만들지 않음(소스·목적지 각각), `fanout_limits` kind/limit 과 `procs_per_node_requested` 를
+  정책 단계 값으로(각각), 「≤ 이면 교체」, 고려한 모든 노드의 caps 싣기, 모름을 있음/없음으로, 고유 모름 노드 수를 둘째 키로. 초록 3 은 동치다 — 서로소면 (T, T) 고정·
+  T == G 중복 제거 안 함(무작위 대조 15만씩 차이 0), 모든 조합이 오류면 첫 조합의 오류(오류가 `node_cpu_insufficient` 하나뿐이고 detail·rejections 도 없어 구별할 수
+  없다). 모름 수를 소스만 세는 변이는 무작위 대조 10만 사례로는 드러나지 않고 `…rule_on_one_side_only…` 만 잡았다((G, T) 가 (T, G) 를 이기는 모양은 60만 중 51건) —
+  그 시험이 꼭 필요하다.
+- **검토·검증에서 고친 것**(코드 결함은 없었다 — 문서·시험만):
+  - 검토: `resolve_fanout` docstring 의 「잡 전체 값이 같은 집합 동점에서는 상한을 아는 노드가 이긴다」가 nsync 에는 너무 넓었다 → `_pick_nsync` docstring 에 「한계」
+    문단을 더하고 그쪽을 가리켰다. 구현자가 놓친 문서 드리프트 셋 — ARCHITECTURE 「고르는 순서」의 「nsync 는 양면 후보가 겹치면 이 규칙을 끈다」, deploy/README 정책
+    칸 표(`override_max_*`)·진단 표의 「양면 후보가 겹치는 nsync 는 예외」 — 를 새 규칙으로 고쳤다.
+  - 검증 ①: BACKLOG 가 없어진 가드를 지금 동작으로 적고 있었다 → 💡 해소 표시, d66 ② 해소 항목의 「예외」 문구, 「dms-ssc 이식」 💡 의 이식 대상(아래).
+  - 검증 ②: 「한계」 서술이 한 모양을 빠뜨렸다 — 잡 전체 값이 그 면의 m 과 같아도 모름이 남는다. 소스 a(모름)·b(6)·c(6) 중 2대 + 목적지 c·d·f(모두 6) 중 2대 →
+    목적지는 T == G == [c, d](상한·예약이 같아 이름순)라 조합은 (T, G) [b, c]+[c, d](c 를 나눠 3)와 (G, G) [a, b]+[c, d](접힘 8 → 6, `cpu_unknown`)뿐이고 (G, G) 가
+    이기지만, [b, c]+[d, f] 도 6 이고 상한을 다 안다. 「한계」를 두 모양으로 다시 썼다 — (1) 다른 면이 잡 전체 값을 그 면의 m 보다 작게 정할 때(d66 부터, 서로소도:
+    소스 a(모름)·b(6) 중 1대 + 목적지 c(6) → [a]+[c], [b]+[c] 도 6), (2) 그 면의 T 가 다른 면이 고른 노드를 뽑아 상한 나누기로 빠지고 G 가 이길 때. 둘 다 네 조합 밖
+    (면을 넘어 다시 고르기)이라 이번 범위가 아니다 — deploy/README 두 표·BACKLOG 📝 를 맞추고 `…known_limits_keep_an_unknown_node…` 로 고정했다.
+- **롤아웃**: dms 이미지만(api·controller — 계획은 controller 의 planner), 에이전트·잡 이미지 그대로, 스키마·설정 변화 없음, 포탈 코드 변화 없음. 계획 결과가 달라지는
+  곳은 기본값 위 지정 + 양면 후보가 겹치는 nsync 의 노드 선택뿐이다(잡 전체 값·거부 같음, 모름 감소). 이미 계획된 잡은 다시 고르지 않는다(stepper 재클램프는 굳힌
+  candidates 로 줄이기만 한다).
+- **dms-ssc 에 넘길 것**: d66 ② 를 옮길 때 nsync 는 d66 항목 「dms-ssc 에 넘길 것」의 겹침 가드와 그 시험 대신 이 조합 비교(`_pick_nsync`·`_fit_chosen`, `_pick_nodes`
+  docstring 의 「T 는 G 의 아는 노드를 모두 담는다」 성질)와 위 시험 일곱을 가져간다(아는 노드끼리 순서 시험은 d66 그대로). 가드만 옮기면 겹치는 nsync 에서 「노드 CPU
+  상한 모름」 단계가 헛되이 남고, 가드도 조합 비교도 없이 규칙만 옮기면 겹치는 nsync 의 실효값이 준다(d66 반례).
+- 시험·실증: 출하 뒤 채운다.
+
 ### 🔧 정책 기본값·배치 지정 상한 후속 — dms-ssc 이식 검토의 넷(노드 동점·kind 계약·nsync 접근 이름·빠진 시험) — **완료·실증**(2026-12-15, d66)
 
 출처: dms-ssc 라인이 d65(740eb78f)를 이식하며(origin/dms-ssc 607a32f2, ssc d214) 검토한 기록(76e5fee3 의 BACKLOG 「정책 기본값·배치 지정 상한 후속」)
@@ -153,6 +245,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
     뽑히면 두 워커가 그 상한을 나눠(`node_cpu.per_node_limit`) 면마다 같은 m 이 잡 전체로는 준다 — 소스 a(모름)·b(6)·c(6) 중 2대, 목적지 c → [b, c]+[c] 는
     6 // 2 = 3, 예전 [a, b]+[c] 는 6(구현 때 옛 탐욕과의 무작위 대조가 이런 하락 39건을 찾았다). 서로소면 잡 전체 값 = 면별 m 의 최솟값이라 그대로다. 겹침은
     드물다 — 두 면을 다 담는 노드에 dsync 가 준비돼 있으면 `_select` 가 dsync 를 고르므로, dsync 만 준비 안 된 그런 노드가 있을 때뿐이다.
+    → 같은 날 사용자 결정으로 위 항목 「겹치는 nsync 에도 집합 동점 규칙」에서 가드를 지우고 조합 비교로 바꿨다(dms-ssc 에 넘길 것도 바뀜).
   - 옛 탐욕과의 무작위 대조(가드 뒤 — 구현 12만, 검토 일반 60만 + strict 집중 30만 사례: primary·nsync, 겹침·서로소, 섞인 예약, 상한 = 기본값, 키 부재):
     실효 노드당 프로세스 하락·상승 0, process_count·`PlacementError` 차이 0, 면별 모름 노드 증가 0, 비 strict 선택 차이 0, 다 아는 집합이 바뀐 경우 0 — 바뀐 선택은
     늘 「모름이 나가고 아는 노드가 들어옴」(`cpu_cap_known` false → true)이었다.
