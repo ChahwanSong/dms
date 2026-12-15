@@ -634,6 +634,46 @@ CHANGELOG 「7434e1c5 나머지 넷 + 로그인 복귀 + 배치 항목 행 줄�
   받기 전이라 마운트와 신원이 비어 있고 다음 보고(60초)에서 채워진다. 세 노드의 마운트가 노드 화면에 다시 보인 뒤 새 작업을 낸다. 처방 후보: 첫 설정을
   받은 에이전트가 곧바로 한 번 더 보고한다.
 
+### 정책 기본값·배치 지정 상한 후속 — 2026-12-15 (dms-k8s 740eb78f 이식)
+
+CHANGELOG 「정책 기본값·배치 지정 상한 분리 + 줄어든 단계 표시」. 지금 동작은 `placement.resolve_fanout`·`placement.batch_limit` docstring 과
+`repositories.control.ControlRepository.upsert_policy` docstring, 운영은 deploy/README §12h.
+
+- 🔧 **정책 기본값 칸 자체의 변조 검증** — 배치 지정 상한은 계획 때 검사하지만(`placement.batch_limit` — int 아님·bool·1 미만·위생 상한 초과 → `invalid_policy`),
+  기본값 칸(`max_nodes`·`procs_per_node`)은 지금도 읽은 그대로 쓴다. 저장 경로(`routes_policies.PolicyBody` — `max_nodes` ≥ 1, `procs_per_node` 1..1024)는 막지만
+  DB 가 신뢰 경계다 — 행을 직접 고친 0·음수·1024 초과는 계획을 통과해 늦게(빌더 `ValueError` → `submit_failed`) 불투명하게 끝난다(코드 읽기). 처방: 같은 판정을
+  기본값에도(`invalid_policy` 거부 — `is None`·bool 구분).
+- 📝 **기존 정책 칸의 int4 상한·큐 이름 검증은 이식하지 않았다**(이식 범위 밖 — dms-k8s 2026-11-11 묶음) — 새 칸 `override_max_nodes` 만 1..2147483647 로 막는다.
+  ssc 의 `max_nodes`·`preview_timeout_seconds`·`execution_timeout_seconds` 는 상한이 없어 2147483647 을 넘는 값이 검증을 통과한 뒤 PostgreSQL 22003 → 처리되지 않은 500
+  이 되고(테스트 DB 는 SQLite 라 못 잡는다), `queue` 는 이름 규칙 밖 값도 저장된다(전부터). 처방: dms-k8s 의 `PolicyBody` 상한·`_QUEUE_RE` 를 따로 이식할지 결정.
+- 🔧 **단건 `RequestBody`·`BatchExecutionBody` 가 모르는 키를 버린다** — pydantic 기본(extra 무시)이라 단건 제출에 `node_count`·`procs_per_node` 를 실어도 조용히
+  빠지고(단건은 기본값 — 지정 칸이 없다는 것은 포탈 문구만 말한다), 실행 설정 PATCH 의 오타 키도 성공처럼 빠진다. 처방: `extra='forbid'`(422). 먼저 옛 포탈 탭·운영
+  스크립트가 싣는 키가 있는지 본다(롤링 배포 중 옛 탭이 422 를 받는다).
+- 🔒 **정책 기본값 올리기도 세션 전용?** — 배치 지정 상한 올리기 게이트(`PolicyRaiseForbidden`)는 상한 **칸**만 본다. 실효 상한이 max(기본값, 상한)이라
+  공유 토큰이 기본값을 올리면 배치가 받을 수 있는 값도 함께 오르고, 기본값을 올렸다 내리며 상한 칸을 남기는 두 번의 PUT 도 통과한다(dms-k8s 2026-12-15 재검토 —
+  기존 능력이라 문서를 그 범위로 썼다). 완전한 경계로 하려면 토큰이면 「새 실효 상한 max(새 기본값, 새 상한) > 옛 실효 상한」 을 403 으로 — 토큰의 기본값 올리기를
+  막는 동작 변경이라 사용자 결정 필요(에이전트는 정책 경로를 부르지 않는다 — 운영 스크립트·deploy/README §6 시드는 공유 토큰으로 기본값을 쓴다).
+- 🔧 **배치 자식 이벤트 양** — `fanout_clamped_to_policy` 는 계획마다 1건이라 같은 지정으로 잘리는 배치는 자식 수만큼 같은 info 이벤트가 쌓인다(배치 단위 삭제 상한
+  5만 항목 배치면 5만 건 — `DMS_EVENT_RETENTION_DAYS` 기본 30일 보존, 요청 삭제가 함께 지워 고아는 없다). 같은 사실이 자식마다 worker_pool `fanout_limits` 에 이미 있다.
+  처방 후보: 배치 자식은 배치·회차당 한 번만, 또는 배치 상세에 묶어 보이고 이벤트는 생략.
+- 🔧 **`fanout_limits` 의 kind 어휘가 서버·포탈 공용 사례 밖이다**(2026-12-15 이식 검토, dms-k8s 도 같다) — 공용 사례(`fanoutLimitCases.json`)는 `batch_limit` 만
+  묶는다. `resolve_fanout` 이 쓰는 kind(`default`·`batch`·`cpu_unknown`)와 포탈 `jobTool.policyStep` 이 읽는 kind 는 각자 손으로 쓴 픽스처로만 고정돼, 서버 쪽 이름만
+  바꾸면(planner·pytest 까지 고쳐) vitest 는 초록인 채 포탈이 「프로세스: 지정 → …」 줄을 조용히 생략한다 — 이 기능이 드러내려던 침묵. 처방: 공용 사례에
+  `kinds`(면별 목록)를 두고 pytest 는 `resolve_fanout` 이 낼 수 있는 kind 가 그 안에 있는지, vitest 는 그 kind 마다 `policyStep` 이 null 이 아닌지 단언(두 라인 함께).
+- 🔧 **CPU 상한 모름 노드와 아는 노드가 동점이면 모름 노드를 고른다**(같은 검토, dms-k8s 도 같다) — 기본값 위 지정의 `_pick_nodes` 는 노드마다 기대값(모름 =
+  접힐 기본값)으로 줄 세운다. 예: 기본 8 · 상한 16, 노드 2 · 프로세스 12 지정, 후보 a(모름)·b(6)·c(6) → [a, b] 를 골라 「지정 12 → 정책 기본값 8(노드 CPU 상한 모름)
+  → 노드 CPU 상한 6」, [b, c] 였어도 6 이고 상한을 다 알아 「→ 노드 CPU 상한 6」 한 단계였다. 실효값은 같지만 화면과 §12h-4 가 운영자를 모름 노드 a 의 에이전트로
+  보낸다. 처방 후보: 집합 최솟값이 같으면 상한을 다 아는 집합을 고른다(두 라인 함께 — `test_node_cpu_cap` 의 순서 시험도).
+- 📝 **정책 창 「배치 지정 상한」 노드 칸의 접근 이름이 nsync 의 보이는 라벨 「노드(면당)」를 담지 않는다**(같은 검토, dms-k8s 도 같다) — 접근 이름은
+  「배치 지정 상한: 최대 노드」(시험·e2e 가 정확히 일치로 찾는다)라 nsync 에서 WCAG 2.5.3(Label in Name)에 어긋나고, 보이는 라벨에서 뺀 「최대」가 남아 있다. 면당이라는
+  뜻은 묶음 설명이 말한다. 처방: `배치 지정 상한: 노드${nsync ? "(면당)" : ""}` + vitest·e2e 찾기 넷 수정(두 라인 함께).
+- ~~**정책 upsert 를 UPDATE 로**~~ — **해소**(같은 묶음) — 잠근 행 병합이 PostgreSQL 에서 직렬화되려면 DELETE+INSERT 로는 안 돼서 「잠근 행 전 칸 UPDATE, 없으면
+  INSERT」 로 바꿨다(`ControlRepository.upsert_policy` docstring). 그래서 **다음에** 정책 칸을 더할 때부터는 그 칸을 모르는 옛 이미지가 저장해도 남는다(이번 두 칸은
+  이 기능 전 이미지(d213 등)의 DELETE+INSERT 코드라 deploy/README §12h-5 의 롤백 노트 그대로).
+- ~~**잠근 행 병합은 SQL 모양으로만 고정돼 있다**~~ — **해소**(ssc 이식 때) — 두 연결 PostgreSQL 경합 시험
+  `tests/test_repo_control.py::test_pg_a_keep_save_waits_for_a_concurrent_raise_and_keeps_it`(PG 갈래 전용): 연결 A 가 상한 32 를 저장하다 행을 잠근 채 멈추고
+  연결 B 의 「유지」 저장이 그 잠금을 기다렸다가 32 를 유지하는지 본다. FOR UPDATE 를 빼거나 DELETE+INSERT 로 되돌리면 빨갛다(변이 확인). dms-k8s 에는 아직 없다.
+
 ## 2. 의도적 보류 (결정 — "미구현"이 아님)
 
 - ⏸ **회원가입 메일 인증** — 더미(email 기록만, 검증 없음, `routes_auth.py::signup`).

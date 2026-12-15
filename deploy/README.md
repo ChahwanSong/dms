@@ -569,10 +569,12 @@ curl -sf -X POST "$API/api/admin/storages" "${AUTH[@]}" -H 'content-type: applic
 
 # policies -- tool names per repositories/control.py POLICY_TOOLS =
 # ("scan", "dsync", "nsync", "rm")  (note: "dsync", not "sync")
-# 주의(2026-10-16): 워커는 procs_per_node 만큼 CPU 코어를 **실제로 요청**한다(limits 없음, launcher 100m). planner·stepper 가
+# 주의(2026-10-16): 워커는 노드당 프로세스 수만큼 CPU 코어를 **실제로 요청**한다(limits 없음, launcher 100m — 노드당 프로세스는
+# 정책 기본값 procs_per_node, 배치가 지정하면 배치 지정 상한 override_max_procs_per_node 까지, §12h). planner·stepper 가
 # 노드당 프로세스를 floor((노드 allocatable − 100m − DMS_NODE_CPU_RESERVE_MILLICORES) / 1000) 코어로 줄이므로(그 노드가 1코어도
 # 못 담으면 후보에서 빠지고, 다 빠지면 node_cpu_insufficient 로 거부) 상한을 아는 동안엔 값이 커도 잡이 영구 Pending 이 되지
-# 않고, 화면엔 「요청 N → 노드 CPU 상한 M」으로 줄어든 값이 보인다. 상한을 모르는 창(에이전트 롤아웃 중 옛 에이전트 보고가
+# 않고, 화면엔 실행 도구 줄 아래 「프로세스: 정책 기본값 N → 노드 CPU 상한 M」(배치가 지정했으면 「프로세스: 지정 A → 정책 상한 L →
+# 노드 CPU 상한 M」, 2026-12-15)으로 줄어든 값이 보인다. 상한을 모르는 창(에이전트 롤아웃 중 옛 에이전트 보고가
 # 남은 노드·에이전트 재시작 직후 첫 Node 읽기 실패 -- 그 뒤의 읽기 실패는 에이전트가 마지막 값을 이어 싣는다)에 제출된
 # 미리보기·실행은 줄지 않고 나가 Volcano 에서 기다리다, 상한이 알려지는 순간 stepper 가 회수하고
 # node_cpu_insufficient_at_step 으로 끝낸다(자동으로 줄여 다시 내지 않는다 -- 다시 제출). 의도대로 돌리려면
@@ -582,6 +584,10 @@ curl -sf -X POST "$API/api/admin/storages" "${AUTH[@]}" -H 'content-type: applic
 # 43200(12h, 마이그레이션 시드·테스트베드 라이브 값)을 명시한다. 사전 점검·실행 직전 재점검 파드는 이 값과 무관하게 고정
 # 10분(stepper.PREFLIGHT_DEADLINE_SECONDS)이고 scan(미리보기 없음)은 이 값을 쓰지 않는다. 아래 execution_timeout_seconds 의
 # 3600(1h)은 작은 시험용 예시값이다 -- 시드는 86400(24h)이고, 넘기면 실행이 TimedOut 으로 끊긴다(rm·sync 는 일부만 반영된 채).
+# 배치 지정 상한(2026-12-15, §12h): max_nodes·procs_per_node 는 **정책 기본값**(단건 작업과 노드·프로세스를 비운 배치)이고,
+# override_max_nodes·override_max_procs_per_node 는 배치가 지정했을 때 올라갈 수 있는 끝이다(NULL = 기본값과 같음, 시드하지 않는다).
+# PUT 의 다른 칸은 전체 치환이지만 이 두 칸만 키를 빼면 지금 값 유지다 -- 아래 시드는 상한을 건드리지 않는다(유지한 상한이 새
+# 기본값 이하가 되면 NULL 로 접힌다). 상한 올리기는 세션 관리자만이라 이 공유 토큰 시드로는 정하지 않는다(403 admin_session_required).
 for tool in scan dsync nsync rm; do
   curl -sf -X PUT "$API/api/admin/policies/$tool" "${AUTH[@]}" -H 'content-type: application/json' -d '{
     "max_nodes": 3, "procs_per_node": 2, "queue": "dms-data",
@@ -1035,6 +1041,8 @@ fail-open이라(설계 §7 — 같은 태그는 409, 3)) 존재하지 않는 태
 돌려준다) 이미지 관리의 「사용 중 태그」 보호가 풀린다 — 되돌린 동안 이미지 관리에서 태그를 지우지 않는다. 되돌림은 그 버전의 원래 태그로 낸다(옛 릴리스는 태그만 쓴다).
 설치 호스트의 체크아웃까지 옛 커밋으로 내리면 values.env 의 태그를 `live` 가 아니라 명시 태그로 둔다(옛 `render.sh` 는 digest 를 태그로 읽는다).
 `dms-api`·`dms-controller` 를 함께 되돌린다. 일시중단된 배치가 있으면 **먼저** 비운다(§12g-4). `releases.digest`·`releases.redeploy` 칸과 어노테이션 `dms.io/redeploy` 는 옛 이미지에 무해하다.
+**정책 배치 지정 상한이 든 이미지(2026-12-15~)에서 그 전 태그로 되돌릴 때**: 옛 이미지는 상한을 보지 않고(기본값보다 큰 배치 지정이 다시 조용히 잘린다),
+되돌린 동안 정책을 한 번이라도 저장하면 두 칸이 지워진다 — §12h-5.
 
 ### 실증 체크리스트 (설계 §11 — 테스트베드에서 수행)
 
@@ -1788,6 +1796,91 @@ LDAP: 생략 자식의 LDAP 재확인 지점은 preflight·exec_preflight·execu
   SELECT batch_id, status FROM batches WHERE status IN ('Pausing', 'Paused');
   ```
   이어 §9 7) 의 digest 고정 주의를 따르고, `dms-api` 와 `dms-controller` 를 함께 되돌린다.
+
+---
+
+## 12h. 정책 기본값·배치 지정 상한 운영 (2026-12-15, dms-k8s 이식)
+
+도구 정책(scan·dsync·nsync·rm)의 노드 수·노드당 프로세스가 둘로 나뉜다. 기존 칸 `max_nodes`·`procs_per_node` 는 **정책 기본값**이다(단건 작업과
+노드·프로세스를 비운 배치가 쓴다). 새 칸 `override_max_nodes`·`override_max_procs_per_node` 는 **배치 지정 상한**이다 — 배치가 노드 수·노드당
+프로세스를 **지정**했을 때 그 값이 올라갈 수 있는 끝이고, NULL 이면 기본값과 같다. 배치 자식에 적용되는 값 = min(지정, max(기본값, 상한))이고,
+노드당 프로세스는 그 뒤 노드 CPU 상한으로 더 줄어들 수 있다. 단건 작업에는 상한이 쓰이지 않는다(지정할 칸이 없다).
+
+이유: 프로덕션 배치 sr5_500 이 노드당 프로세스 32 를 지정했는데 모든 자식이 8 로 돌았다 — 값은 자식 payload 까지 전달됐고, planner 가
+min(정책 `procs_per_node`, 지정)(dsync 시드 8)으로 잘랐는데 그 사실이 화면 어디에도 없었다. 지금 동작의 원문은 `placement.resolve_fanout`·
+`placement.batch_limit`·`ControlRepository.upsert_policy` docstring, 불변식은 `docs/ARCHITECTURE.md` §6 「노드·프로세스 한도」다. 새 env·설정 키는 없다.
+`policies` 에 칸 둘이 생긴다(마이그레이션이 자동으로 더하고 NULL 로 시작한다 — 업그레이드한 사이트의 기존 정책은 동작이 그대로다).
+
+### 12h-1. 정하기·저장 규칙
+
+- 포탈 관리 → 정책 → 도구 행 「수정」의 「배치 지정 상한 — 배치가 노드·프로세스를 지정할 때」 칸(비우면 기본값과 같음). 정책 목록은 「노드(기본 / 배치 지정 상한)」·
+  「노드당 프로세스(기본 / 배치 지정 상한)」로 보인다. 보통 고칠 것은 여전히 기본값 `procs_per_node` 하나다(노드 CPU 상한 이하로 — §6 주석). 배치에서 기본값보다
+  크게 돌려야 할 때만 상한을 정한다(먼저 12h-3 큐 용량·12h-5 롤아웃을 본다).
+- 범위는 노드 1..2147483647 · 프로세스 1..1024. 기본값보다 작으면 422 `policy_override_below_default`, 기본값과 같으면 NULL 로 저장한다(같은 뜻).
+- `PUT /api/admin/policies/{tool}` 의 다른 칸은 지금처럼 **전체 치환**이다(보내지 않은 칸은 기본값, `preview_timeout_seconds` 를 빼면 null — §6 주석).
+  **예외는 이 두 칸**이다 — 칸마다 따로: 키가 없으면 **지금 값 유지**, 명시 `null` 이면 비움(NULL = 기본값과 같음), 값이면 그 값. 롤링 배포 중 두 칸을 모르는
+  옛 포탈 탭의 저장이 관리자가 정한 상한을 지우지 않게 하려는 것이다. 병합은 같은 트랜잭션에서 잠근 행 위에서 한다(PostgreSQL `FOR UPDATE` + 있는 행은 전 칸
+  UPDATE — 예전의 DELETE+INSERT 는 지운 행이 기다리던 쪽에 「없음」으로 보여 동시 저장이 서로의 상한을 지울 수 있었다).
+- 보내지 않아 유지된 상한이 새 기본값 이하가 되면(기본값을 올린 저장) NULL 로 저장한다(422 가 아니다 — 감사 행 `policy/upsert` 의 before·after 에 남는다).
+- API 로 고칠 때는 GET 한 행에서 바꿀 칸만 고쳐 그대로 PUT 한다:
+
+  ```bash
+  TOOL=dsync                                          # scan · dsync · nsync · rm 중 하나씩
+  curl -sf "$API/api/admin/policies/$TOOL" "${AUTH[@]}" > policy.json
+  python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); p["procs_per_node"]=int(sys.argv[2]); json.dump(p,open(sys.argv[1],"w"))' policy.json <노드 CPU 상한 이하>
+  curl -sf -X PUT "$API/api/admin/policies/$TOOL" "${AUTH[@]}" -H 'content-type: application/json' -d @policy.json
+  # 성공: 응답의 procs_per_node 가 바뀌고 preview_timeout_seconds·execution_timeout_seconds·override_* 는 그대로다
+  # GET 이 준 override_* 도 그대로 실려 가므로(명시값) procs_per_node 를 override_max_procs_per_node 보다 크게 올리면 422
+  # policy_override_below_default — 같은 파일에서 그 칸을 null 로 두거나 더 큰 값으로(더 큰 값 = 올리기 → 세션 관리자, 포탈에서) 함께 고친다
+  ```
+
+### 12h-2. 누가 올리나 — 세션 관리자와 공유 토큰
+
+- 저장할 상한이 지금 실효 상한(옛 행의 max(기본값, 상한), 행이 없었으면 새 기본값)보다 크면 — **올리기는 세션 관리자만**이다. 공유 토큰이면 403
+  `admin_session_required`(`routes_policies` ← `PolicyRaiseForbidden`). 이 상한의 유일한 효과는 배치 자식의 실효 자원인데(배치는 특권 게이트로만 만든다 — 자식은
+  보통 root, 요청자가 root 자격을 잃었으면 그 사람의 LDAP 신원으로 돌고 그때도 이 상한이 걸린다), 배치 실행 설정은 특권 3중
+  게이트라 모든 노드 에이전트가 가진 토큰이 정책 화면에서 「배치만」 키우는 손잡이를 새로 쥐지 못하게 한 것이다.
+- 낮추기·비우기·기본값 변경은 지금처럼 토큰도 된다(`require_admin`).
+- **완전한 경계가 아니다.** 이 게이트는 배치 지정 상한 칸만 본다. 실효 상한이 max(기본값, 상한)이라 **토큰이 기본값을 올리면 배치가 받을 수 있는 값도 함께
+  오른다**(모든 잡에 보이게 걸리는 기존 능력 — 이 변경 전에도 같았다). 기본값을 올렸다가 내리며 상한 칸을 남기는 두 번의 PUT 도 실효 상한을 넘지 않으니
+  통과한다. 기본값 올리기까지 세션 전용으로 막을지는 BACKLOG.
+
+### 12h-3. 큐 용량·노드 CPU 상한
+
+- 배치 지정 상한 노드 × 노드당 프로세스만큼의 코어(+ launcher 100m)를 그 정책의 `queue` 가 받을 수 있어야 한다. **nsync 는 2배**다 — 노드 한도가 면당(소스·목적지
+  각각)이고 gang 하나가 양면을 다 쥐어 2 × 노드 × 프로세스. 넘으면 그 배치 잡은 큐에 들어가지 못하고 기다린다(데이터 잡에는 Pending 상한이 없다). base Queue
+  `dms-data`(`deploy/k8s/05-volcano-queue-priorityclass.yaml`)에는 capability 가 없어 클러스터 총량이 한도지만, 사이트가 그 큐에 capability 를 주거나 다른 큐에
+  guarantee 를 주면 그 값과 맞춘다.
+- 노드당 프로세스는 상한 안에서도 노드 CPU 상한(§6 주석)으로 줄어든다. 고른 노드 중 하나라도 상한을 모르면(옛 에이전트 보고·재시작 직후, worker_pool
+  `cpu_cap_known: false`) **기본값보다 올리지 않는다** — 모름으로 1024 까지 열면 영구 Pending gang 이 큐 예약을 쥔다. 테스트베드 워커는 노드 CPU 상한이 1 이라
+  노드당 프로세스는 늘 1 로 접힌다(상한의 실증은 노드 수로 한다).
+- **ssc 고유 — 신원 전파 유예(planner 6b)**: 요청자 LDAP 신원으로 도는 배치 자식(요청자가 root 자격을 잃은 배치)이 노드 수를 지정하면, 신원이 아직 전파되지 않은
+  노드가 있는 동안 planner 는 **min(지정, 배치 지정 상한)** 대수가 준비될 때까지 기다린다(요청 생성부터 `DMS_PLANNER_IDENTITY_GRACE_SECONDS`, 기본 300초 —
+  지나면 있는 만큼으로 계획한다). 예전엔 목표가 정책 기본값이라 기본값 위로 지정한 자식이 전파 중 기본값 대수로 굳을 수 있었다. root 로 도는 자식은 기다리지 않는다.
+
+### 12h-4. 줄어든 값 읽기 — 「설정을 바꿨는데 적용되지 않는 것 같다」
+
+- 작업 상세·배치 항목의 실행 도구 줄(예: 「dsync · 1 노드 × 8 프로세스」) 아래에 줄어든 단계가 줄마다 보인다: 「프로세스: 지정 32 → 정책 상한 16 → 노드 CPU 상한 8」,
+  지정 없이 CPU 로만 줄었으면 「프로세스: 정책 기본값 8 → 노드 CPU 상한 1」, 상한을 몰라 접었으면 「프로세스: 지정 32 → 정책 기본값 8(노드 CPU 상한 모름)」, 노드는 「노드: 지정 A →
+  정책 상한 L → 쓸 수 있는 노드 N」(nsync 는 「노드(소스·목적지 각각)」 — 후보가 모자라 준 것은 정책 탓이 아니라 따로 말한다). 이 기능 전에 계획된 잡은 정책 단계를
+  모른다(CPU 로 줄었을 때만 라벨 없이 「프로세스: N → 노드 CPU 상한 M」).
+- 진단 이벤트: `fanout_clamped_to_policy`(planner — 정책 단계가 지정값을 실제로 줄였을 때 1회)·`procs_clamped_to_node_cpu`(planner·stepper).
+- 정책 상한이면 정책의 배치 지정 상한을(세션 관리자), 「노드 CPU 상한 모름」이면 그 노드 에이전트의 노드 CPU 보고를 본다. 배치 상세 「실행 설정」의 노드·프로세스
+  값 아래 「지금 정책으로는 …」 줄과 배치 만들기·실행 설정 창의 경고가 다음 재실행에 얼마가 적용될지 미리 말한다.
+- **적용 시점**: 바뀐 정책은 이후 계획되는 작업부터다. 진행 중 배치의 아직 시작하지 않은 항목도 받고(자식을 만들 때 계획된다), 이미 계획된 항목(미리보기 확인
+  대기 포함)은 그대로다 — 그 항목까지 바꾸려면 배치를 취소하고 다시 실행한다(끝난 배치는 전체 재실행).
+
+### 12h-5. 롤아웃·되돌리기 (코드 읽기 — **미검증**)
+
+- **바뀌는 이미지는 dms 하나**(dms-api·dms-controller, 포탈 포함)다 — 에이전트·잡 이미지는 그대로다. 칸 둘은 initContainer `migrate` 가 자동으로 더한다(손 작업 없음).
+- **롤아웃 순서**: dms-api 와 dms-controller 가 **둘 다** 이 버전으로 `Applied` 된 뒤에 상한을 정한다. 옛 api 는 모르는 키를 버리고 행을 다시 써서(DELETE+INSERT)
+  두 칸을 NULL 로 만든다 — 새 포탈은 저장 응답에 두 키가 없거나 보낸 값(정규화 뒤)과 다르면 창을 닫지 않고 「서버가 아직 배치 지정 상한을 모르는 버전입니다(배포 중)
+  — 잠시 뒤 다시 저장하세요」를 보인다. 옛 controller(planner)는 상한을 보지 않으므로 그 사이 계획된 배치 자식은 기본값으로 굳는다(stepper 는 줄이기만 한다) — 그
+  항목은 롤아웃 뒤 배치를 취소하고 다시 실행해야 바뀐다(끝난 배치는 전체 재실행). 롤아웃 몇십 초 사이 옛 api 와 새 api 가 같은 도구 정책을 **동시에** 저장하면
+  새 쪽이 500 일 수 있다(옛 DELETE+INSERT 와 겹친 기본키 충돌 — 저장은 롤백되고 다시 저장하면 된다. 이 기능 전에도 동시 저장끼리는 같았다).
+- **이 기능 전 이미지(d213 등)로 되돌리기**: 옛 이미지는 두 칸을 쓰지 않는다(기본값이 곧 상한 — 예전 동작, 기본값보다 큰 지정은 다시 조용히 잘린다). 되돌린 동안
+  그 도구의 정책을 **한 번이라도 저장하면** 두 칸이 NULL 로 지워진다(옛 upsert 가 두 칸을 모른다 — 지워지기 전 값은 그 저장의 감사 행 before 에 남는다). 다시 올린
+  뒤 정책 화면에서 다시 정한다. 칸 자체는 남고 옛 이미지에 무해하다. 되돌릴 때는 §9 7) 의 digest 고정 주의를 따르고 `dms-api` 와 `dms-controller` 를 함께 되돌린다.
 
 ---
 

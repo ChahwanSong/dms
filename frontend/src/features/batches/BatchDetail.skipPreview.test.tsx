@@ -19,6 +19,8 @@ import { SKIP_BINDING_NOTE, SKIP_RM_KIND_NOTE } from "./skipPreviewText";
 const server = setupServer(
   http.get("/api/user/storages", () => HttpResponse.json([])),
   http.get("/api/user/requests/:rid/jobs", () => HttpResponse.json([])),
+  // 실행 설정(BatchSettings)·실행 설정 변경 창이 정책 배치 지정 상한을 읽는다(2026-12-15) -- 기본은 빈 목록(숫자 경고 없음).
+  http.get("/api/admin/policies", () => HttpResponse.json([])),
   http.get("/api/auth/me", () => HttpResponse.json({ actor: "ops", role: "admin", can_run_as_root: true })));
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
 

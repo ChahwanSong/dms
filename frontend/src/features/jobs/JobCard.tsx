@@ -5,7 +5,7 @@ import { StatusPill } from "../../components/ui/StatusPill";
 import { CancelButton } from "../../components/ui/CancelButton";
 import { isTerminal, jobPill } from "../../lib/jobState";
 import { ApiError, reasonText } from "../../lib/api";
-import { toolSummary } from "../../lib/jobTool";
+import { fanoutNotes, toolSummary } from "../../lib/jobTool";
 import type { DataJob } from "../../lib/types";
 import type { useCancelJob } from "./useJobs";
 import { Timeline } from "./Timeline";
@@ -19,10 +19,18 @@ import { FOCUS_RING } from "./ui";
 // 두 배지가 서로 상태처럼 읽힌다. 식별자 옆의 작은 중립 라벨로 붙인다 -- 글자색은 ink/70(흰 카드 4.94:1, AA).
 // 예전 관례였던 text-muted(#888, 3.54:1)는 장식 전용이다(스펙 §9, 리뷰 3차: 도구 이름은 의미 있는 글자다).
 // 모름(계획 전)이면 아무것도 그리지 않는다 — "—" 도 거짓 표시다(null≠0).
+// 줄어든 단계(지정 → 정책 → 노드 CPU 상한, 2026-12-15 lib/jobTool.fanoutNotes)는 머리 아래 줄마다 -- 한 줄 문자열에 붙이면 375 폭에서
+// 「프로세/스」처럼 낱자 단위로 끊겼다(break-keep).
 export function ToolLabel({ job }: { job: DataJob }) {
   const text = toolSummary(job);
   if (text === null) return null;
-  return <span className="text-xs text-ink/70">{text}</span>;
+  const notes = fanoutNotes(job.worker_pool);
+  return (
+    <span className="min-w-0 text-xs text-ink/70">
+      {text}
+      {notes.map((n) => <span key={n} className="block break-keep">{n}</span>)}
+    </span>
+  );
 }
 
 // 잡 자신의 상태 전이 목록은 기본으로 접는다 -- 단계 구획이 같은 사실(언제 어느 단계였나)을 이미 말하고, 펼친

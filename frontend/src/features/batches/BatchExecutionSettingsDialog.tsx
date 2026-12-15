@@ -3,9 +3,10 @@ import { Dialog } from "../../components/ui/Dialog";
 import { Button } from "../../components/ui/Button";
 import { field } from "../jobs/formFields";
 import {
-  CHMOD_RE, chownFieldError, DIRECT_HELP, directBufsizeError, intFieldError, OPEN_NOATIME_HELP, QUIET_HELP,
-  scanIntFieldError, syncIntFieldError, SCAN_INT_FIELDS, SYNC_INT_FIELDS, SYNC_OPTION_HELP,
+  BATCH_FANOUT_MAX, CHMOD_RE, chownFieldError, DIRECT_HELP, directBufsizeError, fanoutClampNote, intFieldError, OPEN_NOATIME_HELP,
+  QUIET_HELP, scanIntFieldError, syncIntFieldError, SCAN_INT_FIELDS, SYNC_INT_FIELDS, SYNC_OPTION_HELP,
 } from "../jobs/optionRules";
+import { usePolicies } from "../policies/usePolicies";
 import { ApiError } from "../../lib/api";
 import type { Batch } from "../../lib/types";
 import { autoConfirmable, skipPreviewable, skipPreviewLive, useUpdateBatchExecution, type BatchExecutionBody } from "./useBatches";
@@ -17,8 +18,8 @@ import { SKIP_ACK_TEXT_RM, SKIP_ACK_TEXT_SYNC, SKIP_BINDING_NOTE, SKIP_RM_KIND_N
 // 옵션 등을 바꿀 수 있어야 한다). 서버 PATCH /execution — 바뀐 값은 **다음 재실행**의 자식부터 적용되고 이미 끝난
 // 항목의 기록은 그대로다(orchestrator 가 자식을 만들 때 배치 행을 읽는다). 실행 신원·연산·항목은 여기 없다.
 //
-// 입력 규칙은 배치 생성 폼(BatchCreate)과 같은 출처(optionRules)다 — 노드 수·노드당 프로세스 1..64, 동시 실행 1..64
-// 필수, 옵션 범위·chmod·chown(숫자 uid:gid). 최종 심판은 서버 422.
+// 입력 규칙은 배치 생성 폼(BatchCreate)과 같은 출처(optionRules)다 — 노드 수·노드당 프로세스 1..1024(서버 위생 상한 -- 실제
+// 한도는 정책 배치 지정 상한, 2026-12-15), 동시 실행 1..64 필수, 옵션 범위·chmod·chown(숫자 uid:gid). 최종 심판은 서버 422.
 // options 는 통째 교체 계약이다. 아래 키 집합은 서버 옵션 스펙(domain._OPTION_SPECS)과 **같다**(계약 테스트
 // test_batch_execution_dialog_contract 가 고정) — 그래서 이 화면이 모르는 키는 서버가 unknown_option 으로 거부하는
 // 옛 옵션(예: scan top_k)뿐이고, 남겨 보내면 저장이 늘 422 다. 모르는 키는 "저장하면 빠집니다"로 보여 주고 뺀다
@@ -58,7 +59,7 @@ interface Form {
 }
 
 // 폼 초기값 = 지금 배치 행. 키가 없는 정수 옵션은 "" (= 서버 기본) — 생성 폼처럼 기본값을 프리필하지 않는다: 그
-// 배치가 실제로 무엇을 저장했는지(키 없음)를 그대로 보여 주는 편이 정직하다. null 실행 제어도 "" (= 정책 기본).
+// 배치가 실제로 무엇을 저장했는지(키 없음)를 그대로 보여 주는 편이 정직하다. null 실행 제어도 "" (= 정책 기본값).
 function initialForm(b: Batch): Form {
   const op = opOf(b);
   const o = b.options ?? {};
@@ -74,6 +75,10 @@ function initialForm(b: Batch): Form {
     skip: skipPreviewLive(b),
   };
 }
+
+// 노드·프로세스 칸의 늘 참인 규칙(정책을 못 읽어도) -- 숫자 경고는 정책을 읽었을 때만 칸 아래에 붙는다.
+export const EXEC_FANOUT_NOTE = "비우면 정책 기본값, 지정한 값은 정책의 배치 지정 상한까지만 적용됩니다 — 노드당 프로세스는 계획 때 "
+  + "노드 CPU 상한으로 더 줄어들 수 있습니다.";
 
 // 서버가 거부하는 옛 옵션 키(저장하면 빠진다)
 const droppedKeys = (b: Batch): string[] =>
@@ -137,6 +142,10 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
   const op = opOf(b);
   const meQ = useMe();
   const me = meQ.data?.actor ?? null;
+  // 정책은 열릴 때만 읽는다(닫힌 창이 배치 상세마다 조회하지 않게 -- 같은 키라 상세의 실행 설정이 읽어 둔 값이 있으면 그것을 쓴다).
+  // 숫자 경고(fanoutClampNote)는 읽었을 때만이고, 로딩·실패면 아래 늘 참인 문장만 남는다.
+  const policiesQ = usePolicies(open);
+  const byTool = policiesQ.data === undefined ? undefined : new Map(policiesQ.data.map((p) => [p.tool, p]));
   const sk = skipState(b, f, op, me);
   // 꺼진(사람 끄기·자동 일시정지) 스케줄은 돌지 않고 다시 켤 때 지금 배치로 새로 동의·지문을 받는다 -- 일시정지 문장은 켜진 스케줄에만.
   const scheduleOn = b.schedule != null && scheduleEnabled(b.schedule.enabled);
@@ -149,12 +158,15 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
   const mcError = f.mc.trim() === ""
     ? "동시 실행 상한은 1..64 범위의 정수여야 합니다"
     : intFieldError("동시 실행 상한", f.mc, 1, 64);
-  // 1..64 는 생성 폼과 같은 화면 상한(서버 위생 상한은 1024). 저장된 값을 그대로 두면 검사하지 않는다 — API 로 만든
-  // 배치의 100 같은 유효값이 다른 설정(예: chown 고치기)까지 막지 않게.
+  // 범위는 생성 폼과 같은 화면 상한 = 서버 위생 상한 1..1024(2026-12-15 -- 예전 1..64 는 배치 지정 상한에 닿지 못했다). 저장된
+  // 값을 그대로 두면 검사하지 않는다 — 옛 행의 이상한 값이 다른 설정(예: chown 고치기)까지 막지 않게.
   const keptOr = (raw: string, stored: number | null | undefined, label: string) =>
-    raw.trim() === String(stored ?? "") ? null : intFieldError(label, raw, 1, 64);
+    raw.trim() === String(stored ?? "") ? null : intFieldError(label, raw, 1, BATCH_FANOUT_MAX);
   const nodeCountError = keptOr(f.nodeCount, b.node_count, "노드 수");
   const procsPerNodeError = keptOr(f.procsPerNode, b.procs_per_node, "노드당 프로세스 수");
+  // 지정이 정책 상한을 넘으면 그 예고(생성 화면과 같은 함수·문장). 오류인 칸은 오류가 먼저 말한다.
+  const nodeCountClamp = nodeCountError === null ? fanoutClampNote(byTool, op, "node_count", f.nodeCount) : null;
+  const procsPerNodeClamp = procsPerNodeError === null ? fanoutClampNote(byTool, op, "procs_per_node", f.procsPerNode) : null;
   // sync bufsize 는 범위 다음에 direct 정렬 조건(서버 422 direct_bufsize_misaligned 미러) -- 저장된 값이라도 걸면 막는다:
   // 그대로 두면 재실행마다 서버가 거부한다(옛 배치의 direct + 8 MiB 같은 조합을 고치는 길이 이 창이다).
   const intErrors = INTS[op].map((k) => (op === "scan"
@@ -218,26 +230,30 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
           <label className="text-sm block">우선순위
             <select aria-label="우선순위" className={field} value={f.priority}
                     onChange={(e) => setF({ ...f, priority: e.target.value })}>
-              <option value="">정책 기본</option>
+              <option value="">정책 기본값</option>
               <option value="low">low</option>
               <option value="mid">mid</option>
               <option value="high">high</option>
             </select>
           </label>
-          <label className="text-sm block">노드 수 (1..64, 빈값 = 정책 기본)
+          {/* 경고는 label 안(이 창의 오류 자리 -- 그리드가 items-end 가 아니라 칸 아래에 둬도 정렬이 깨지지 않는다). */}
+          <label className="text-sm block">노드 수 (선택)
             <input aria-label="노드 수" inputMode="numeric" className={field}
-                   placeholder="비우면 정책 기본"
+                   placeholder="비우면 정책 기본값"
                    value={f.nodeCount} onChange={(e) => setF({ ...f, nodeCount: e.target.value })} />
             {err(nodeCountError)}
+            {nodeCountClamp && <span className="mt-1 block text-xs text-muted break-keep">{nodeCountClamp}</span>}
           </label>
-          <label className="text-sm block">노드당 프로세스 수 (1..64, 빈값 = 정책 기본)
+          <label className="text-sm block">노드당 프로세스 (선택)
             <input aria-label="노드당 프로세스 수" inputMode="numeric" className={field}
-                   placeholder="비우면 정책 기본"
+                   placeholder="비우면 정책 기본값"
                    value={f.procsPerNode} onChange={(e) => setF({ ...f, procsPerNode: e.target.value })} />
             {err(procsPerNodeError)}
+            {procsPerNodeClamp && <span className="mt-1 block text-xs text-muted break-keep">{procsPerNodeClamp}</span>}
           </label>
         </div>
-        <p className="text-muted text-xs">요청 값은 정책 상한을 넘지 못합니다(정책보다 줄이기만 가능).</p>
+        {/* 정책 조회와 무관하게 늘 참인 문장(2026-12-15 -- 예전 「정책보다 줄이기만 가능」은 배치 지정 상한 뒤로 거짓이다). */}
+        <p className="text-muted text-xs break-keep">{EXEC_FANOUT_NOTE}</p>
 
         {autoConfirmable(op) && (
           <div className="space-y-1">

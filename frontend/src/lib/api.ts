@@ -173,6 +173,7 @@ export const REASON_MESSAGES: Record<string, string> = {
   invalid_priority: "우선순위 값이 올바르지 않습니다",
   invalid_denylist_subject_type: "대상 유형이 올바르지 않습니다",
   policy_not_found: "정책을 찾을 수 없습니다",
+  policy_override_below_default: "배치 지정 상한은 기본값보다 작을 수 없습니다 — 비우면 기본값과 같습니다",
   artifact_not_found: "아티팩트를 찾을 수 없습니다",
   artifact_too_large: "파일이 다운로드 상한을 넘습니다 — 관리자에게 문의하세요",
   invalid_phase: "알 수 없는 실행 단계입니다",
@@ -241,7 +242,7 @@ export const REASON_MESSAGES: Record<string, string> = {
   mail_settings_session_required: "메일 설정 변경·연결 확인·테스트 메일은 포탈에 로그인한 관리자만 할 수 있습니다(토큰 인증 불가)",
   accounts_session_required: "계정 생성·삭제·역할·비활성화 변경은 포탈에 로그인한 관리자만 할 수 있습니다(토큰 인증 불가)",
   privileged_account_protected: "특권 실행 목록에 있는 이름의 계정은 특권 실행 자격이 있는 관리자만 관리합니다(만들기·역할·비활성화·삭제) — 이 계정은 셀프 비밀번호 재설정도 쓸 수 없으니 특권 관리자에게 요청하세요",
-  admin_session_required: "빌드·릴리스·컨트롤 상태·레지스트리 삭제·결과 폴더(artifact base) 변경·노드 기록 삭제·작업 삭제는 포탈에 로그인한 관리자만 할 수 있습니다(토큰 인증 불가)",
+  admin_session_required: "빌드·릴리스·컨트롤 상태·레지스트리 삭제·결과 폴더(artifact base) 변경·노드 기록 삭제·작업 삭제·정책 배치 지정 상한 올리기는 포탈에 로그인한 관리자만 할 수 있습니다(토큰 인증 불가)",
   preview_round_required: "배치 확인에는 확인한 미리보기 회차가 필요합니다 — 화면을 새로고침한 뒤 「배치 확인」을 다시 여세요",
   batch_preview_changed: "확인 대화상자를 연 뒤 배치 내용이 바뀌었습니다(항목 추가·재실행으로 다시 미리보기됨) — 대화상자를 닫고 다시 열어 바뀐 내용을 검토하세요",
   // rm 배치 확인은 「되돌릴 수 없음」 동의를 본문에 실어야 한다(2026-10-21 -- 그 체크가 없는 옛 포탈 탭의 확인을 막는다).

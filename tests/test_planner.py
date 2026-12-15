@@ -271,7 +271,8 @@ def test_policy_max_nodes_trims_sync_candidates(db):
     assert len(wp["candidates"]["destination"]) == wp["destination_count"] == 2
 
 
-# --- 슬라이스 32: payload.node_count — min(정책, 요청) 캡 + fail-closed 방어 ---
+# --- 슬라이스 32: payload.node_count — 단건은 min(정책 기본값, 지정) 캡 + fail-closed 방어 ---
+# (배치 자식은 정책 배치 지정 상한까지 — 2026-12-15, 이 파일 끝 절)
 
 def test_payload_node_count_caps_candidates(db):
     repos = Repositories(db)
@@ -287,7 +288,7 @@ def test_payload_node_count_caps_candidates(db):
         priority="mid")
     assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
     wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
-    assert wp["node_count"] == 2                      # min(정책 3, 요청 2)
+    assert wp["node_count"] == 2                      # min(정책 기본값 3, 지정 2)
     assert wp["candidates"]["primary"] == ["n1", "n2"]  # 슬라이스도 축소
     assert wp["process_count"] == 16
 
@@ -312,7 +313,7 @@ def test_payload_node_count_tampered_rejects(db):
                                                            "invalid_node_count")
 
 
-# --- payload.procs_per_node — node_count 와 같은 min-캡 + fail-closed 방어 미러 ---
+# --- payload.procs_per_node — node_count 와 같은 캡(단건 = 정책 기본값까지) + fail-closed 방어 미러 ---
 
 def test_payload_procs_per_node_caps_process_count(db):
     repos = Repositories(db)
@@ -329,7 +330,7 @@ def test_payload_procs_per_node_caps_process_count(db):
     assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
     wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
     assert wp["node_count"] == 3                      # 노드 수는 불변(정책 max_nodes)
-    assert wp["process_count"] == 6                   # 3노드 × min(정책 8, 요청 2)
+    assert wp["process_count"] == 6                   # 3노드 × min(정책 기본값 8, 지정 2)
 
 
 def test_payload_procs_per_node_tampered_rejects(db):
@@ -1515,3 +1516,251 @@ def test_create_plan_and_job_is_all_or_nothing_on_crash(db):
     del repos.data_jobs._record_transition
     assert repos.requests.get(rid)["state"] == "Pending"
     assert _rows(db, "plans", rid) == [] and _rows(db, "data_jobs", rid) == []
+
+
+# --- 2026-12-15 정책 기본값·배치 지정 상한(placement 모듈 docstring) -- 배치 자식만 상한까지, 단건은 기본값, 줄어든 정책 단계는
+#     worker_pool.fanout_limits 와 이벤트 fanout_clamped_to_policy 로 남는다(조용히 줄이지 않는다 -- 프로덕션 sr5_500 사고). ---
+
+BATCH = "b" * 32
+
+
+def _seed_limited_policy(repos, tool="scan", *, max_nodes=3, procs_per_node=8, override_nodes=4, override_ppn=16):
+    repos.control.upsert_policy(tool, max_nodes=max_nodes, procs_per_node=procs_per_node, queue="dms-data",
+                                default_priority="mid", max_priority="high", preview_timeout_seconds=3600,
+                                execution_timeout_seconds=3600, enabled=True, actor="admin",
+                                override_max_nodes=override_nodes, override_max_procs_per_node=override_ppn)
+
+
+def _seed_report_cpu(repos, node, storage="s1", *, alloc=64000, tools=("dscan", "dsync", "nsync", "drm")):
+    """노드 CPU 상한을 아는 보고(allocatable 64 코어 → 상한 63). alloc None = 모름(옛 에이전트). alice 신원은 전파됨(ssc --
+    비특권 요청은 노드 신원 Ready 가 후보 조건이다)."""
+    report = {"node_name": node,
+              "mounts": [{"storage_name": storage, "mount_path": f"/mnt/{storage}", "status": "Ready", "writable": True}],
+              "tools": [{"name": t, "status": "Ready"} for t in tools],
+              "identities": [{"username": "alice", "status": "Ready"}]}
+    if alloc is not None:
+        report["k8s_node"] = {"schedulable": True, "reason": None, "transient": False,
+                              "allocatable_cpu_m": alloc, "capacity_cpu_m": alloc + 200}
+    repos.agents.ingest(node, report, reported_at="2026-08-02T09:59:00Z")
+
+
+def _policy_events(repos, rid):
+    return [e for e in repos.observability.events_for_request(rid) if e["event_type"] == "fanout_clamped_to_policy"]
+
+
+def _request(repos, operation, payload, *, key, batch_id=None):
+    """이 절의 요청 -- 요청자 alice(LDAP 스텁 ALICE), batch_id 가 있으면 배치 자식(배치 행 없이도 planner 는 batch_id 로
+    배치 자식을 가른다 -- allow_batch_limit=bool(req.get("batch_id"))), 없으면 단건."""
+    return repos.requests.create(
+        operation=operation, requester_id="alice", actor="alice", resource_key=key,
+        payload={"options": {}, "owner_username": None, **payload}, priority="mid", batch_id=batch_id)
+
+
+def _batch_scan(repos, key="data.scan:batch", **extra):
+    return _request(repos, "scan", {"storage": "s1", "target": "a", **extra}, key=key, batch_id=BATCH)
+
+
+def _single_scan(repos, key="data.scan:s1:a:ff", **extra):
+    return _request(repos, "scan", {"storage": "s1", "target": "a", **extra}, key=key)
+
+
+def test_batch_child_gets_the_batch_limit_and_the_policy_event_says_so(db):
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos)
+    for node in ("n1", "n2", "n3", "n4", "n5"):
+        _seed_report_cpu(repos, node)
+    rid = _batch_scan(repos, node_count=5, procs_per_node=32)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
+    assert (wp["node_count"], wp["procs_per_node"], wp["procs_per_node_requested"], wp["process_count"]) == (4, 16, 16, 64)
+    assert wp["fanout_limits"] == {
+        "policy": "scan",
+        "procs_per_node": {"asked": 32, "limit": 16, "kind": "batch"},
+        "nodes": {"asked": 5, "limit": 4, "kind": "batch", "per_side": False}}
+    [ev] = _policy_events(repos, rid)
+    assert (ev["component"], ev["severity"]) == ("planner", "info")
+    assert ev["message"] == ("노드당 프로세스 32 → 16 (scan 정책 배치 지정 상한) · "
+                             "노드 수 5 → 4 (scan 정책 배치 지정 상한)")
+    assert ev["payload"] == {
+        "policy": "scan",
+        "procs_per_node": {"asked": 32, "limit": 16, "kind": "batch", "applied": 16},
+        "nodes": {"asked": 5, "limit": 4, "kind": "batch", "per_side": False, "applied": 4}}
+    # 정책 이벤트와 CPU 이벤트는 따로 센다(상한 63 이라 CPU 클램프 없음)
+    assert [e for e in repos.observability.events_for_request(rid)
+            if e["event_type"] == "procs_clamped_to_node_cpu"] == []
+
+
+def test_batch_child_within_the_limit_records_no_policy_event(db):
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos)
+    for node in ("n1", "n2", "n3", "n4", "n5"):
+        _seed_report_cpu(repos, node)
+    rid = _batch_scan(repos, node_count=4, procs_per_node=12)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
+    assert (wp["node_count"], wp["procs_per_node"]) == (4, 12)
+    assert _policy_events(repos, rid) == []
+
+
+def test_single_request_payload_stays_at_the_default_even_with_a_batch_limit(db):
+    # 단건 RequestBody 에는 칸이 없다 -- payload 에 있으면 변조·시험 경로다. 배치 지정 상한(16)이 있어도 기본값(8)까지.
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos, override_ppn=32)
+    for node in ("n1", "n2", "n3", "n4", "n5"):
+        _seed_report_cpu(repos, node)
+    rid = _single_scan(repos, procs_per_node=32)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
+    assert (wp["node_count"], wp["procs_per_node"]) == (3, 8)
+    assert wp["fanout_limits"]["procs_per_node"] == {"asked": 32, "limit": 8, "kind": "default"}
+    [ev] = _policy_events(repos, rid)
+    assert ev["message"] == "노드당 프로세스 32 → 8 (scan 정책 기본값)"
+
+
+def test_policy_event_does_not_blame_the_policy_for_short_candidates(db):
+    # 지정 5 · 한도 4 인데 후보가 2대뿐 -- 노드 수를 정한 것은 후보 수다(정책 탓이 아니다) → 노드 줄 없음, 이벤트 없음
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos)
+    for node in ("n1", "n2"):
+        _seed_report_cpu(repos, node)
+    rid = _batch_scan(repos, node_count=5)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
+    assert wp["node_count"] == 2
+    assert wp["fanout_limits"]["nodes"] == {"asked": 5, "limit": 4, "kind": "batch", "per_side": False}
+    assert _policy_events(repos, rid) == []
+
+
+def test_nsync_policy_event_is_per_side(db):
+    repos = Repositories(db)
+    _seed_sync_storages(repos)
+    _seed_limited_policy(repos, "nsync")                 # 면당 기본 3 · 배치 지정 상한 4
+    for node in ("s1", "s2", "s3", "s4", "s5"):
+        _seed_report_cpu(repos, node, "src", tools=("nsync",))
+    for node in ("d1", "d2"):
+        _seed_report_cpu(repos, node, "dst", tools=("nsync",))
+    rid = _request(repos, "sync", {"source_storage": "src", "source": "a", "destination_storage": "dst",
+                                   "destination": "b", "node_count": 8}, key="data.sync:batch", batch_id=BATCH)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
+    assert (wp["source_count"], wp["destination_count"], wp["node_count"]) == (4, 2, 6)
+    assert wp["fanout_limits"]["nodes"] == {"asked": 8, "limit": 4, "kind": "batch", "per_side": True}
+    [ev] = _policy_events(repos, rid)
+    assert ev["message"] == "노드 수(소스·목적지 각각) 8 → 4 (nsync 정책 배치 지정 상한)"
+    assert ev["payload"]["nodes"]["applied"] == 4
+
+
+def test_nsync_no_policy_event_when_no_side_was_cut_by_the_policy(db):
+    repos = Repositories(db)
+    _seed_sync_storages(repos)
+    _seed_limited_policy(repos, "nsync")
+    for node in ("s1", "s2", "s3"):
+        _seed_report_cpu(repos, node, "src", tools=("nsync",))
+    for node in ("d1", "d2"):
+        _seed_report_cpu(repos, node, "dst", tools=("nsync",))
+    rid = _request(repos, "sync", {"source_storage": "src", "source": "a", "destination_storage": "dst",
+                                   "destination": "b", "node_count": 8}, key="data.sync:batch2", batch_id=BATCH)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    assert _policy_events(repos, rid) == []
+
+
+def test_batch_child_on_unknown_cpu_nodes_folds_to_the_default_and_says_why(db):
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos, override_ppn=32)
+    _seed_report_cpu(repos, "n1", alloc=None)            # 옛 에이전트 -- 상한 모름
+    rid = _batch_scan(repos, procs_per_node=32)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
+    assert (wp["procs_per_node"], wp["procs_per_node_requested"], wp["cpu_cap_known"]) == (8, 8, False)
+    assert wp["fanout_limits"]["procs_per_node"] == {"asked": 32, "limit": 8, "kind": "cpu_unknown"}
+    [ev] = _policy_events(repos, rid)
+    assert ev["message"] == "노드당 프로세스 32 → 8 (scan 정책 기본값 — 노드 CPU 상한 모름)"
+
+
+def test_policy_and_cpu_events_are_separate(db):
+    # 정책 단계(32 → 16)와 노드 CPU 상한(16 → 1)은 각자의 이벤트다 -- 기존 CPU 이벤트는 그대로(개수 단언이 섞이지 않게)
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos)
+    _seed_report_cpu(repos, "n1", alloc=1800)            # 상한 1
+    rid = _batch_scan(repos, procs_per_node=32)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
+    assert (wp["procs_per_node"], wp["procs_per_node_requested"]) == (1, 16)
+    [ev] = _policy_events(repos, rid)
+    assert ev["message"] == "노드당 프로세스 32 → 16 (scan 정책 배치 지정 상한)"
+    [cpu] = [e for e in repos.observability.events_for_request(rid) if e["event_type"] == "procs_clamped_to_node_cpu"]
+    assert cpu["message"] == "노드당 프로세스 16 → 1 (노드 CPU 상한)"
+
+
+def test_post_plan_events_keep_the_ssc_order(db):
+    # ssc 의 계획 뒤 이벤트 차례(2026-12-15 이식): 보조 그룹 → 정책 단계 → 노드 CPU 상한 -- 타임라인이 줄어든 단계를 화면의
+    # 「지정 → 정책 상한 → 노드 CPU 상한」과 같은 차례로 읽힌다. 배치 자식이라도 요청자가 비특권이면 LDAP 신원이라 보조 그룹이 붙는다.
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos)
+    _seed_report_cpu(repos, "n1", alloc=1800)            # 상한 1
+    rid = _batch_scan(repos, procs_per_node=32)
+    planner = Planner(repos, StubIdentityResolver({"alice": _alice_with((20001, -1))}), settings=_GroupSettings())
+    assert planner.run_once(now_iso=NOW)[rid] == "planned"
+    watched = ("identity_groups_filtered", "fanout_clamped_to_policy", "procs_clamped_to_node_cpu")
+    order = [e["event_type"] for e in repos.observability.events_for_request(rid) if e["event_type"] in watched]
+    assert order == list(watched)
+
+
+def test_no_policy_event_when_the_ask_equals_the_limit(db):
+    # 「정책 한도가 실제로 결정했을 때만」(_record_policy_clamp_event): 지정 = 한도면 줄지 않았으니 이벤트도, 화면 단계도 없다.
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos)    # 기본 노드 3 · 프로세스 8, 배치 지정 상한 노드 4 · 프로세스 16
+    for node in ("n1", "n2", "n3", "n4", "n5"):
+        _seed_report_cpu(repos, node)
+    rid = _batch_scan(repos, node_count=4, procs_per_node=16)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == "planned"
+    wp = repos.data_jobs.list_jobs(request_id=rid)[0]["worker_pool"]
+    assert (wp["node_count"], wp["procs_per_node"]) == (4, 16)
+    assert _policy_events(repos, rid) == []
+
+
+def test_tampered_batch_limit_rejects_the_batch_child_only(db):
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_policy(repos)
+    for node in ("n1", "n2"):
+        _seed_report_cpu(repos, node)
+    db.execute("UPDATE policies SET override_max_procs_per_node = 5000 WHERE tool = 'scan'")
+    rid = _batch_scan(repos, procs_per_node=32)
+    single = _single_scan(repos, procs_per_node=32)
+    unspecified = _batch_scan(repos, key="data.scan:batch-unspecified")
+    results = _planner(repos).run_once(now_iso=NOW)
+    assert results[rid] == "rejected:invalid_policy"
+    # 변조된 칸을 쓰지 않는 계획(단건 지정·배치 비지정)은 막지 않는다
+    assert results[single] == "planned" and results[unspecified] == "planned"
+
+
+@pytest.mark.parametrize("ppn,outcome", [(1025, "rejected:invalid_procs_per_node"), (1024, "planned")])
+def test_payload_procs_per_node_above_the_worker_limit_rejects(db, ppn, outcome):
+    # domain 위생 상한(1024 = MAX_PROCESSES_PER_WORKER)과 같은 규칙 -- 넘는 변조값이 빌더 ValueError 로 늦게 죽지 않게
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_policy(repos); _seed_report_cpu(repos, "n1")
+    rid = _batch_scan(repos, procs_per_node=ppn)
+    assert _planner(repos).run_once(now_iso=NOW)[rid] == outcome
+
+
+def test_identity_grace_target_uses_the_batch_limit_for_batch_children(db):
+    # ssc 고유(6b 요청 노드 수 유예, 슬라이스 33 A'): 목표 = min(지정, 정책 노드 한도) -- 한도는 resolve_fanout 이 쓴 수다
+    # (fanout_limits.nodes.limit). 배치 자식이 기본값(2) 위로 지정(4)했고 배치 지정 상한(4)이 허용하면 목표도 4 -- 기본값으로
+    # 보면 신원 전파 중 2대로 박제된다. 단건은 그대로 min(지정, 기본값) = 2 라 기다리지 않는다.
+    repos = Repositories(db)
+    _seed_storage(repos); _seed_limited_policy(repos, max_nodes=2, override_nodes=4)
+    for node in ("n1", "n2"):
+        _seed_report_cpu(repos, node)
+    _seed_identity_pending_report(repos, node="n3")       # 신원만 대기
+    child = _batch_scan(repos, node_count=4)
+    single = _single_scan(repos, node_count=4)
+    for rid in (child, single):
+        _backdate(db, rid, "2026-08-02T09:58:00Z")         # 나이 120s < grace 300s
+    results = _planner(repos).run_once(now_iso=NOW)
+    assert results[child] == "deferred:awaiting_requested_nodes"
+    [ev] = [e for e in repos.observability.events_for_request(child) if e["event_type"] == "awaiting_requested_nodes"]
+    assert ev["payload"] == {"eligible": 2, "target": 4, "not_ready_nodes": ["n3"]}
+    assert results[single] == "planned"
+    wp = repos.data_jobs.list_jobs(request_id=single)[0]["worker_pool"]
+    assert wp["node_count"] == 2
+    assert wp["fanout_limits"]["nodes"] == {"asked": 4, "limit": 2, "kind": "default", "per_side": False}

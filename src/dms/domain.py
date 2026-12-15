@@ -437,13 +437,15 @@ def _validate_batch_overrides(priority, node_count, procs_per_node) -> None:
     if priority is not None and priority not in PRIORITIES:
         raise DomainValidationError("invalid_priority", priority)
     # node_count 상한 1024 는 API 위생 상한일 뿐 — 실제 상한은 planner 가
-    # min(정책 max_nodes, 요청값) 으로 캡한다(요청은 정책을 줄일 수만 있다).
+    # min(지정값, 정책 배치 지정 상한) 으로 캡한다(배치 지정 상한 = max(정책 기본값,
+    # override_max_nodes) — placement.batch_limit, 2026-12-15).
     if node_count is not None and (
             not isinstance(node_count, int) or isinstance(node_count, bool)
             or not 1 <= node_count <= 1024):
         raise DomainValidationError("invalid_node_count", repr(node_count))
     # procs_per_node 도 node_count 와 같은 규칙 — 상한 1024 는 위생값일 뿐이고
-    # 실제 상한은 planner 가 min(정책 procs_per_node, 요청값) 으로 캡한다.
+    # 실제 상한은 planner 가 min(지정값, 정책 배치 지정 상한) 으로 캡한다(고른 노드의
+    # CPU 상한을 모르면 정책 기본값까지 — placement.resolve_fanout, 2026-12-15).
     if procs_per_node is not None and (
             not isinstance(procs_per_node, int) or isinstance(procs_per_node, bool)
             or not 1 <= procs_per_node <= 1024):

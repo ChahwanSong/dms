@@ -276,7 +276,11 @@ test("관리자 화면은 정책을 조회해 ③ 실행 설정에 우선순위 
   expect(screen.getByText(NODE_CPU_CAP_NOTE).tagName).toBe("P");
   await userEvent.click(within(summary.closest("p")!).getByRole("button", { name: "자세히" }));
   expect(screen.getByText(NODE_CPU_CAP_NOTE)).toBeVisible();
-  expect(screen.getByText(/^정책 기본\(dsync\): 최대 6노드 · 노드당 4프로세스/)).toBeVisible();
+  // 단건 캡션은 정책 기본값만(2026-12-15 -- 단건은 노드·프로세스를 지정할 수 없어 배치 지정 상한을 싣지 않는다)
+  const caption = screen.getByText(/^정책 기본값\(dsync\): 최대 6노드 · 노드당 4프로세스/);
+  expect(caption).toBeVisible();
+  expect(caption.textContent).not.toContain("배치 지정 상한");
+  expect(HELP_SUMMARY.policy).toBe("노드 수·프로세스 수는 정책 기본값을 씁니다(지정은 배치에서만).");
 });
 
 test("정책이 비활성이거나 정책 목록 조회에 실패하면 ③ 정책 캡션을 「자세히」에 접지 않고 펼친다 -- 잡 배치 거부를 모른 채 제출하지 않게", async () => {
@@ -287,7 +291,7 @@ test("정책이 비활성이거나 정책 목록 조회에 실패하면 ③ 정�
   const first = renderPage();
   await fillSyncTarget();
   await next(OPTIONS);
-  expect(await screen.findByText(/^정책 기본\(dsync\): 최대 6노드 · 노드당 4프로세스 · 비활성\(잡 배치 거부\)/)).toBeVisible();
+  expect(await screen.findByText(/^정책 기본값\(dsync\): 최대 6노드 · 노드당 4프로세스 · 비활성\(잡 배치 거부\)/)).toBeVisible();
   expect(screen.getByText(NODE_CPU_CAP_NOTE)).toBeVisible();
   expect(screen.getByText(HELP_SUMMARY.policy)).toBeVisible();                       // 요약 한 줄은 그대로
   expect(within(screen.getByText(HELP_SUMMARY.policy).closest("p")!).queryByRole("button", { name: "자세히" })).toBeNull();

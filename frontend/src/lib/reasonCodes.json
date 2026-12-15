@@ -121,6 +121,7 @@
   "invalid_priority",
   "invalid_denylist_subject_type",
   "policy_not_found",
+  "policy_override_below_default",
   "storage_exists",
   "storage_in_use",
   "storage_not_found",

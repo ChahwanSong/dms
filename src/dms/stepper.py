@@ -865,9 +865,10 @@ class JobStepper:
         잡(배포 순간 Pending·ConfirmPending·Executing 등)은 worker_pool 에 정책값 그대로 굳어 있어, 워커가 그만큼 CPU 를
         요청하면 노드에 안 들어가 영원히 Pending 이다 -- 그래서 모든 제출 경로(preflight·preview·exec_preflight·execution)가
         지나는 여기서 본다. 에이전트 보고가 계획 뒤 바뀐 창(allocatable 변화·옛 에이전트의 첫 새 보고)도 같은 장치가 덮는다.
-        - **줄이기만** 한다(늘리지 않는다 -- 계획 시점의 정책·요청 min 이 상한이다). 줄였으면 worker_pool(process_count·
-          procs_per_node·procs_per_node_requested·node_cpu_caps·cpu_cap_known)을 다시 쓰고 이벤트를 남긴다 -- 다음 단계는
-          줄어든 값을 그대로 읽어 다시 줄일 것이 없다(멱등).
+        - **줄이기만** 한다(늘리지 않는다 -- 계획 결과가 상한이다: 정책 기본값·배치 지정 상한·CPU 상한 모름 접기를 거친 값,
+          placement.resolve_fanout docstring, 2026-12-15). 줄였으면 worker_pool(process_count·procs_per_node·
+          procs_per_node_requested·node_cpu_caps·cpu_cap_known)을 다시 쓰고 이벤트를 남긴다 -- 다음 단계는 줄어든 값을 그대로
+          읽어 다시 줄일 것이 없다(멱등). 나머지 키(fanout_limits -- 정책 단계의 기록)는 {**wp} 로 그대로 둔다.
         - 상한 < 1 이면 NodeCpuInsufficientAtStep(fail-closed). 일괄 거부로 "강화"하지 마라 -- 배포 순간 진행 중 잡이 전부
           끊긴다(보조 gid 키 부재 = [] 와 같은 이유, CLAUDE.md).
         - 모르면(보고에 allocatable 없음) 그대로 둔다(fail-open). process_count·candidates 가 깨진 행(변조)도 그대로 둔다 --

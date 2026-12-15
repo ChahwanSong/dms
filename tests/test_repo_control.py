@@ -21,6 +21,161 @@ def test_policy_upsert_and_get(db):
                            enabled=True, actor="admin")
 
 
+_P = dict(queue="dms-data", default_priority="mid", max_priority="high", preview_timeout_seconds=3600,
+          execution_timeout_seconds=86400, enabled=True, actor="admin")
+
+
+def test_policy_upsert_keeps_batch_limits_for_callers_that_do_not_know_them(db):
+    # 2026-12-15: 두 칸의 기본 인자는 _KEEP(저장값 유지) -- 두 칸을 모르는 기존 호출(시험 _seed_policy 들)이 저장된 배치 지정
+    # 상한을 조용히 지우지 않는다. 행이 없을 때 KEEP = NULL.
+    repo = ControlRepository(db)
+    db.execute("DELETE FROM policies WHERE tool = 'dsync'")
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, **_P)
+    row = repo.get_policy("dsync")
+    assert (row["override_max_nodes"], row["override_max_procs_per_node"]) == (None, None)
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_nodes=4, override_max_procs_per_node=32, **_P)
+    repo.upsert_policy("dsync", max_nodes=3, procs_per_node=8, **_P)
+    row = repo.get_policy("dsync")
+    assert (row["max_nodes"], row["override_max_nodes"], row["override_max_procs_per_node"]) == (3, 4, 32)
+    # 기본값을 유지한 상한 이상으로 올리면 그 칸은 NULL 로 접힌다(422 아님)
+    repo.upsert_policy("dsync", max_nodes=4, procs_per_node=32, **_P)
+    row = repo.get_policy("dsync")
+    assert (row["override_max_nodes"], row["override_max_procs_per_node"]) == (None, None)
+
+
+def test_policy_upsert_rejects_an_explicit_limit_below_the_default(db):
+    repo = ControlRepository(db)
+    with pytest.raises(DomainValidationError) as e:
+        repo.upsert_policy("dsync", max_nodes=4, procs_per_node=8, override_max_nodes=2, **_P)
+    assert e.value.reason_code == "policy_override_below_default"
+
+
+def test_policy_upsert_raise_gate(db):
+    from dms.repositories.control import PolicyRaiseForbidden
+    repo = ControlRepository(db)
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=16, **_P)
+    # allow_raise=False: 옛 실효 상한(16)보다 큰 값만 막는다 -- 새로 정하는 칸(노드: 옛 실효 = 기본 2)도
+    with pytest.raises(PolicyRaiseForbidden):
+        repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=17, allow_raise=False, **_P)
+    with pytest.raises(PolicyRaiseForbidden):
+        repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_nodes=3, allow_raise=False, **_P)
+    assert repo.get_policy("dsync")["override_max_procs_per_node"] == 16          # 롤백
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=16, allow_raise=False, **_P)
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=12, allow_raise=False, **_P)
+    assert repo.get_policy("dsync")["override_max_procs_per_node"] == 12
+    # 기본값을 옛 실효 상한 위로 올리는 것은 상한 올리기가 아니다(기본값 변경 -- 상한 칸은 NULL 로 접힌다)
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=32, allow_raise=False, **_P)
+    assert repo.get_policy("dsync")["override_max_procs_per_node"] is None
+
+
+def test_policy_upsert_raise_gate_without_a_row(db):
+    # 행이 없으면(밖에서 지운 행 -- 시드는 마이그레이션마다 WHERE NOT EXISTS 로 다시 넣는다) 옛 실효 상한 = 새 기본값이다:
+    # 공유 토큰이 상한 칸을 실은 저장으로 행을 새로 만들어 기본값 위 상한을 박지 못한다. 상한 없는 생성은 된다.
+    from dms.repositories.control import PolicyRaiseForbidden
+    repo = ControlRepository(db)
+    db.execute("DELETE FROM policies WHERE tool = 'dsync'")
+    with pytest.raises(PolicyRaiseForbidden):
+        repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=16, allow_raise=False, **_P)
+    assert repo.get_policy("dsync") is None                                         # 롤백 -- 행이 생기지 않았다
+    repo.upsert_policy("dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=8, allow_raise=False, **_P)
+    assert repo.get_policy("dsync")["override_max_procs_per_node"] is None          # = 기본값 -> NULL(올리기 아님)
+
+
+def test_pg_a_keep_save_waits_for_a_concurrent_raise_and_keeps_it(db):
+    """잠근 행 병합의 실 경합(PostgreSQL 전용 -- sqlite 는 한 커넥션 RLock 이 트랜잭션을 통째로 줄 세워 못 본다). 연결 A 가
+    상한을 32 로 올리는 저장을 하다 행을 잠근 채(감사 쓰기 직전) 멈추고, 연결 B 가 두 칸을 모르는 저장(키 부재 = 유지 -- 옛
+    포탈 탭)을 한다. B 가 A 의 잠금을 **기다렸다가** 커밋된 32 를 읽어 유지해야 한다. FOR UPDATE 가 빠지면 B 는 잠금 전 NULL 을
+    읽고 A 뒤에 NULL 로 덮고, DELETE+INSERT 로 돌아가면 B 의 FOR UPDATE 가 「행 없음」을 읽어 INSERT 가 기본키 충돌로 죽는다
+    (ControlRepository.upsert_policy docstring 1·4)."""
+    if db.dialect != "postgresql":
+        pytest.skip("PostgreSQL 전용(DMS_TEST_DB=postgresql)")
+    import os
+    import threading
+    import time
+    from dms.db import Database
+    schema = db.query_one("SELECT current_schema() AS s")["s"]
+    url = os.environ["DMS_TEST_PG_URL"]
+    dsn = f"{url}{'&' if '?' in url else '?'}options=-csearch_path%3D{schema}"
+    a = ControlRepository(db)
+    b_db, watch = Database.connect(dsn), Database.connect(dsn)
+    holding, release = threading.Event(), threading.Event()
+    try:
+        b = ControlRepository(b_db)
+        a.upsert_policy("dsync", max_nodes=2, procs_per_node=8, **_P)                  # 상한 없음에서 시작
+        b_pid = b_db.query_one("SELECT pg_backend_pid() AS p")["p"]
+        real_audit = a._audit
+
+        def held_audit(*args, **kwargs):                                             # A: 잠그고 UPDATE 한 뒤, 커밋 전에 멈춘다
+            holding.set()
+            release.wait(20)
+            return real_audit(*args, **kwargs)
+        a._audit = held_audit
+        out = {}
+
+        def run(name, fn):
+            try:
+                out[name] = fn()
+            except Exception as exc:  # noqa: BLE001 -- 기본키 충돌(옛 DELETE+INSERT)도 결과로 본다
+                out[name] = exc
+        ta = threading.Thread(target=run, args=("a", lambda: a.upsert_policy(
+            "dsync", max_nodes=2, procs_per_node=8, override_max_procs_per_node=32, **_P)))
+        ta.start()
+        assert holding.wait(20)
+        tb = threading.Thread(target=run, args=("b", lambda: b.upsert_policy(
+            "dsync", max_nodes=2, procs_per_node=8, **_P)))
+        tb.start()
+        deadline = time.monotonic() + 20
+        while True:
+            row = watch.query_one("SELECT wait_event_type AS w FROM pg_stat_activity WHERE pid = :p", {"p": b_pid})
+            if row is not None and row["w"] == "Lock":
+                break
+            assert time.monotonic() < deadline, "B 가 A 의 행 잠금을 기다리지 않았다"
+            time.sleep(0.05)
+        release.set()
+        ta.join(30)
+        tb.join(30)
+        assert out == {"a": None, "b": None}, out
+        assert a.get_policy("dsync")["override_max_procs_per_node"] == 32
+    finally:
+        release.set()
+        b_db._conn.close()
+        watch._conn.close()
+
+
+def test_policy_upsert_locks_the_row_and_updates_it_in_place_on_postgres():
+    # 잠근 행 병합(2026-12-15): 키 부재 = 유지를 잠금 밖에서 병합하면 동시 PUT 둘이 서로의 상한을 지운다. PostgreSQL 에서
+    # FOR UPDATE 로 읽고, 있던 행은 지우지 않고 UPDATE 한다 -- DELETE 하면 기다리던 쪽이 「행 없음」을 읽어 잠금이 무의미하다.
+    # sqlite 시험 DB 로는 두 경로를 못 본다 -- 문장을 기록하는 가짜 DB 로 모양을 고정한다.
+    import contextlib
+
+    row = {"tool": "dsync", "max_nodes": 2, "procs_per_node": 8, "override_max_nodes": None,
+           "override_max_procs_per_node": 32}
+
+    class Rec:
+        dialect = "postgresql"
+
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, sql, params=None):
+            self.calls.append(sql)
+
+        def query_one(self, sql, params=None):
+            self.calls.append(sql)
+            return dict(row)
+
+        def transaction(self):
+            self.calls.append("BEGIN")
+            return contextlib.nullcontext()
+
+    rec = Rec()
+    ControlRepository(rec).upsert_policy("dsync", max_nodes=2, procs_per_node=8, **_P)
+    assert rec.calls[0] == "BEGIN"
+    assert "FROM policies" in rec.calls[1] and rec.calls[1].rstrip().endswith("FOR UPDATE")
+    writes = [c for c in rec.calls if "DELETE" in c or "INSERT INTO policies" in c or "UPDATE policies" in c]
+    assert len(writes) == 1 and "UPDATE policies SET" in writes[0]
+
+
 def test_denylist_matching(db):
     repo = ControlRepository(db)
     repo.deny("requester", "Mallory", reason="incident", actor="admin")

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
 import { setupServer } from "msw/node";
@@ -53,7 +53,8 @@ test("editing a policy sends the correct PUT body, including null preview timeou
     http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)),
     http.put("/api/admin/policies/:tool", async ({ request }) => {
       capturedBody = await request.json();
-      return HttpResponse.json({ ...POLICIES[1], max_nodes: 16, preview_timeout_seconds: null });
+      return HttpResponse.json({ ...POLICIES[1], max_nodes: 16, preview_timeout_seconds: null,
+                                 override_max_nodes: null, override_max_procs_per_node: null });
     }));
   wrap();
   const row = (await screen.findByText("dsync")).closest("article")!;
@@ -73,7 +74,11 @@ test("editing a policy sends the correct PUT body, including null preview timeou
     default_priority: "mid", max_priority: "high",
     preview_timeout_seconds: null, execution_timeout_seconds: 259200,
     enabled: true,
+    // 배치 지정 상한 두 키는 늘 싣는다(비움 = 명시 null -- 서버는 키 부재를 「유지」로 읽는다, 2026-12-15)
+    override_max_nodes: null, override_max_procs_per_node: null,
   });
+  // 응답이 보낸 상한을 돌려주면(새 서버) 창이 닫힌다
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
 
 test("숫자 필드를 지우면 빈 칸(0 이 아님) + 인라인 오류 + 저장 비활성", async () => {
@@ -157,8 +162,10 @@ test("도구별 카드: 용도 설명·병렬도(노드×프로세스=최대)·�
   expect(within(scan).getByText("dscan")).toBeInTheDocument();
   expect(within(scan).queryByText("스캔")).not.toBeInTheDocument();
   expect(within(scan).getByText(/파일 수·용량·데이터 온도/)).toBeInTheDocument();
-  expect(within(scan).getByText("4노드 × 8프로세스")).toBeInTheDocument();
-  expect(within(scan).getByText("최대 32개 프로세스")).toBeInTheDocument();
+  // 노드·노드당 프로세스는 「기본 / 배치 지정 상한」(2026-12-15) -- 상한을 정하지 않은 행(옛 응답의 키 부재 포함)도 생략하지 않는다
+  expect(within(scan).getByText("4 / 4")).toBeInTheDocument();
+  expect(within(scan).getByText("8 / 8")).toBeInTheDocument();
+  expect(within(scan).getByText("기본 최대 32개 프로세스")).toBeInTheDocument();
   expect(within(scan).getByText("없음")).toBeInTheDocument();          // 미리보기 타임아웃 null
   // 노드당 프로세스 = 워커 CPU 요청 코어, 노드 CPU 상한에서 줄어든다(2026-10-16) -- 머리 설명 한 번
   expect(screen.getByText(/워커는 노드당 프로세스 수만큼 CPU 코어를 요청합니다/)).toBeInTheDocument();
@@ -166,8 +173,8 @@ test("도구별 카드: 용도 설명·병렬도(노드×프로세스=최대)·�
   const nsync = screen.getByRole("article", { name: "nsync 정책" });
   expect(within(nsync).getByText(/함께 마운트한 노드가 없을 때/)).toBeInTheDocument();
   // nsync 의 최대 노드는 면당(소스·목적지 각각) -- 합계는 2배(placement.resolve_fanout).
-  expect(within(nsync).getByText("병렬 실행(소스·목적지 각각)")).toBeInTheDocument();
-  expect(within(nsync).getByText("양쪽 합계 최대 16노드 · 128개 프로세스")).toBeInTheDocument();
+  expect(within(nsync).getByText("소스·목적지 각각 · 배치 지정 상한을 따로 정하지 않음 — 기본값과 같음")).toBeInTheDocument();
+  expect(within(nsync).getByText("기본 최대 양쪽 합계 16노드 · 128개 프로세스")).toBeInTheDocument();
 });
 
 test("비활성 정책은 카드에 거부 결과를 경고한다", async () => {
@@ -209,12 +216,157 @@ test("카드는 한 줄에 하나씩, 제목은 정책 키(dsync·nsync 등) -- 
   expect(within(rm).getByText("drm")).toBeInTheDocument();
 });
 
-test("지표 다섯 칸(병렬·우선순위·큐·타임아웃 둘)은 한 격자 -- 넓으면 한 줄, 좁으면 자연 줄바꿈(2026-10-02)", async () => {
+test("지표 여섯 칸(노드·노드당 프로세스·우선순위·큐·타임아웃 둘)은 한 격자 -- 넓으면 한 줄, 좁으면 자연 줄바꿈(2026-10-02)", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)));
   wrap();
   const dsync = await screen.findByRole("article", { name: "dsync 정책" });
   const grid = within(dsync).getByLabelText("정책 지표");
   expect(grid.className).toContain("grid-cols-[repeat(auto-fit,minmax(11rem,1fr))]");
   const labels = Array.from(grid.children).map((c) => c.firstElementChild?.textContent);
-  expect(labels).toEqual(["병렬 실행", "우선순위(기본 / 최대)", "큐", "미리보기 타임아웃", "실행 타임아웃"]);
+  expect(labels).toEqual(["노드(기본 / 배치 지정 상한)", "노드당 프로세스(기본 / 배치 지정 상한)", "우선순위(기본 / 최대)", "큐",
+                          "미리보기 타임아웃", "실행 타임아웃"]);
+});
+
+// ---- 2026-12-15 정책 기본값·배치 지정 상한 분리(사용자 결정 「정책을 기본값·상한 둘로」) ---------------------------------------------
+
+const WITH_OVERRIDE = [
+  { ...POLICIES[1], override_max_nodes: 16, override_max_procs_per_node: 32 },
+  { ...POLICIES[2], override_max_nodes: null, override_max_procs_per_node: 32 },
+];
+
+test("지표: 상한이 있으면 「기본 / 상한」과 낮춰짐 안내, 없으면 「기본값과 같음」 · 배치 지정 시 총 프로세스", async () => {
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json([...WITH_OVERRIDE, POLICIES[3]])));
+  wrap();
+  const dsync = await screen.findByRole("article", { name: "dsync 정책" });
+  expect(within(dsync).getByText("8 / 16")).toBeInTheDocument();
+  expect(within(dsync).getByText("8 / 32")).toBeInTheDocument();
+  expect(within(dsync).getAllByText("배치가 더 크게 지정하면 상한으로 낮춰집니다")).toHaveLength(2);
+  expect(within(dsync).getByText("기본 최대 64개 프로세스 · 배치 지정 시 최대 512개 프로세스")).toBeInTheDocument();
+  // nsync: 노드 상한 null(= 기본값과 같음)·프로세스만 32 -- 면당·양쪽 합계
+  const nsync = screen.getByRole("article", { name: "nsync 정책" });
+  expect(within(nsync).getByText("8 / 8")).toBeInTheDocument();
+  expect(within(nsync).getByText("8 / 32")).toBeInTheDocument();
+  expect(within(nsync).getByText("소스·목적지 각각 · 배치 지정 상한을 따로 정하지 않음 — 기본값과 같음")).toBeInTheDocument();
+  expect(within(nsync).getByText("기본 최대 양쪽 합계 16노드 · 128개 프로세스 · 배치 지정 시 최대 양쪽 합계 16노드 · 512개 프로세스"))
+    .toBeInTheDocument();
+  // rm(키 부재 = 옛 응답): 기본값과 같음으로 읽고 생략하지 않는다(이번 사고의 침묵)
+  const rm = screen.getByRole("article", { name: "rm 정책" });
+  expect(within(rm).getByText("4 / 4")).toBeInTheDocument();
+  expect(within(rm).getAllByText("배치 지정 상한을 따로 정하지 않음 — 기본값과 같음")).toHaveLength(2);   // 노드·프로세스 둘
+  // 머리 문장: 적용 시점(진행 중 배치의 아직 시작하지 않은 항목 포함)
+  expect(screen.getByText(/진행 중인 배치의 아직 시작하지 않은 항목\s*포함/)).toBeInTheDocument();
+});
+
+async function openDsync() {
+  const card = await screen.findByRole("article", { name: "dsync 정책" });
+  await userEvent.click(within(card).getByRole("button", { name: "수정" }));
+  return screen.findByRole("dialog");
+}
+
+test("수정 창: 병렬 자원이 기본값·배치 지정 상한 두 묶음 · 상한 칸은 저장값(없으면 빈칸)에서 시작 · 적용 시점 문장", async () => {
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)));
+  wrap();
+  const dlg = await openDsync();
+  expect(within(dlg).getByText("기본값 — 단건 작업과 노드·프로세스를 비운 배치")).toBeInTheDocument();
+  expect(within(dlg).getByText("배치 지정 상한 — 배치가 노드·프로세스를 지정할 때")).toBeInTheDocument();
+  expect(within(dlg).getByRole("spinbutton", { name: "최대 노드" })).toHaveValue(8);
+  expect(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 최대 노드" })).toHaveValue(16);
+  expect(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" })).toHaveValue(32);
+  expect(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" }))
+    .toHaveAttribute("placeholder", "비우면 기본값과 같음");
+  expect(within(dlg).getByText(/노드 CPU 상한으로 더 줄어들 수 있습니다/)).toBeInTheDocument();
+  expect(within(dlg).queryByText(/줄 수 있습니다/)).toBeNull();
+  expect(within(dlg).getByText(/이미 계획된 항목\(미리보기 확인 대기 포함\)은 그대로입니다/)).toBeInTheDocument();
+  expect(within(dlg).getByText("최대 64개 프로세스로 실행됩니다 · 배치 지정 시 최대 512개")).toBeInTheDocument();
+});
+
+test("수정 창: 상한을 지우고 저장하면 body 에 null 이 명시로 실린다 · 기본값과 같은 수도 null · 친 값은 그대로", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  server.use(
+    http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)),
+    http.put("/api/admin/policies/:tool", async ({ request }) => {
+      const b = await request.json() as Record<string, unknown>;
+      bodies.push(b);
+      return HttpResponse.json({ ...WITH_OVERRIDE[0], ...b, enabled: 1 });
+    }));
+  wrap();
+  let dlg = await openDsync();
+  await userEvent.clear(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 최대 노드" }));
+  const procs = within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" });
+  await userEvent.clear(procs);
+  await userEvent.type(procs, "8");                           // 기본값과 같은 수 = 비움과 같은 뜻
+  await userEvent.click(within(dlg).getByRole("button", { name: "저장" }));
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  expect(bodies[0]).toMatchObject({ override_max_nodes: null, override_max_procs_per_node: null });
+  expect(Object.keys(bodies[0])).toEqual(expect.arrayContaining(["override_max_nodes", "override_max_procs_per_node"]));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  // 다시 열어 값을 넣으면 그 값
+  dlg = await openDsync();
+  const nodes = within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 최대 노드" });
+  await userEvent.clear(nodes);
+  await userEvent.type(nodes, "24");
+  await userEvent.click(within(dlg).getByRole("button", { name: "저장" }));
+  await waitFor(() => expect(bodies).toHaveLength(2));
+  expect(bodies[1]).toMatchObject({ override_max_nodes: 24, override_max_procs_per_node: 32 });
+});
+
+test("수정 창: 상한이 기본값보다 작거나 위생 상한을 넘으면 인라인 오류 + 저장 비활성 · 기본값을 올려서 생긴 경우도 같은 칸", async () => {
+  const calls: string[] = [];
+  server.use(
+    http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)),
+    http.put("/api/admin/policies/:tool", () => { calls.push("put"); return HttpResponse.json(WITH_OVERRIDE[0]); }));
+  wrap();
+  const dlg = await openDsync();
+  const procs = within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" });
+  await userEvent.clear(procs);
+  await userEvent.type(procs, "4");
+  expect(within(dlg).getByText("배치 지정 상한은 기본값 8 이상이어야 합니다 — 비우면 기본값과 같습니다")).toBeInTheDocument();
+  expect(within(dlg).getByRole("button", { name: "저장" })).toBeDisabled();
+  await userEvent.clear(procs);
+  await userEvent.type(procs, "1025");
+  expect(within(dlg).getByText("배치 지정 상한(노드당 프로세스): 1024 이하여야 합니다")).toBeInTheDocument();
+  await userEvent.clear(procs);
+  await userEvent.type(procs, "32");
+  expect(within(dlg).getByRole("button", { name: "저장" })).toBeEnabled();
+  // 기본값(노드 8)을 20 으로 올리면 저장된 상한 16 이 기본값보다 작다 -- 같은 칸에서 말한다(비우면 풀린다)
+  const def = within(dlg).getByRole("spinbutton", { name: "최대 노드" });
+  await userEvent.clear(def);
+  await userEvent.type(def, "20");
+  expect(within(dlg).getByText("배치 지정 상한은 기본값 20 이상이어야 합니다 — 비우면 기본값과 같습니다")).toBeInTheDocument();
+  await userEvent.clear(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 최대 노드" }));
+  expect(within(dlg).queryByText(/배치 지정 상한은 기본값/)).toBeNull();
+  expect(within(dlg).getByRole("button", { name: "저장" })).toBeEnabled();
+  expect(calls).toEqual([]);
+});
+
+// 옛 API(≤d213)는 모르는 키를 버리고 DELETE+INSERT 로 두 칸을 비운다(NULL). 응답은 SELECT * 라 마이그레이션 전이면 두 키가 없고,
+// 뒤면(새 api 파드의 migrate initContainer 가 칸을 더한 뒤 -- 롤링 배포의 실제 창) null 로 실린다. 뒤쪽은 값 비교만 잡는다.
+test.each([
+  ["마이그레이션 전 — 응답에 두 키가 없다", () => POLICIES[1]],
+  ["마이그레이션 뒤 — 두 키가 null 로 실린다", () => ({ ...POLICIES[1], override_max_nodes: null, override_max_procs_per_node: null })],
+])("수정 창: 옛 서버가 상한을 저장하지 않으면(배포 중, %s) 창을 닫지 않고 말한다 — 친 값은 남는다", async (_label, reply) => {
+  server.use(
+    http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)),
+    http.put("/api/admin/policies/:tool", () => HttpResponse.json(reply())));
+  wrap();
+  const dlg = await openDsync();
+  const procs = within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" });
+  await userEvent.type(procs, "32");
+  await userEvent.click(within(dlg).getByRole("button", { name: "저장" }));
+  expect(await within(dlg).findByRole("alert")).toHaveTextContent(
+    "서버가 아직 배치 지정 상한을 모르는 버전입니다(배포 중) — 잠시 뒤 다시 저장하세요");
+  expect(screen.getByRole("dialog")).toBeInTheDocument();
+  expect(procs).toHaveValue(32);
+});
+
+test("서버 422 policy_override_below_default 는 한국어 문장으로(REASON_MESSAGES)", async () => {
+  server.use(
+    http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)),
+    http.put("/api/admin/policies/:tool", () =>
+      HttpResponse.json({ detail: "policy_override_below_default" }, { status: 422 })));
+  wrap();
+  const dlg = await openDsync();
+  await userEvent.click(within(dlg).getByRole("button", { name: "저장" }));
+  expect(await within(dlg).findByText("배치 지정 상한은 기본값보다 작을 수 없습니다 — 비우면 기본값과 같습니다"))
+    .toBeInTheDocument();
 });

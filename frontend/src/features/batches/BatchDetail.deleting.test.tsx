@@ -13,7 +13,9 @@ import type { BatchItem } from "../../lib/types";
 
 const server = setupServer(
   http.get("/api/user/storages", () => HttpResponse.json([])),
-  http.get("/api/user/requests/:rid/jobs", () => HttpResponse.json([])));
+  http.get("/api/user/requests/:rid/jobs", () => HttpResponse.json([])),
+  // 실행 설정(BatchSettings)·실행 설정 변경 창이 정책 배치 지정 상한을 읽는다(2026-12-15) -- 기본은 빈 목록(숫자 경고 없음).
+  http.get("/api/admin/policies", () => HttpResponse.json([])));
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
 
 const ITEM: BatchItem = { seq: 0, payload: { storage: "s1", target: "proj/a" }, status: "Succeeded", request_id: "r0",

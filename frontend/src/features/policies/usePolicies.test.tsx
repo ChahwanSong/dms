@@ -31,6 +31,8 @@ test("useUpsertPolicy puts body unchanged to /api/admin/policies/scan", async ()
     default_priority: "mid", max_priority: "high",
     preview_timeout_seconds: 300, execution_timeout_seconds: 3600,
     enabled: true,
+    // 배치 지정 상한 두 칸은 늘 싣는다(비움 = 명시 null -- 서버는 키 부재를 「유지」로 읽는다, 2026-12-15)
+    override_max_nodes: null, override_max_procs_per_node: 32,
   };
   result.current.mutate({ tool: "scan", body: reqBody });
   await waitFor(() => expect(body).toEqual(reqBody));

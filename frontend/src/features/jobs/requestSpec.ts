@@ -14,7 +14,7 @@
 import type { DataJob, RequestDetail, WorkerPool, WorkerPoolIdentity } from "../../lib/types";
 import { REQUEST_TERMINAL_STATES, isTerminal } from "../../lib/jobState";
 import { absParts, pathParts, type StorageRoots } from "../../lib/storagePaths";
-import { toolSummary } from "../../lib/jobTool";
+import { fanoutNotes, toolSummary } from "../../lib/jobTool";
 import { groupCaveatsFor, supplementaryGroupsText } from "../../lib/groupCaveats";
 import { syncOwnership } from "../../lib/syncOwnership";
 import { countText, humanBytes, isPlainObject } from "./format";
@@ -49,8 +49,9 @@ export interface RequestSpec {
   runAs: { name: string; relation: string; tail: string };
   groups: { text: string; caveats: string[] } | null;
   ownership: string | null;            // 「목적지 소유」(sync). null = 행 생략
-  // 「실행 도구」. null = 행 생략. summary 와 fallback 중 하나만 non-null.
-  tool: { summary: string | null; tail: string | null; fallback: string | null; nodes: NodeGroup[] | null } | null;
+  // 「실행 도구」. null = 행 생략. summary 와 fallback 중 하나만 non-null. notes = 줄어든 단계(지정 → 정책 → 노드 CPU 상한,
+  // lib/jobTool.fanoutNotes -- 머리 아래 줄마다, 없으면 []).
+  tool: { summary: string | null; tail: string | null; notes: string[]; fallback: string | null; nodes: NodeGroup[] | null } | null;
   multiJob: boolean;
   badge: "run" | "requested" | null;   // 머리말 root 배지
 }
@@ -367,17 +368,19 @@ export function deriveRequestSpec(req: RequestDetail, jobs: DataJob[] | null,
   const options = normalizeOptions(op, { payload: p.options, job: job0?.options, tool: toolName });
   const rawOpts = obj(p.options) ?? obj(job0?.options);
 
-  // 노드 지정(배치 자식 payload -- planner 가 정책 상한까지만 min-캡한다). sync 가 nsync(공존 노드 없음 폴백)로 돌면
-  // resolve_fanout 이 출발·목적지 **각각**에 캡한다 -- 총 노드는 요청의 최대 2배라 그 사실을 붙인다(BatchCreate 캡션과
-  // 같은 사실). 도구를 아직 모르면(계획 전) 조건문으로.
+  // 노드 지정(배치 자식 payload -- planner 가 정책 상한(배치 지정 상한 = max(기본값, override), 2026-12-15)까지만 min-캡하고,
+  // 노드당 프로세스는 그 뒤 노드 CPU 상한으로 더 줄어든다). sync 가 nsync(공존 노드 없음 폴백)로 돌면 resolve_fanout 이 소스·목적지
+  // **각각**에 캡한다 -- 총 노드는 지정의 최대 2배라 그 사실을 붙인다(BatchCreate 캡션과 같은 사실, 면당 표기는 화면 공통
+  // 「소스·목적지 각각」). 도구를 아직 모르면(계획 전) 조건문으로. 실제로 줄었는지는 「실행 도구」의 줄들이 말한다.
   const nc = posInt(p.node_count);
   const ppn = posInt(p.procs_per_node);
   const perSide = op === "sync"
     && (toolName === "nsync" || int(wp?.source_count) !== null || int(wp?.destination_count) !== null);
-  const ncNote = perSide ? "(출발·목적지 각각)" : op === "sync" && toolName === null ? "(nsync 로 돌면 출발·목적지 각각)" : "";
+  const ncNote = perSide ? "(소스·목적지 각각)" : op === "sync" && toolName === null ? "(nsync 로 돌면 소스·목적지 각각)" : "";
+  // 노드 CPU 상한은 노드당 프로세스에만 걸린다 -- 노드만 지정했으면 말하지 않는다.
   const nodeRequest = nc === null && ppn === null ? null
     : `${[nc !== null ? `노드 ${nc}${ncNote}` : null, ppn !== null ? `노드당 프로세스 ${ppn}` : null]
-      .filter((x) => x !== null).join(" · ")} — 정책 상한까지만 적용`;
+      .filter((x) => x !== null).join(" · ")} — ${ppn !== null ? "정책 상한·노드 CPU 상한" : "정책 상한"} 안에서 적용`;
 
   // 보조 그룹 -- root 는 그룹 개념이 없다(행을 그리지 않는다). 상태 키가 없으면 모름(행 없음).
   let groups: RequestSpec["groups"] = null;
@@ -417,6 +420,7 @@ export function deriveRequestSpec(req: RequestDetail, jobs: DataJob[] | null,
   const multiJob = list !== null && list.length > 1;
   if (list !== null && list.length === 1 && job0 !== null) {
     const summary = toolSummary({ tool: name(job0.tool), worker_pool: wp as WorkerPool | null });
+    const notes = summary === null ? [] : fanoutNotes(wp as WorkerPool | null);
     let toolTail: string | null = null;
     let nodes: NodeGroup[] | null = null;
     if (summary !== null) {
@@ -439,7 +443,7 @@ export function deriveRequestSpec(req: RequestDetail, jobs: DataJob[] | null,
       }
     }
     tool = {
-      summary, tail: toolTail, nodes,
+      summary, tail: toolTail, notes, nodes,
       // 도구 이름으로 시작하지 않는다(계획 전 도구 표시 금지 계약).
       fallback: summary !== null ? null : job0Term ? "기록 없음" : "계획 중 — 실행 노드가 정해지면 표시됩니다",
     };

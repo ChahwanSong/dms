@@ -4,6 +4,47 @@ from ..domain import DomainValidationError
 POLICY_TOOLS = ("scan", "dsync", "nsync", "rm")
 DENY_SUBJECT_TYPES = ("requester", "owner", "group")
 
+# upsert_policy 의 배치 지정 상한 두 칸 기본값(2026-12-15): 「저장값 유지」. None(= NULL, 기본값과 같음)과 구별하려고 센티널이다 --
+# 기존 호출(시험 _seed_policy 들·내부 호출)은 두 칸을 모르므로 None 기본이면 저장된 상한을 조용히 지운다.
+_KEEP = object()
+# 정책 배치 지정 상한 칸 -> 그 칸의 기본값 칸.
+_OVERRIDE_DEFAULTS = (("override_max_nodes", "max_nodes"), ("override_max_procs_per_node", "procs_per_node"))
+
+
+class PolicyRaiseForbidden(Exception):
+    """배치 지정 상한을 올리는 저장인데 세션 관리자가 아니다(2026-12-15) -- 라우트가 403 admin_session_required 로 바꾼다.
+    배치 지정 상한의 유일한 효과는 배치 자식의 실효 자원이고(ssc: 배치는 특권 게이트로만 만든다 -- 자식은 보통 root, 요청자가
+    자격을 잃었으면 그 LDAP 신원이고(PRIVILEGE_IF_ELIGIBLE) 그때도 이 상한이 걸린다), 배치 실행 설정 변경은 3중 게이트
+    (routes_batches._require_batch_privilege)로 막혀 있다 -- 모든 노드 에이전트가 가진 공유 토큰이 「배치만」 키우는 이 칸으로
+    기본값 아래 무해하던 배치 저장값(예: 노드당 64)을 깨우지 못하게 한다. 낮추기·비우기·기본값 변경은 토큰도 된다(줄이기 전용
+    관례 -- :pause). **완전한 경계가 아니다**(2026-12-15 재검토): 실효 상한이 max(기본값, 상한)이라 토큰이 기본값을 올리면
+    배치가 받을 수 있는 값도 함께 오른다 -- 모든 잡에 보이게 걸리는 기존 능력이고(이 변경 전에도 기본값이 곧 상한이었다), 기본값을
+    올렸다 내리며 상한 칸을 남기는 두 번의 저장도 실효 상한을 넘지 않으니 통과한다. 기본값 올리기까지 세션 전용으로 막을지는
+    BACKLOG(기존 토큰 동작을 바꾸는 결정)."""
+
+    def __init__(self, column: str):
+        self.column = column
+        super().__init__(column)
+
+
+def _int_value(v):
+    """정책 행의 정수 칸 값 | None(NULL·변조 -- 비정수·bool). PostgreSQL 은 INTEGER 형이 막지만 SQLite 는 무엇이든 담는다."""
+    if v is None or not isinstance(v, int) or isinstance(v, bool):
+        return None
+    return v
+
+
+def _effective_batch_limit(row, override_col, default_col):
+    """저장된 행의 실효 배치 지정 상한 = max(기본값, override ?? 기본값). 변조된 override 는 없는 것으로 친다 -- 올리기 판정이
+    더 엄격한 쪽(세션 요구)으로 기운다."""
+    default = _int_value(row.get(default_col))
+    override = _int_value(row.get(override_col))
+    if default is None:
+        return override
+    if override is None or override <= default:
+        return default
+    return override
+
 
 class ControlRepository:
     def __init__(self, db: Database):
@@ -24,22 +65,70 @@ class ControlRepository:
 
     def upsert_policy(self, tool, *, max_nodes, procs_per_node, queue,
                       default_priority, max_priority, preview_timeout_seconds,
-                      execution_timeout_seconds, enabled, actor):
+                      execution_timeout_seconds, enabled, actor,
+                      override_max_nodes=_KEEP, override_max_procs_per_node=_KEEP, allow_raise=True):
+        """정책 행 전체 치환(행이 있으면 전 칸 UPDATE, 없으면 INSERT -- 아래 4). 배치 지정 상한 두 칸(2026-12-15)만 예외다 -- _KEEP(키 부재) = 저장값 유지, None =
+        NULL(기본값과 같음), 값 = 값. 유지 의미를 라우트가 아니라 여기서, **잠근 행** 위에서 병합한다: 라우트가 읽고 → 병합하고 →
+        쓰면 동시 PUT 둘이 서로의 상한을 지우거나(옛 탭이 자기가 읽은 NULL 을 다시 씀) 검증이 낡은 상한으로 판정한다. 그래서
+        한 트랜잭션 안에서:
+        1. 현재 행을 잠가 읽는다(PostgreSQL FOR UPDATE -- batch_schedules._lock_schedule 관례). 감사 before 도 이 행이다.
+        2. 병합·정규화(칸마다, 새 기본값 기준): 명시로 준 값 < 새 기본값 -> DomainValidationError("policy_override_below_default")
+           (422), 명시로 준 값 == 새 기본값 -> NULL(같은 뜻 -- 같은 수를 박아 두면 나중에 기본값을 올릴 때 422 함정이 된다),
+           유지한 저장값 ≤ 새 기본값(기본값을 올린 저장) -> NULL(422 를 내지 않는다 -- 상한을 모르는 옛 포탈 탭이 기본값을 올려도
+           깨지지 않게; 감사 before/after 에 남는다). 범위(1..위생 상한)는 라우트 PolicyBody 가 막는다.
+        3. 올리기 게이트: 저장될 상한이 옛 실효 배치 지정 상한(옛 행의 max(기본값, 상한 ?? 기본값), 행이 없었으면 새 기본값)보다
+           크고 allow_raise 가 False 면 PolicyRaiseForbidden(라우트 403 admin_session_required -- 예외 docstring).
+        4. 쓰기 + 감사. 예전의 DELETE+INSERT 는 전 칸 UPDATE 로 바꿨다(뜻은 같다) -- PostgreSQL 에서 지운 행은 FOR UPDATE 로
+           기다리던 쪽에 「행 없음」으로 보여 1 의 잠금이 직렬화를 못 한다.
+        새 인자는 전부 선택이다 -- 두 칸을 모르는 기존 호출은 저장된 상한을 유지한다(기본값을 그 위로 올리면 2 의 규칙으로 NULL)."""
         if tool not in POLICY_TOOLS:
             raise DomainValidationError("invalid_policy", f"unknown tool {tool!r}")
-        before = self.get_policy(tool)
         now = utc_now_iso()
+        given = {"override_max_nodes": override_max_nodes,
+                 "override_max_procs_per_node": override_max_procs_per_node}
+        new_defaults = {"max_nodes": max_nodes, "procs_per_node": procs_per_node}
         with self._db.transaction():
-            self._db.execute("DELETE FROM policies WHERE tool = :t", {"t": tool})
-            self._db.execute(
-                """INSERT INTO policies (tool, max_nodes, procs_per_node, queue,
-                       default_priority, max_priority, preview_timeout_seconds,
-                       execution_timeout_seconds, enabled, updated_at, updated_by)
-                   VALUES (:t, :mn, :pp, :q, :dp, :mp, :pt, :et, :e, :now, :actor)""",
-                {"t": tool, "mn": max_nodes, "pp": procs_per_node, "q": queue,
-                 "dp": default_priority, "mp": max_priority,
-                 "pt": preview_timeout_seconds, "et": execution_timeout_seconds,
-                 "e": 1 if enabled else 0, "now": now, "actor": actor})
+            lock = " FOR UPDATE" if self._db.dialect == "postgresql" else ""
+            before = self._db.query_one(f"SELECT * FROM policies WHERE tool = :t{lock}", {"t": tool})
+            merged = {}
+            for col, default_col in _OVERRIDE_DEFAULTS:
+                value, default = given[col], new_defaults[default_col]
+                if value is _KEEP:
+                    stored = None if before is None else _int_value(before.get(col))
+                    merged[col] = None if stored is None or stored <= default else stored
+                elif value is None or value == default:
+                    merged[col] = None
+                elif value < default:
+                    raise DomainValidationError("policy_override_below_default", f"{col} < {default_col}")
+                else:
+                    merged[col] = value
+                if merged[col] is not None and not allow_raise:
+                    old = (default if before is None
+                           else _effective_batch_limit(before, col, default_col))
+                    if old is None or merged[col] > old:
+                        raise PolicyRaiseForbidden(col)
+            params = {"t": tool, "mn": max_nodes, "pp": procs_per_node, "q": queue,
+                      "dp": default_priority, "mp": max_priority,
+                      "pt": preview_timeout_seconds, "et": execution_timeout_seconds,
+                      "e": 1 if enabled else 0, "now": now, "actor": actor,
+                      "omn": merged["override_max_nodes"], "opp": merged["override_max_procs_per_node"]}
+            if before is None:
+                self._db.execute(
+                    """INSERT INTO policies (tool, max_nodes, procs_per_node, queue,
+                           default_priority, max_priority, preview_timeout_seconds,
+                           execution_timeout_seconds, enabled, updated_at, updated_by,
+                           override_max_nodes, override_max_procs_per_node)
+                       VALUES (:t, :mn, :pp, :q, :dp, :mp, :pt, :et, :e, :now, :actor, :omn, :opp)""", params)
+            else:
+                # 있던 행은 DELETE+INSERT 가 아니라 전 칸 UPDATE 다(뜻은 같은 전체 치환, 2026-12-15): PostgreSQL 에서 FOR UPDATE 로
+                # 기다리던 다른 PUT 은 지워진 행을 「없음」으로 읽어(새로 넣은 행은 그 문장의 스냅숏 밖) 상한을 NULL 로 병합했을
+                # 것이다 -- UPDATE 면 기다리던 쪽이 갱신된 행을 다시 읽어 잠금이 뜻대로 직렬화된다.
+                self._db.execute(
+                    """UPDATE policies SET max_nodes = :mn, procs_per_node = :pp, queue = :q,
+                           default_priority = :dp, max_priority = :mp, preview_timeout_seconds = :pt,
+                           execution_timeout_seconds = :et, enabled = :e, updated_at = :now, updated_by = :actor,
+                           override_max_nodes = :omn, override_max_procs_per_node = :opp
+                       WHERE tool = :t""", params)
             self._audit("policy", "upsert", tool, before, self.get_policy(tool), actor)
 
     # --- denylist ---

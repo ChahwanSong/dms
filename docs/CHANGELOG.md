@@ -95,6 +95,79 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
   10.10.10.11~15. 실 Chrome: 컨트롤 상태 화면 힌트 문구 동일 + 「권장 값 채우기」로
   입력이 그 목록으로 채워짐(캡처 d126-no-proxy-hint.png).
 
+### ✅ 정책 기본값·배치 지정 상한 분리 + 줄어든 단계 표시(지정 → 정책 상한 → 노드 CPU 상한)(dms-k8s 이식) — **d214 출하**(2026-12-15, dms-ssc)
+
+dms-k8s 의 740eb78f(그 라인의 2026-12-15 구현, d65 실증)를 ssc 코드에 손 이식했다 — dms-k8s 세션이 33404eb3 사본에 만든 시험 이식 패치(52파일)를 받아
+검토하고 고쳐 넣었다(k8s 판으로 파일을 덮지 않음). 사용자 증상은 이 라인(프로덕션 dms-ssc)에서 났다.
+
+사용자(2026-12-15): 「포탈의 배치에서 설정변경을 했는데, 적용되지않는것 같아서 너가 검증좀 해봐.」
+
+- **검증 결과**(프로덕션): 배치 sr5_500 — 배치 행·자식 payload 는 노드 1 · 노드당 프로세스 32 인데 계획·vcjob·hostfile·`-np` 는 8 이었다. 값은 전달됐다.
+  `placement.resolve_fanout` 이 노드당 프로세스를 min(정책 `procs_per_node`, 지정)으로 정해(dsync 시드 8) 정책이 상한이라 잘렸고, 그 사실이 화면 어디에도
+  보이지 않았다(배치 설정은 32, 실행된 작업은 8). dms-k8s 도 같은 코드였다.
+- **사용자 결정**(2026-12-15): 「정책을 기본값·상한 둘로」 — 도구 정책에 기본값과 배치용 상한을 따로 둔다. 단건은 기본값, 배치는 상한까지 올릴 수 있고, 어느 쪽이든
+  화면에 줄어든 단계와 실제 적용값을 보인다.
+- **용어**(화면·문서·주석 공통 넷): 정책 기본값(기존 칸 `max_nodes`·`procs_per_node`) · 배치 지정 상한(새 칸) · 정책 상한(지정값이 실제로 잘리는 정책 수) · 지정(배치가
+  넣은 값). 새 칸의 보이는 라벨·문구에 「최대」를 쓰지 않는다(기존 「최대 노드」·「최대 우선순위」와 겹친다).
+- **규칙**(서버가 진실, 포탈은 미러 — 공용 사례 `frontend/src/lib/fanoutLimitCases.json` 을 pytest·vitest 가 함께 읽는다): 단건 = 정책 기본값, 배치 자식(planner 의
+  `batch_id`) = min(지정, max(기본값, 배치 지정 상한)). 변조된 상한은 `invalid_policy` 로 거부하되 상한을 볼 일이 없는 계획(단건·지정 없음)은 막지 않고, 기본값보다
+  작은 상한은 기본값으로 접는다. nsync 노드 한도는 지금처럼 면당이다. 기본값을 넘는 노드당 프로세스는 고른 노드의 CPU 상한을 모두 알 때만 — `_pick_nodes` 가 상한을
+  아는 노드를 먼저 고르고(못 담는 노드끼리는 실제로 받을 값이 큰 순), 그래도 모르는 노드가 끼면 기본값으로 접는다(kind `cpu_unknown` — 1024 까지 모름으로 열면 영구
+  Pending gang 이 큐 예약을 쥔다). planner 는 payload 노드당 프로세스 > 1024 도 `invalid_procs_per_node` 로 거부한다.
+- **스키마·API**: `policies.override_max_nodes`·`override_max_procs_per_node`(INTEGER, NULL = 기본값과 같음 — CREATE + `_ensure_columns`, 시드 없음, 마이그레이션 그물
+  `_V1_COLUMNS` 에 policies 편입, 쌍 수 54 → 56). PUT 은 이 두 칸만 키 부재 = 유지다(라우트는 `model_fields_set` 의 키만 넘긴다) — 병합·정규화는
+  `ControlRepository.upsert_policy` 가 잠근 행 위에서 한다(PostgreSQL `FOR UPDATE` + 있는 행은 전 칸 UPDATE — 예전 DELETE+INSERT 는 지운 행이 기다리던 쪽에
+  「없음」으로 보여 직렬화가 안 됐다). 보낸 상한 < 기본값은 422 `policy_override_below_default`, 보낸 상한 = 기본값이거나 유지된 상한이 올린 기본값 이하가 되면
+  NULL 로 저장(422 아님). 범위 노드 1..2147483647 · 프로세스 1..1024. 상한 칸 올리기는 세션 관리자만(403 `admin_session_required`) — 배치 실행 설정은 특권 3중
+  게이트인데 모든 노드 에이전트가 가진 공유 토큰이 정책 화면에서 「배치만」 키우는 새 손잡이를 쥐지 못하게. 기본값 변경은 지금처럼 토큰도 되고 실효 상한
+  max(기본값, 상한)을 함께 올리므로 **완전한 경계는 아니다**(기본값을 올렸다 내리며 상한 칸을 남기는 두 번의 PUT 도 통과 — 문서는 그 범위로 썼고, 기본값 올리기까지
+  막을지는 BACKLOG 🔒).
+- **기록**: worker_pool `fanout_limits`(노드·프로세스 단계마다 지정 · 쓴 정책 수 · 출처 kind default/batch/cpu_unknown — 기존 키는 뜻 그대로,
+  `procs_per_node_requested` = 정책 단계·접기 뒤 CPU 클램프 전)와 planner 이벤트 `fanout_clamped_to_policy`(info — 정책 한도가 실제로 결정한 경우만, 후보가 모자라
+  준 노드는 정책 탓이 아니다).
+- **화면**: 실행 도구 줄(작업 카드·배치 항목·요청 상세) 아래에 줄어든 단계를 한 줄씩(「프로세스: 지정 32 → 정책 상한 16 → 노드 CPU 상한 8」, 옛 행은 라벨 없이).
+  배치 생성·실행 설정 창의 입력 범위 1..64 → 1..1024, 정책 상한을 넘는 값에는 늘 보이는 경고(「노드당 프로세스 32 는 정책 상한 16 까지만 적용됩니다」), 거짓이 된
+  「정책보다 줄이기만 가능」 문장 삭제. 배치 상세 「실행 설정」에는 「지금 정책으로는 …」 한 줄. 정책 창은 「기본값」·「배치 지정 상한」 두 묶음(빈칸 = 기본값과 같음 —
+  저장 응답이 보낸 값과 다르면 「서버가 아직 배치 지정 상한을 모르는 버전입니다(배포 중)」라고 말하며 닫지 않는다), 정책 목록 지표 「노드(기본 / 배치 지정 상한)」 —
+  상한이 없어도 「8 / 8」로 생략하지 않는다(이번 사고의 침묵).
+- **문서**: deploy/README 새 절 §12h(정하기·저장 규칙, 세션·토큰 경계와 그 한계, 큐 용량 — nsync 는 2배, 줄어든 값 읽기, 롤아웃·되돌리기) + §6 정책 시드 주석 + §9 7)
+  되돌리기 한 줄. ARCHITECTURE §5(control.py 행·upsert 함정)·§6(불변식 「노드·프로세스 한도」, podAntiAffinity 공식, 노드 CPU 상한의 이벤트·고르는 순서·모름 규칙)·
+  §7(배치 실행 설정, 공유 토큰 경계)·e2e 행 16 → 17.
+- **ssc 에서 다르게 한 것**(dms-k8s 740eb78f 대비 — 시험 이식 트리가 이미 한 것 + 이번 검토에서 고친 것):
+  - **6b 신원 전파 유예의 목표**(ssc 전용 — k8s 에는 6b 가 없다): `planner.py` 의 목표를 min(지정, 정책 `max_nodes`) → min(지정,
+    `fanout_limits.nodes.limit`)으로. 단건·지정 없는 요청은 한도가 기본값이라 그대로고, 배치 자식은 배치 지정 상한까지 기다린다 — 바꾸지 않으면 기본값 위로 노드를
+    지정한 LDAP 신원 배치 자식이 전파 중 기본값 대수로 굳는다(6b 가 막으려던 바로 그 사고). 시험 `test_identity_grace_target_uses_the_batch_limit_for_batch_children`
+    (옛 식으로 되돌리면 이것만 빨갛다 — 변이 확인). root 자식은 신원 대기가 없어 해당 없다. README §12h-3 에 한 줄.
+  - **이벤트 차례**: 계획 성공 뒤 보조 그룹 이벤트(ssc) → `fanout_clamped_to_policy` → `procs_clamped_to_node_cpu` — `test_post_plan_events_keep_the_ssc_order` 로 고정(검토 추가).
+  - **가져오지 않은 것**: k8s 2026-11-11 의 정책 큐 이름 검증(`_QUEUE_RE`)과 기존 칸(`max_nodes`·타임아웃)의 int4 상한. 새 칸 `override_max_nodes` 의 위생 상한에
+    필요한 `placement.INT4_MAX` 하나만(라우트 `le=INT4_MAX`, 포탈 미러 `fanoutLimits.NODE_LIMIT_HI`). 기존 칸의 2147483647 초과가 PG 에서 500 이 되는 문제는 ssc 에
+    남는다(BACKLOG 📝). k8s 커밋이 고친 시험 중 ssc 에 없는 셋(BatchDetail.pages·BatchDetail.schedule — 그 라인 2026-11-16 a5cc398f, BatchTiming — d64)은 손대지 않았다.
+  - **시험의 신원 모델**: test_planner 의 새 절은 ssc 모양(요청자 alice `StubIdentityResolver`, `_seed_report_cpu` 에 신원 Ready, 단건 `_single_scan`) — k8s 는 특권
+    관리자 + `run_as_root`.
+  - **포탈**: BatchCreate 노드·프로세스 칸은 ssc 의 `type=number` 그대로(`max` 만 1024 — k8s 는 11-11 에 text+inputMode). PolicyDialog 의 큐는 trim 하지 않는 ssc 동작
+    그대로, `overrideIntError` 는 `requiredIntError` 를 직접 부른다. PoliciesList 우선순위 지표는 ssc 문구(nsync 「dsync 따름」 없음), optionRules 는 fanout 절만
+    (priorityClampNote·priorityCapText 없음), BatchDetail 의 `requester_problem`·스토리지 바인딩 그대로, api.ts `admin_session_required` 목록은 ssc 항목 + 「정책 배치 지정
+    상한 올리기」(ssc 에는 「배치 기록 삭제」가 없다 — `DeleteRequestsDialog.test.tsx` 정규식 함께).
+  - **e2e**: ssc 번호 `frontend/e2e/17-batch-fanout-limits.spec.ts`(E18, 데이터 접두 `e18-`), 원복 사유의 spec 목록은 ssc 번호(04·05·06·09·13·14).
+  - **이번 검토에서 고친 것**(적대 검토 일곱 + 반박 검증 셋 — 변이 39개 중 동등 변이 하나 밖에 넷이 살아남아 시험으로 막았다):
+    문서 세 곳(`PolicyRaiseForbidden` docstring·ARCHITECTURE 공유 토큰 경계·README §12h-2)이 「상한의 효과는 특권(root) 배치뿐」이라는 k8s 가정을 그대로 옮겼다 —
+    ssc 배치 자식은 PRIVILEGE_IF_ELIGIBLE 라 요청자가 자격을 잃으면 LDAP 신원으로 돌고 그때도 상한이 걸린다(문장 수정). 시험 다섯을 더했다: 두 연결 PostgreSQL 경합
+    `test_pg_a_keep_save_waits_for_a_concurrent_raise_and_keeps_it`(PROMPT §5 — FOR UPDATE 를 빼거나 DELETE+INSERT 로 되돌리면 빨갛다), strict 경계(지정 = 기본값이면
+    모름 노드는 여전히 담음 쪽 — `>` 를 `>=` 로 바꾸면 지정 없는 모든 잡의 노드 선택이 바뀌는데 초록이었다), 이벤트 경계(지정 = 한도면 이벤트 없음), 이벤트 차례,
+    정책 행이 없을 때의 토큰 올리기 게이트. 포탈 「배포 중」 판정에 롤링 배포의 실제 모양(마이그레이션 뒤 옛 api 응답에 두 키가 **null** 로 실린다 — 값 비교만 잡는다)
+    시험을 더하고 틀린 주석을 고쳤다. README §12h-5 에 롤아웃 중 동시 저장 500(기존과 같음) 한 줄. 반박된 것: nsync 양면 공용 노드의 strict 순위 역전(배포 구성에선
+    dsync·nsync 가 늘 함께 Ready 라 생기지 않는다), 경고 글자색(기존 「조정 예고」 관례), e2e 잔여 배치(실행마다 새 임시 DB).
+- **롤아웃·롤백**(deploy/README §12h-5): dms 이미지만 바뀐다(api·controller·포탈 — 에이전트·잡 이미지 그대로). 마이그레이션은 자동이다(칸 둘 ALTER, 기존 행 NULL —
+  동작 그대로). 상한은 dms-api·dms-controller 롤아웃이 **둘 다** 끝난 뒤 정한다: 옛 api 는 저장할 때 두 칸을 NULL 로 다시 쓰고, 옛 controller 는 상한을 보지 않는다
+  (그 사이 계획된 항목은 배치를 취소하고 다시 실행해야 바뀐다). 이 기능 전 이미지(d213)로 되돌리면 상한은 쓰이지 않고(예전 동작), 되돌린 동안 정책을 한 번이라도
+  저장하면 두 칸이 지워진다(지워지기 전 값은 그 저장의 감사 행 before 에 남는다) — 다시 올린 뒤 정책 화면에서 다시 정한다.
+- **운영에서 32 로 돌리려면**(§12h-1): 출하 뒤 운영 관리자가 포탈에 로그인한 세션으로 정책 → dsync(필요하면 nsync) → 「배치 지정 상한」 노드당 프로세스 32 저장 —
+  dms-api·dms-controller 롤아웃이 둘 다 끝난 뒤. 그 뒤 배치를 다시 실행해야 바뀐다(이미 계획된 자식은 8 그대로). 32 가 다 쓰이려면 고른 노드의 CPU 상한도 32
+  이상이어야 하고, 상한을 모르는 노드가 끼면 기본값으로 접힌다(줄 끝 「정책 기본값 8(노드 CPU 상한 모름)」).
+- **시험**: 백엔드 5384 passed·52 skipped(손대지 않은 33404eb3 보다 92건 많다 — 이식 87 + 검토 5), PG 열세 파일(정책 갈래 아홉 + CLAUDE.md 의 넷)
+  508 passed·실패 6(전부 `test_migrations.py` 의 sqlite 전용 시험 — 33404eb3 에서도 같은 6건), tsc 0, vitest 2230(118 파일), e2e 40(최종 트리 4.3분 — 새 17-batch-fanout-limits 3건
+  포함).
+
 ### ✅ dms-api 메모리 상한 1Gi → 16Gi(요청 256Mi → 512Mi) — 프로덕션 OOM (2026-12-14, dms-ssc)
 
 프로덕션 dms-api 가 1Gi 상한에서 OOM 으로 죽었다(사용자 보고) — base `deploy/k8s/40-api.yaml` 의 값만 올렸다(처음 4Gi, 같은 날 사용자 지시로 16Gi. 코드·이미지 변경 없음,

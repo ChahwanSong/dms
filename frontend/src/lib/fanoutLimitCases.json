@@ -1,0 +1,17 @@
+{
+  "_comment": "정책 배치 지정 상한 = batch_limit(기본값, override, 위생 상한) 의 공용 사례(2026-12-15). 서버 src/dms/placement.batch_limit 과 프런트 lib/fanoutLimits.batchLimit 이 이 파일 하나를 함께 읽는다(tests/test_fanout_limit_contract.py · fanoutLimits.test.ts) — 한쪽만 고치면 빨간불. expect \"invalid\" = 서버는 PlacementError('invalid_policy')(변조된 정책 행 — fail-closed 거부), 프런트는 null(모름 — 숫자 경고를 그리지 않는다). 32.0 같은 정수 모양 실수는 넣지 않는다: JSON 파서가 Python 은 float, JS 는 정수로 읽어 두 쪽 뜻이 갈린다.",
+  "cases": [
+    {"name": "override 없음(null) = 기본값", "default": 8, "override": null, "hi": 1024, "expect": 8},
+    {"name": "override 가 기본보다 큼 = override", "default": 8, "override": 32, "hi": 1024, "expect": 32},
+    {"name": "override 가 기본과 같음 = 기본", "default": 8, "override": 8, "hi": 1024, "expect": 8},
+    {"name": "override 가 기본보다 작음 = 기본(단조 — 지정한 배치가 비운 배치보다 덜 받지 않는다)", "default": 8, "override": 4, "hi": 1024, "expect": 8},
+    {"name": "override 가 위생 상한과 같음", "default": 8, "override": 1024, "hi": 1024, "expect": 1024},
+    {"name": "노드 칸은 위생 상한이 int4", "default": 4, "override": 100000, "hi": 2147483647, "expect": 100000},
+    {"name": "override 0 = 변조", "default": 8, "override": 0, "hi": 1024, "expect": "invalid"},
+    {"name": "override 음수 = 변조", "default": 8, "override": -3, "hi": 1024, "expect": "invalid"},
+    {"name": "override 가 위생 상한 초과 = 변조", "default": 8, "override": 1025, "hi": 1024, "expect": "invalid"},
+    {"name": "override 문자열 = 변조", "default": 8, "override": "32", "hi": 1024, "expect": "invalid"},
+    {"name": "override 실수 = 변조", "default": 8, "override": 32.5, "hi": 1024, "expect": "invalid"},
+    {"name": "override bool = 변조(Python 에선 int 의 하위형)", "default": 8, "override": true, "hi": 1024, "expect": "invalid"}
+  ]
+}

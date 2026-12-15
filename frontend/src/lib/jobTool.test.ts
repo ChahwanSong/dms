@@ -1,5 +1,6 @@
 import { test, expect } from "vitest";
-import { toolSummary } from "./jobTool";
+import { fanoutNotes, toolSummary } from "./jobTool";
+import type { WorkerPool } from "./types";
 
 test("단면 배치(dsync/dscan/drm)는 도구 + 총 노드 수", () => {
   expect(toolSummary({ tool: "dsync", worker_pool: { node_count: 2, process_count: 8 } }))
@@ -45,21 +46,31 @@ test("procs_per_node 가 있으면 노드당 프로세스를 붙인다", () => {
     procs_per_node: 2, procs_per_node_requested: 2 } })).toBe("nsync · 소스 2 + 목적지 3 노드 × 2 프로세스");
 });
 
-test("노드 CPU 상한으로 줄었으면 요청값을 함께 말한다(조용히 줄이지 않는다)", () => {
+test("toolSummary 는 머리만 — 줄어든 단계(노드 CPU 상한 등)는 붙이지 않는다(2026-12-15 fanoutNotes 로 분리)", () => {
   expect(toolSummary({ tool: "dsync", worker_pool: { node_count: 4, process_count: 4,
-    procs_per_node: 1, procs_per_node_requested: 2 } })).toBe("dsync · 4 노드 × 1 프로세스 (요청 2 → 노드 CPU 상한 1)");
+    procs_per_node: 1, procs_per_node_requested: 2 } })).toBe("dsync · 4 노드 × 1 프로세스");
   expect(toolSummary({ tool: "nsync", worker_pool: { source_count: 1, destination_count: 1,
     procs_per_node: 3, procs_per_node_requested: 8 } }))
-    .toBe("nsync · 소스 1 + 목적지 1 노드 × 3 프로세스 (요청 8 → 노드 CPU 상한 3)");
+    .toBe("nsync · 소스 1 + 목적지 1 노드 × 3 프로세스");
+});
+
+test("옛 행(fanout_limits 없음)이 노드 CPU 상한으로 줄었으면 라벨 없이 「B → 노드 CPU 상한 P」(조용히 줄이지 않는다)", () => {
+  expect(fanoutNotes({ node_count: 4, process_count: 4, procs_per_node: 1, procs_per_node_requested: 2 }))
+    .toEqual(["프로세스: 2 → 노드 CPU 상한 1"]);
+  expect(fanoutNotes({ source_count: 1, destination_count: 1, procs_per_node: 3, procs_per_node_requested: 8 }))
+    .toEqual(["프로세스: 8 → 노드 CPU 상한 3"]);
+  // 줄지 않았으면 줄이 없다
+  expect(fanoutNotes({ node_count: 4, procs_per_node: 2, procs_per_node_requested: 2 })).toEqual([]);
 });
 
 test("요청값을 모르면(키 없음·null·숫자 아님) 클램프 문구를 지어내지 않는다", () => {
   expect(toolSummary({ tool: "dscan", worker_pool: { node_count: 2, procs_per_node: 1 } }))
     .toBe("dscan · 2 노드 × 1 프로세스");
-  expect(toolSummary({ tool: "dscan", worker_pool: { node_count: 2, procs_per_node: 1, procs_per_node_requested: null } }))
-    .toBe("dscan · 2 노드 × 1 프로세스");
-  expect(toolSummary({ tool: "dscan", worker_pool: { node_count: 2, procs_per_node: 1,
-    procs_per_node_requested: "8" as unknown as number } })).toBe("dscan · 2 노드 × 1 프로세스");
+  expect(fanoutNotes({ node_count: 2, procs_per_node: 1 })).toEqual([]);
+  expect(fanoutNotes({ node_count: 2, procs_per_node: 1, procs_per_node_requested: null })).toEqual([]);
+  expect(fanoutNotes({ node_count: 2, procs_per_node: 1, procs_per_node_requested: "8" as unknown as number })).toEqual([]);
+  expect(fanoutNotes(null)).toEqual([]);
+  expect(fanoutNotes(undefined)).toEqual([]);
 });
 
 test("이 기능 전에 계획된 잡(procs_per_node 없음)은 종전 그대로 — process_count 로 노드당 값을 지어내지 않는다", () => {
@@ -67,4 +78,94 @@ test("이 기능 전에 계획된 잡(procs_per_node 없음)은 종전 그대로
   expect(toolSummary({ tool: "dsync", worker_pool: { node_count: 2, procs_per_node: null } })).toBe("dsync · 2 노드");
   // 노드 수를 모르면 도구 이름만(노드당 값만 떠도는 문구를 만들지 않는다)
   expect(toolSummary({ tool: "dsync", worker_pool: { procs_per_node: 1 } })).toBe("dsync");
+});
+
+// ---- 정책 기본값·배치 지정 상한(2026-12-15): 줄어든 단계를 줄마다(fanoutNotes) ----
+
+const wp = (extra: WorkerPool, limits: Record<string, unknown>): WorkerPool =>
+  ({ ...extra, fanout_limits: { policy: "dsync", ...limits } as WorkerPool["fanout_limits"] });
+const P = (asked: number | null, limit: number, kind: string) => ({ procs_per_node: { asked, limit, kind } });
+const N = (asked: number | null, limit: number, kind: string, perSide = false) =>
+  ({ nodes: { asked, limit, kind, per_side: perSide } });
+
+test("프로세스 줄 표: 지정 + 정책 컷 + CPU 컷 / 정책 컷 / CPU 컷 / CPU 모름 / 컷 없음", () => {
+  // 지정 32 → 정책 상한 16 → 노드 CPU 상한 8
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 16 }, P(32, 16, "batch"))))
+    .toEqual(["프로세스: 지정 32 → 정책 상한 16 → 노드 CPU 상한 8"]);
+  // 지정 32 → 정책 상한 16
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 16, procs_per_node_requested: 16 }, P(32, 16, "batch"))))
+    .toEqual(["프로세스: 지정 32 → 정책 상한 16"]);
+  // 지정 16 → 노드 CPU 상한 8(정책이 자르지 않았다)
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 16 }, P(16, 32, "batch"))))
+    .toEqual(["프로세스: 지정 16 → 노드 CPU 상한 8"]);
+  // 비배치 지정(변조·시험 경로)은 정책 기본값으로 잘린다 — kind default
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 8 }, P(32, 8, "default"))))
+    .toEqual(["프로세스: 지정 32 → 정책 기본값 8"]);
+  // 고른 노드의 CPU 상한을 몰라 기본값으로 접음
+  expect(fanoutNotes(wp({ node_count: 1, procs_per_node: 8, procs_per_node_requested: 8 }, P(32, 8, "cpu_unknown"))))
+    .toEqual(["프로세스: 지정 32 → 정책 기본값 8(노드 CPU 상한 모름)"]);
+  // 지정했고 그대로 적용 — 줄 없음
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 32, procs_per_node_requested: 32 }, P(32, 32, "batch")))).toEqual([]);
+});
+
+test("프로세스 줄: 지정 없음은 CPU 로 줄었을 때만 「정책 기본값 B → 노드 CPU 상한 P」 — 지정 없는 새 행이 옛 행 경로로 떨어지지 않는다", () => {
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 4, procs_per_node_requested: 8 }, P(null, 8, "default"))))
+    .toEqual(["프로세스: 정책 기본값 8 → 노드 CPU 상한 4"]);
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 8 }, P(null, 8, "default")))).toEqual([]);
+});
+
+test("노드 줄(단면): 지정 → 정책 상한 → 쓸 수 있는 노드, 필요한 단계만 잇는다 · 지정 없으면 줄 없음", () => {
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 8 }, N(8, 4, "batch"))))
+    .toEqual(["노드: 지정 8 → 정책 상한 4 → 쓸 수 있는 노드 2"]);
+  expect(fanoutNotes(wp({ node_count: 4, procs_per_node: 8, procs_per_node_requested: 8 }, N(8, 4, "batch"))))
+    .toEqual(["노드: 지정 8 → 정책 상한 4"]);
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 8 }, N(4, 8, "batch"))))
+    .toEqual(["노드: 지정 4 → 쓸 수 있는 노드 2"]);
+  expect(fanoutNotes(wp({ node_count: 4, procs_per_node: 8, procs_per_node_requested: 8 }, N(8, 4, "default"))))
+    .toEqual(["노드: 지정 8 → 정책 기본값 4"]);
+  // 지정 없음: 후보가 기본값보다 적어도(대부분의 dsync 잡) 줄이 없다
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 8 }, N(null, 8, "default")))).toEqual([]);
+  // 지정대로 다 받았으면 줄이 없다
+  expect(fanoutNotes(wp({ node_count: 4, procs_per_node: 8, procs_per_node_requested: 8 }, N(4, 8, "batch")))).toEqual([]);
+});
+
+test("노드 줄(nsync): 면마다 min(지정, 상한)과 견준다 — 합계 node_count 와 견주지 않는다", () => {
+  // 지정 4 · 상한 4 · 후보 2+2 — 합계 4 == 4 지만 면마다 모자랐다
+  expect(fanoutNotes(wp({ source_count: 2, destination_count: 2, node_count: 4, procs_per_node: 8,
+    procs_per_node_requested: 8 }, N(4, 4, "batch", true))))
+    .toEqual(["노드(소스·목적지 각각): 지정 4 → 쓸 수 있는 노드 소스 2 · 목적지 2"]);
+  // 지정 2 · 실제 2+2 — 합계 4 > 2 지만 면마다 그대로다
+  expect(fanoutNotes(wp({ source_count: 2, destination_count: 2, node_count: 4, procs_per_node: 8,
+    procs_per_node_requested: 8 }, N(2, 8, "batch", true)))).toEqual([]);
+  // 정책 컷 + 한 면만 모자람
+  expect(fanoutNotes(wp({ source_count: 1, destination_count: 4, node_count: 5, procs_per_node: 8,
+    procs_per_node_requested: 8 }, N(8, 4, "batch", true))))
+    .toEqual(["노드(소스·목적지 각각): 지정 8 → 정책 상한 4 → 쓸 수 있는 노드 소스 1 · 목적지 4"]);
+  expect(fanoutNotes(wp({ source_count: 4, destination_count: 4, node_count: 8, procs_per_node: 8,
+    procs_per_node_requested: 8 }, N(8, 4, "batch", true))))
+    .toEqual(["노드(소스·목적지 각각): 지정 8 → 정책 상한 4"]);
+});
+
+test("노드·프로세스 둘 다 줄었으면 노드 줄이 먼저(머리 「N 노드 × P 프로세스」 순서)", () => {
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 16 },
+    { ...N(8, 4, "batch"), ...P(32, 16, "batch") })))
+    .toEqual(["노드: 지정 8 → 정책 상한 4 → 쓸 수 있는 노드 2", "프로세스: 지정 32 → 정책 상한 16 → 노드 CPU 상한 8"]);
+});
+
+test("모양이 깨지면 그 줄을 생략한다(지어내지 않는다)", () => {
+  // 모르는 kind
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 8 }, P(32, 8, "weird")))).toEqual([]);
+  // 노드엔 CPU 모름 단계가 없다
+  expect(fanoutNotes(wp({ node_count: 4, procs_per_node: 8, procs_per_node_requested: 8 }, N(8, 4, "cpu_unknown")))).toEqual([]);
+  // 숫자 아닌 asked·limit
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 8 },
+    { nodes: { asked: "8", limit: 4, kind: "batch" } }))).toEqual([]);
+  // 면당이라는데 면별 수가 없다 — 합계와 견주지 않는다
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 8 }, N(8, 4, "batch", true)))).toEqual([]);
+  // procs limit 이 숫자가 아니면 옛 행 규칙(라벨 없음)으로 물러선다 — 그 문장은 여전히 참이다
+  expect(fanoutNotes(wp({ node_count: 2, procs_per_node: 4, procs_per_node_requested: 8 },
+    { procs_per_node: { asked: 32, limit: null, kind: "batch" } }))).toEqual(["프로세스: 8 → 노드 CPU 상한 4"]);
+  // fanout_limits 가 배열·문자열
+  expect(fanoutNotes({ node_count: 2, procs_per_node: 8, procs_per_node_requested: 8,
+    fanout_limits: [] as unknown as WorkerPool["fanout_limits"] })).toEqual([]);
 });

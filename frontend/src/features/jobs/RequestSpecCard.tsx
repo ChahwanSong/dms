@@ -166,6 +166,8 @@ export function RequestSpecCard({ spec }: { spec: RequestSpec }) {
               <SpecRow label="실행 도구">
                 {tool.summary !== null && <span>{tool.summary}</span>}
                 {tool.summary !== null && tool.tail !== null && <span className="text-ink/70">{` · ${tool.tail}`}</span>}
+                {/* 줄어든 단계(지정 → 정책 → 노드 CPU 상한, 2026-12-15)는 머리 아래 줄마다 -- 375 폭에서 낱자 단위로 끊기지 않게. */}
+                {tool.notes.map((n) => <span key={n} className="mt-0.5 block text-xs text-ink/70 break-keep">{n}</span>)}
                 {tool.fallback !== null && <span className="text-ink/70">{tool.fallback}</span>}
                 {tool.nodes !== null && <Nodes groups={tool.nodes} />}
               </SpecRow>

@@ -16,7 +16,9 @@ import type { BatchItem } from "../../lib/types";
 
 const server = setupServer(
   http.get("/api/user/storages", () => HttpResponse.json([])),
-  http.get("/api/user/requests/:rid/jobs", () => HttpResponse.json([])));
+  http.get("/api/user/requests/:rid/jobs", () => HttpResponse.json([])),
+  // 실행 설정(BatchSettings)이 정책 배치 지정 상한을 읽는다(2026-12-15) -- 빈 목록이면 숫자 경고 없음.
+  http.get("/api/admin/policies", () => HttpResponse.json([])));
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
 
 // 실제 배치(ssc 「gpu1 전체 sync」 1316 항목, Failed 237)의 모양 -- 사용자 보고의 수 그대로.

@@ -27,7 +27,8 @@ import { blockText, parseLimits } from "../../lib/deleteLimits";
 import { n0 } from "../../lib/format";
 import { absSummary, pathSummary, relativePathProblem } from "../../lib/storagePaths";
 import { rmTargetOverlaps, type RmTargetEntry } from "../../lib/rmTargets";
-import { toolSummary } from "../../lib/jobTool";
+import { fanoutNotes, toolSummary } from "../../lib/jobTool";
+import { usePolicies } from "../policies/usePolicies";
 import { useStorageRoots } from "../storages/useUserStorages";
 import { batchPillVariant, batchStatusLabel, PAUSE_STOP_REASON } from "../../lib/jobState";
 import { chownHasName, syncOwnership } from "../../lib/syncOwnership";
@@ -37,7 +38,7 @@ import {
   isDestructiveBatch, keepRoundsKnown, nextRunStamp, schedulableOp, scheduleDeleteNotice, scheduleEnabled, scheduleSummary,
 } from "../../lib/batchSchedule";
 import { kindsText, readSummary, RM_LINK_ONLY, sumKinds, summaryTool, type ActionKind } from "../../lib/toolSummary";
-import { SYNC_OPTION_HELP } from "../jobs/optionRules";
+import { fanoutClampNote, SYNC_OPTION_HELP } from "../jobs/optionRules";
 import { humanBytes } from "../usage/usageStats";
 import { SizeHistogram, TempHistogram, sizeHistogramTotal, tempAxes } from "../usage/ScanHistograms";
 import type { Batch, BatchDeletionRow, BatchDirectTools, BatchItem, BatchPayloadItem, BatchScheduleSummary,
@@ -176,7 +177,7 @@ function humanizeOptions(options: Record<string, unknown> | undefined): string {
 }
 
 // 실행 제어 설정(읽기 전용): 배치 생성 시 고른 값이 상세에서 안 보여 "무슨
-// 설정으로 돌았나"를 알 수 없었다. null = 정책 기본(null≠0) — 미지정을 0·빈값
+// 설정으로 돌았나"를 알 수 없었다. null = 정책 기본값(null≠0) — 미지정을 0·빈값
 // 으로 뭉개지 않고 명시 문구로 말한다. 접이식(details)을 택한 이유: 상시 참조
 // 정보가 아니라(사후 확인용) 항상 펼치면 항목 목록이 설정 행수만큼 매번 밀린다
 // — 헤더 카드에 summary 한 줄로 접어 두고 필요할 때 연다. 실행 권한 표기는
@@ -208,16 +209,31 @@ function directNote(b: Batch, tools: BatchDirectTools | null): string | null {
 
 function BatchSettings({ b }: { b: BatchHeader }) {
   const direct = directNote(b, b.direct_tools);
+  // 저장값이 지금 정책의 배치 지정 상한을 넘으면 그 사실을 값 아래 한 줄로(2026-12-15 -- 사용자: 「배치에서 설정변경을 했는데,
+  // 적용되지 않는 것 같아서」. 값은 저장값 그대로 두고 「→ 16」 같은 실제 값처럼 보이는 수는 만들지 않는다: 노드는 후보 수로,
+  // 프로세스는 노드 CPU 상한으로 더 줄어들어 이 화면이 실제 값을 모른다 -- 항목별 실제 값은 각 항목의 실행 도구 줄). 정책을 못 읽었거나
+  // 초과가 아니면 줄이 없다. 판정·문장은 생성 화면과 같은 함수(fanoutClampNote) 하나다.
+  const policiesQ = usePolicies();
+  const byTool = policiesQ.data === undefined ? undefined : new Map(policiesQ.data.map((p) => [p.tool, p]));
+  const lead = { lead: "지금 정책으로는 " };
+  const nodeNote = fanoutClampNote(byTool, b.operation, "node_count", b.node_count, lead);
+  const procsNote = fanoutClampNote(byTool, b.operation, "procs_per_node", b.procs_per_node, lead);
   return (
     <details className="mt-2">
       <summary className="text-sm text-muted cursor-pointer">실행 설정</summary>
       <dl className="mt-2 grid grid-cols-[9rem_1fr] gap-y-1 text-sm max-w-xl">
         <dt className="text-muted">우선순위</dt>
-        <dd>{b.priority ?? "정책 기본"}</dd>
+        <dd>{b.priority ?? "정책 기본값"}</dd>
         <dt className="text-muted">노드 수</dt>
-        <dd className="tabular-nums">{b.node_count ?? "정책 기본"}</dd>
+        <dd className="min-w-0">
+          <span className="tabular-nums">{b.node_count ?? "정책 기본값"}</span>
+          {nodeNote !== null && <span className="block text-xs text-muted break-keep">{nodeNote}</span>}
+        </dd>
         <dt className="text-muted">노드당 프로세스</dt>
-        <dd className="tabular-nums">{b.procs_per_node ?? "정책 기본"}</dd>
+        <dd className="min-w-0">
+          <span className="tabular-nums">{b.procs_per_node ?? "정책 기본값"}</span>
+          {procsNote !== null && <span className="block text-xs text-muted break-keep">{procsNote}</span>}
+        </dd>
         <dt className="text-muted">동시 실행 상한</dt>
         <dd className="tabular-nums">{b.max_concurrency}</dd>
         <dt className="text-muted">옵션</dt>
@@ -247,8 +263,12 @@ function BatchSettings({ b }: { b: BatchHeader }) {
         </>)}
       </dl>
       {/* 2026-10-02 부터 종단 배치는 실행 설정을 바꿀 수 있어(실행 설정 변경) 이 값이 이미 끝난 항목이 실제로 돈 값과
-          다를 수 있다(적대적 리뷰) — 항목별 실제 값은 자식 요청 payload 에 남는다. 언제나 참인 문장으로 말한다. */}
-      <p className="mt-1 text-xs text-muted">다음 실행에 쓰이는 값입니다 — 항목별 실제 실행 값은 각 요청 상세에 남습니다.</p>
+          다를 수 있다(적대적 리뷰) — 항목별 실제 값은 자식 잡의 worker_pool 에 남는다. 언제나 참인 문장으로 말한다. 2026-12-15:
+          노드·프로세스는 계획 때 정책 상한·노드 CPU 상한 안에서 적용된다는 것까지(지정한 값이 그대로 쓰인다고 읽히지 않게). */}
+      <p className="mt-1 text-xs text-muted break-keep">
+        다음 재실행에 쓰이는 값입니다 — 노드·프로세스는 계획 때 정책 상한과 노드 CPU 상한 안에서 적용되고, 항목별 실제 값은 각
+        항목의 실행 도구 줄에 남습니다.
+      </p>
     </details>
   );
 }
@@ -264,11 +284,17 @@ function BatchSettings({ b }: { b: BatchHeader }) {
 // "도구 없이 돌았다"로 읽히는 거짓 표시다).
 function ItemTool({ requestId }: { requestId: string | null }) {
   const q = useRequestJobs(requestId ?? "", requestId !== null);
-  const text = toolSummary(q.data?.[0]);
+  const job = q.data?.[0];
+  const text = toolSummary(job);
   if (text === null) return null;
+  // 줄어든 단계(지정 → 정책 → 노드 CPU 상한, 2026-12-15)는 머리 아래 줄마다 -- 375 폭에서 낱자 단위로 끊기지 않게 break-keep.
+  const notes = fanoutNotes(job?.worker_pool);
   return (<>
     <dt className="text-muted">도구</dt>
-    <dd>{text}</dd>
+    <dd className="min-w-0">
+      {text}
+      {notes.map((n) => <span key={n} className="block text-xs text-ink/70 break-keep">{n}</span>)}
+    </dd>
   </>);
 }
 
