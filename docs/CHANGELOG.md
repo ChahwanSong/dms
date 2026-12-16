@@ -139,6 +139,15 @@ nsync 의 집합 동점」으로 남겼다. dms-k8s 는 같은 날 사용자 결
   ssc 의 시험 블록은 이제 k8s 와 셋만 다르다(목적지 거울 시험 하나 + 이 둘).
 - **롤아웃**: dms 이미지만(api·controller — 계획은 controller 의 planner), 에이전트·잡 이미지 d210 그대로, 스키마·설정·포탈 코드 변화 없음. 이미 계획된 잡은
   다시 고르지 않는다(stepper 재클램프는 굳힌 candidates 로 줄이기만 한다).
+- **출하**(2026-12-16): b5a98283 → 포탈 빌드 `dms` d216(빌드 노드 dms-w1, Succeeded) → 포탈 릴리스 dms-api·dms-controller 함께 `Applied`(40초) — 라이브
+  `pkg-01:5000/dms:d216@sha256:e92ddea2…`, 에이전트·잡 이미지 d210 그대로. migrate 두 파드 `migrated`, 재시작 0.
+- **실증**(테스트베드 ssc, `--context dms`): nsync 조합 비교 자체는 테스트베드에서 탈 수 없다 — 모든 워커가 두 스토리지를 다 담고 dsync 가 준비돼 있어
+  `_select` 가 늘 dsync 를 고르고(겹치는 nsync 가 드문 이유 그대로), 워커 CPU 상한도 모두 안다(1). 그 몫은 단위 시험·무작위 대조다. 라이브는 이번 리팩터
+  (`_fit_chosen` 을 primary 도 지난다)의 회귀만 본다: dsync 를 잠시 기본 노드 1 · 배치 지정 상한 노드 2 · 프로세스 4 로 두고(공유 토큰 올리기 403
+  `admin_session_required`·세션 저장 200) 노드 2 · 프로세스 8 지정 sync 배치 A → d215 와 같다 — dms-w1·dms-w2, `fanout_limits` nodes {2, 2, batch}·procs
+  {8, 4, batch}, 4 → 노드 CPU 상한 1, `procs_per_node_requested` 4, 미리보기 vcjob 워커 2·`DMS_JR_PROCESS_COUNT=2`, 이벤트 정책 → CPU 차례, 미리보기 완료
+  (PreviewReady) / B(지정 없음) → dms-w3, kind default. 정리: 취소 → 조용한 60초 뒤 배치 단위 삭제(자식 요청·잡까지), 픽스처 삭제, dsync 바꾼 세 칸만 원래
+  값(노드 8·상한 null·null)으로 되돌려 GET 대조 일치(네 정책 모두 바뀐 칸 0), vcjob·잡 파드 0, api·controller 로그 Traceback·step_error 0.
 
 ### ✅ 정책 기본값·배치 지정 상한 후속 — 노드 집합 동점·kind 어휘 계약·nsync 접근 이름·시험 보강(dms-k8s d66 이식) — **d215 출하**(2026-12-15, dms-ssc)
 
