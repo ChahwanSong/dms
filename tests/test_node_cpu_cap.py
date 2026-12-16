@@ -5,6 +5,7 @@ planner·stepper 가 노드가 담을 수 있는 만큼으로 줄이고(클램�
 사유·거부 코드·fail-open) ④ resolve_fanout(클램프·실제로 고른 노드 집합·고르는 순서·nsync 양면·worker_pool 기록 키)
 ⑤ planner(worker_pool·이벤트 1회·즉시 거부·부하 분산) ⑥ stepper(이미 계획된 잡의 재클램프 -- 줄이기만·멱등·fail-closed·
 fail-open, 제출된 vcjob 의 PENDING 재검사) ⑦ 설정."""
+import itertools
 import sys
 import types
 
@@ -530,22 +531,166 @@ def test_set_tie_rule_runs_on_each_nsync_side():
     assert out["procs_per_node"] == 6
 
 
-def test_set_tie_rule_is_off_when_nsync_sides_share_candidates():
-    # 양면 후보가 겹치면 규칙을 끈다(예전 탐욕): 소스에서 아는 노드 [b, c] 를 고르면 목적지도 c 라 c 의 상한 6 을 두 워커가 나눠
-    # 6 // 2 = 3 이 된다 -- 예전 [a, b] + [c] 는 접힘 8 → 상한 6. 잡 전체 값을 줄이는 동점 깨기는 하지 않는다.
-    out = _ask12({"source": ["a", "b", "c"], "destination": ["c"]}, {"a": None, "b": 6, "c": 6},
-                 policy={**BATCH16, "tool": "nsync"})
+NSYNC16 = {**BATCH16, "tool": "nsync"}
+
+
+def _sides(src, dst, caps, **kw):
+    return _ask12({"source": src, "destination": dst}, caps, policy=NSYNC16, **kw)
+
+
+def test_nsync_shared_candidates_skip_the_rule_on_a_side_where_it_lowers_the_job_value():
+    # 2026-12-15 사용자 결정 「nsync에 규칙 적용해」(placement._pick_nsync): 겹치는 nsync 도 면마다 규칙을 쓴·안 쓴 선택의 조합을 잡
+    # 전체 값으로 비교한다. d66 반례 -- 소스에서 아는 노드 [b, c] 를 고르면 목적지도 c 라 c 의 상한 6 을 두 워커가 나눠 6 // 2 = 3.
+    # 규칙을 끈 소스 [a, b] + [c] 는 접힘 8 → 상한 6 이라 그 조합이 이긴다(모름이 남아도 잡 전체 값이 먼저다).
+    out = _sides(["a", "b", "c"], ["c"], {"a": None, "b": 6, "c": 6})
+    assert out["candidates"] == {"source": ["a", "b"], "destination": ["c"]} and out["cpu_cap_known"] is False
+    assert (out["procs_per_node"], out["procs_per_node_requested"], out["process_count"]) == (6, 8, 18)
+    assert out["fanout_limits"]["procs_per_node"] == {"asked": 12, "limit": 8, "kind": "cpu_unknown"}
+    # 규칙 조합이 나눈 노드를 아예 못 담으면(1코어 c 에 워커 둘 → 0) 그 조합은 오류로 빠지고 나머지 조합으로 계획한다 --
+    # 거부(node_cpu_insufficient)가 아니다. 오류를 후보에 남기거나 바로 던지면 규칙을 끈 탐욕이 계획하던 요청이 거부된다.
+    out = _sides(["a", "b", "c"], ["c"], {"a": None, "b": 1, "c": 1})
     assert out["candidates"] == {"source": ["a", "b"], "destination": ["c"]}
+    assert (out["procs_per_node"], out["process_count"], out["cpu_cap_known"]) == (1, 3, False)
+    assert out["fanout_limits"]["procs_per_node"]["kind"] == "cpu_unknown"
+
+
+def test_nsync_shared_candidates_skip_the_rule_on_the_destination_side_too():
+    # 위 시험의 거울(d215 ssc 이식 검토가 찾은 빈칸 -- dms-k8s d67 이식(d216)에서 조합 비교로 옮김): 목적지에서 아는 노드 [b, c] 를
+    # 고르면 소스도 c 라 c 의 상한 6 을 두 워커가 나눠 6 // 2 = 3 -- 규칙을 끈 목적지 [a, b] 조합이 이긴다. 위 시험은 목적지 후보가
+    # 하나라 목적지 면의 조합 비교가 빠져도(목적지는 늘 규칙 선택) 초록이고, 이 시험은 소스 후보가 하나라 소스 면을 못 본다 -- 둘이 함께
+    # 양면을 본다.
+    out = _sides(["c"], ["a", "b", "c"], {"a": None, "b": 6, "c": 6})
+    assert out["candidates"] == {"source": ["c"], "destination": ["a", "b"]} and out["cpu_cap_known"] is False
     assert (out["procs_per_node"], out["fanout_limits"]["procs_per_node"]["kind"]) == (6, "cpu_unknown")
 
 
-def test_set_tie_rule_is_off_when_the_destination_side_shares_candidates():
-    # 위 시험의 거울(ssc 이식 검토 2026-12-15 -- 변이로 찾은 빈칸): 겹침 가드는 **양면 모두**에 걸려야 한다. 위 시험은 목적지 후보가
-    # 하나라 목적지 고르기가 가드를 무시해도 초록이었다 -- 그 변이는 목적지에서 [b, c] 를 골라 c 를 양면이 나눠 6 // 2 = 3 이 됐다.
-    out = _ask12({"source": ["c"], "destination": ["a", "b", "c"]}, {"a": None, "b": 6, "c": 6},
-                 policy={**BATCH16, "tool": "nsync"})
-    assert out["candidates"] == {"source": ["c"], "destination": ["a", "b"]}
-    assert (out["procs_per_node"], out["fanout_limits"]["procs_per_node"]["kind"]) == (6, "cpu_unknown")
+def test_nsync_shared_candidates_use_the_rule_when_it_keeps_the_job_value():
+    # 겹침 {c}. 소스 a(모름)·b(6)·c(6)·d(6) 중 2대: 탐욕 [a, b](m 6), 규칙 [b, c]. 목적지 c(6)·e(7)·f(7) 중 2대: 기대값 7 인 [e, f]
+    # (규칙도 같음 -- c 는 목적지에 뽑히지 않는다). 규칙 조합 [b, c]+[e, f] 는 나누는 노드가 없어 클램프 min(6, 6, 7, 7) = 6 --
+    # 탐욕 [a, b]+[e, f] 의 「접힘 8 → 상한 6」과 같은 값이고 상한을 다 안다. d66 은 후보가 겹친다는 이유만으로 규칙을 꺼서 탐욕 쪽
+    # (「노드 CPU 상한 모름」 단계)을 냈다.
+    out = _sides(["a", "b", "c", "d"], ["c", "e", "f"], {"a": None, "b": 6, "c": 6, "d": 6, "e": 7, "f": 7})
+    assert out["candidates"] == {"source": ["b", "c"], "destination": ["e", "f"]} and out["cpu_cap_known"] is True
+    assert (out["procs_per_node"], out["procs_per_node_requested"], out["process_count"]) == (6, 12, 24)
+    assert out["fanout_limits"]["procs_per_node"] == {"asked": 12, "limit": 16, "kind": "batch"}
+    assert out["node_cpu_caps"] == {"b": 6, "c": 6, "e": 7, "f": 7}
+
+
+def test_nsync_rule_on_one_side_only_when_both_sides_would_share_a_node():
+    # 조합 차례 고정(_pick_nsync): (잡 전체 값 큰 것 → 모름 워커 적은 것 → (T, T)·(T, G)·(G, T)·(G, G)). T = 그 면에 규칙, G = 끔.
+    # (G, T): 소스 a(모름)·b(6)·c(6) 중 2대 -- T [b, c], G [a, b]. 목적지 x(모름)·c(6)·y(6) 중 2대 -- T [c, y], G [c, x].
+    #   (T, T)·(T, G) 는 c 가 양면이라 3, (G, T) [a, b]+[c, y] 는 6 · 모름 1, (G, G) 는 6 · 모름 2 → 목적지에만 규칙.
+    out = _sides(["a", "b", "c"], ["x", "c", "y"], {"a": None, "b": 6, "c": 6, "x": None, "y": 6})
+    assert out["candidates"] == {"source": ["a", "b"], "destination": ["c", "y"]}
+    assert (out["procs_per_node"], out["process_count"], out["cpu_cap_known"]) == (6, 24, False)
+    assert out["fanout_limits"]["procs_per_node"]["kind"] == "cpu_unknown"
+    # (T, G): 같은 모양의 양면을 맞바꾸면 소스에만 규칙 -- (G, T)·(T, T) 가 c 를 나눈다.
+    out = _sides(["x", "c", "y"], ["a", "b", "c"], {"a": None, "b": 6, "c": 6, "x": None, "y": 6})
+    assert out["candidates"] == {"source": ["c", "y"], "destination": ["a", "b"]}
+    assert (out["procs_per_node"], out["cpu_cap_known"]) == (6, False)
+    # 차례만 다른 동점: c 가 바빠(예약 1) 면마다 아는 노드 순서가 b → c, d → c. (T, T) [b, c]+[c, d] 는 3, (T, G) [b, c]+[d, x] 와
+    # (G, T) [a, b]+[c, d] 는 둘 다 6 · 모름 1 → 규칙을 앞 면(소스)에 쓴 (T, G).
+    out = _sides(["a", "b", "c"], ["x", "c", "d"], {"a": None, "b": 6, "c": 6, "d": 6, "x": None},
+                 node_load={"c": 1})
+    assert out["candidates"] == {"source": ["b", "c"], "destination": ["d", "x"]} and out["procs_per_node"] == 6
+    # 모름 워커 수가 차례보다 먼저: 노드 3. 소스 a(모름)·b·c·d(6, d 예약 1) -- T [b, c, d], G [a, b, c]. 목적지 x·y(모름)·e·f·d(6)
+    # -- T [d, e, f], G [e, x, y]. (T, T) 는 d 가 양면이라 3, (T, G) 6 · 모름 2, (G, T) 6 · 모름 1 → 차례가 뒤인 (G, T).
+    caps = {"a": None, "b": 6, "c": 6, "d": 6, "e": 6, "f": 6, "x": None, "y": None}
+    out = _sides(["a", "b", "c", "d"], ["x", "y", "e", "d", "f"], caps, nodes=3, node_load={"d": 1})
+    assert out["candidates"] == {"source": ["a", "b", "c"], "destination": ["d", "e", "f"]}
+    assert (out["procs_per_node"], out["process_count"]) == (6, 36)
+    # 키 부재도 None 과 같은 모름 워커로 센다(resolve_fanout docstring 「None·키 부재 = 모름」, dms-ssc d216 이식 검토가 찾은 빈칸) --
+    # 아는 것으로 세면 (T, G) 와 (G, T) 가 모름 0 으로 비겨 차례로 (T, G) [b, c, d]+[e, x, y] 가 이긴다(모름 워커 둘).
+    out = _sides(["a", "b", "c", "d"], ["x", "y", "e", "d", "f"], {k: v for k, v in caps.items() if v is not None},
+                 nodes=3, node_load={"d": 1})
+    assert out["candidates"] == {"source": ["a", "b", "c"], "destination": ["d", "e", "f"]}
+    assert out["node_cpu_caps"]["a"] is None and out["cpu_cap_known"] is False
+
+
+def test_nsync_counts_unknown_workers_not_unique_unknown_nodes():
+    # 모름 수는 양면 워커 목록으로 센다(_pick_nsync docstring -- 모름 노드에 클램프 없이 코어를 요청하는 워커 수). 노드 3, k 는 예약 1.
+    # 소스 u(모름)·p·r·k(6) -- T [k, p, r], G [p, r, u]. 목적지 u·v(모름)·q·k(6) -- T [k, q, u], G [q, u, v]. (T, T) 는 k 가 양면이라 3.
+    # (T, G) [k, p, r]+[q, u, v] 와 (G, T) [p, r, u]+[k, q, u] 는 둘 다 6 · 모름 워커 2 → 차례로 (T, G). 고유 노드로 세면 (G, T) 의
+    # 모름은 u 하나라 그쪽이 이긴다(그 u 에는 워커 둘이 기본값 코어를 요청한다).
+    caps = {"u": None, "v": None, "p": 6, "r": 6, "k": 6, "q": 6}
+    out = _sides(["u", "p", "r", "k"], ["u", "v", "q", "k"], caps, nodes=3, node_load={"k": 1})
+    assert out["candidates"] == {"source": ["k", "p", "r"], "destination": ["q", "u", "v"]}
+    assert (out["procs_per_node"], out["process_count"], out["cpu_cap_known"]) == (6, 36, False)
+
+
+def test_nsync_rejects_with_the_greedy_error_when_every_combination_splits_a_one_core_node():
+    # 양면 후보 a(모름)·b(1)·c(1) 중 2대 -- T [b, c], G [a, b]. 네 조합 모두 b 가 양면이라 1 // 2 = 0 → 예전 탐욕과 같은 거부.
+    with pytest.raises(PlacementError) as e:
+        _sides(["a", "b", "c"], ["a", "b", "c"], {"a": None, "b": 1, "c": 1})
+    assert e.value.reason_code == "node_cpu_insufficient" and e.value.rejections == {}
+
+
+def test_nsync_known_limits_keep_an_unknown_node_that_a_cross_side_pick_would_drop():
+    # 남는 한계 두 모양(_pick_nsync docstring 「한계」 (1)(2) -- deploy/README 정책 표·진단 표가 같은 말을 한다)을 고정한다. 둘 다
+    # 면마다의 T·G 조합 밖에 같은 값의 상한을 다 아는 선택이 있다 -- 면을 넘어 다시 고르게 바꾸면(BACKLOG 📝 「기본 탐욕은 nsync
+    # 양면 겹침을 보지 않는다」) 이 시험과 그 문서들을 함께 고친다. 대안이 정말 같은 값인지도 resolve_fanout 으로 확인한다.
+    def known_alternative(src, dst, caps):
+        alt = _sides(src, dst, caps, nodes=len(src))
+        assert (alt["procs_per_node"], alt["cpu_cap_known"]) == (6, True)
+
+    # (1) 다른 면이 값을 정함: 소스 a(모름)·b(6) 중 1대 -- 소스 m 은 a 의 접힐 기본값 8 이라 T == G == [a]. 목적지 c(6) 이 6 을 정한다.
+    caps = {"a": None, "b": 6, "c": 6}
+    out = _sides(["a", "b"], ["c"], caps, nodes=1)
+    assert out["candidates"] == {"source": ["a"], "destination": ["c"]}
+    assert (out["procs_per_node"], out["cpu_cap_known"]) == (6, False)
+    assert out["fanout_limits"]["procs_per_node"]["kind"] == "cpu_unknown"
+    known_alternative(["b"], ["c"], caps)
+    # (2) 규칙 선택이 양면 나누기로 빠짐: 소스 T [b, c] 는 목적지 [c, d](T == G, 상한·예약이 같아 이름순)와 c 를 나눠 3 이라 (G, G)
+    # [a, b]+[c, d] 가 이긴다. 잡 전체 값 6 은 소스의 m 과 같다 -- (1) 의 「다른 면이 더 작게 정함」이 아니다.
+    caps = {"a": None, "b": 6, "c": 6, "d": 6, "f": 6}
+    out = _sides(["a", "b", "c"], ["c", "d", "f"], caps)
+    assert out["candidates"] == {"source": ["a", "b"], "destination": ["c", "d"]}
+    assert (out["procs_per_node"], out["cpu_cap_known"]) == (6, False)
+    assert out["fanout_limits"]["procs_per_node"] == {"asked": 12, "limit": 8, "kind": "cpu_unknown"}
+    known_alternative(["b", "c"], ["d", "f"], caps)
+
+
+def test_nsync_rule_combinations_keep_the_greedy_job_value_and_rejections(monkeypatch):
+    # 불변식(_pick_nsync docstring): 조합에 (G, G) -- 예전 탐욕 -- 가 늘 있어 잡 전체 값·거부는 탐욕보다 나빠지지 않고, T 는 G 의
+    # 아는 노드를 다 담으므로 실제로는 같다. 바뀌는 것은 노드 선택뿐이고 그때 면마다 모름 노드가 줄거나 같다. 작은 격자 전수 --
+    # 노드 a·b·c·d, 상한 {모름, 1, 6, 7}, 겹치는 양면(모양마다 양면을 맞바꾼 것도 -- 원래 모양은 소스가 늘 큰 쪽이라 「목적지는 늘
+    # 규칙 선택」 변이를 못 잡았다, dms-ssc d216 이식 검토), 노드 1·2·3 지정 -- 를 규칙을 끈 탐욕(set_ties 늘 False)과 대조한다.
+    from dms import placement
+
+    names = ["a", "b", "c", "d"]
+    shapes = ((names[:3], names[1:], 2), (names[:3], names[2:], 2), (names, names[1:], 3),
+              (names[:3], names[:3], 2), (names, ["c"], 2), (names, names[2:], 1))
+    cases = []
+    for caps in itertools.product((None, 1, 6, 7), repeat=4):
+        for src, dst, nodes in shapes + tuple((dst, src, nodes) for src, dst, nodes in shapes):
+            cases.append((src, dst, dict(zip(names, caps)), nodes))
+
+    def run():
+        got = []
+        for src, dst, caps, nodes in cases:
+            try:
+                got.append(_sides(src, dst, caps, nodes=nodes))
+            except PlacementError as exc:
+                got.append(exc.reason_code)
+        return got
+
+    new = run()
+    greedy = placement._pick_nodes
+    monkeypatch.setattr(placement, "_pick_nodes", lambda *a, **kw: greedy(*a, **{**kw, "set_ties": False}))
+    old = run()
+    changed = rejected = 0
+    for (src, dst, caps, nodes), n, o in zip(cases, new, old):
+        if isinstance(o, str) or isinstance(n, str):
+            assert n == o, (src, dst, caps, nodes)
+            rejected += 1
+            continue
+        assert (n["procs_per_node"], n["process_count"]) == (o["procs_per_node"], o["process_count"]), (src, dst, caps)
+        for side in ("source", "destination"):
+            assert (sum(caps[x] is None for x in n["candidates"][side])
+                    <= sum(caps[x] is None for x in o["candidates"][side])), (src, dst, caps, nodes)
+        changed += n["candidates"] != o["candidates"]
+    # 자기 검증 -- 격자가 규칙이 실제로 바꾸는 모양과 거부를 담는다(아니면 위 대조가 공허하다)
+    assert changed >= 100 and rejected >= 50
 
 
 def test_dms_node_load_counts_procs_per_node_on_every_candidate():

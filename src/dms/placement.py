@@ -10,6 +10,8 @@
 기본값과 같음, 실효값 = batch_limit). 예전엔 지정값이 늘 min(정책, 지정)으로 잘렸고(프로덕션 배치 sr5_500: 지정 32 → 계획 8)
 그 사실이 화면 어디에도 없었다 -- 이제 어느 단계에서 줄었는지를 worker_pool.fanout_limits 에 남긴다(resolve_fanout docstring)."""
 
+import itertools
+
 from .domain import PRIORITIES, PRIORITY_CLASS
 from .execution_manifests import MAX_PROCESSES_PER_WORKER, processes_per_node
 from .node_cpu import DEFAULT_NODE_CPU_RESERVE_MILLICORES, node_cpu_cap, per_node_limit
@@ -261,10 +263,14 @@ def _pick_nodes(nodes, count, *, per_node, caps, load, default_per_node=None, se
       노드는 동점에서만 진다(아는 노드만으로 m 이 안 되면 모름 노드를 그대로 쓰고 접는다). 담는 노드(short=0)는 그대로 둔다.
       아는 노드끼리는 탐욕 순서(기대값 큰 순 → 예약 → 이름) 그대로라, 탐욕이 이미 상한을 다 아는 집합을 골랐으면 결과가 같다 --
       기대값을 빼고 예약 순으로만 다시 고르면 동점 깨기가 아는 노드끼리의 선택(m 보다 큰 노드)까지 바꾼다.
-      nsync 는 면마다 따로 고르므로 이 규칙도 면마다인데, 양면 후보가 겹치면 resolve_fanout 이 끈다(set_ties=False): 같은 노드가
-      양면에 뽑히면 두 워커가 그 상한을 나눠(node_cpu.per_node_limit) 면마다 같은 m 이 잡 전체로는 줄었다(무작위 대조로 확인 --
-      예: 소스 a(모름)·b(6)·c(6) 중 2대, 목적지 c 하나 → [b, c]+[c] 면 c 가 6 // 2 = 3, 예전 [a, b]+[c] 는 6). 겹치지 않으면 잡 전체
-      값은 면별 m 의 최솟값이라 그대로다."""
+      이 규칙은 고른 꼬리의 아는 노드를 하나도 빼지 않는다 -- 탐욕이 고른 아는 노드는 모두 남고, 그 탐욕이 고른 모름 노드 일부만
+      기대값 ≥ m 인 아는 노드로 바뀐다(아는 노드끼리는 같은 순서라 탐욕의 아는 노드가 늘 앞에 있고, 남는 모름 노드도 모름끼리 같은
+      순서(예약, 이름)의 앞부분이라 탐욕이 고른 것의 부분집합이다). _pick_nsync 가 이 성질에 기댄다.
+      nsync 는 면마다 따로 고르므로 이 규칙도 면마다인데, 면마다 같은 m 이 잡 전체로는 줄 수 있다: 양면 후보가 겹쳐 같은 노드가
+      양면에 뽑히면 두 워커가 그 상한을 나눈다(node_cpu.per_node_limit -- 예: 소스 a(모름)·b(6)·c(6) 중 2대, 목적지 c 하나 → 규칙대로
+      [b, c]+[c] 면 c 가 6 // 2 = 3, 규칙을 끈 [a, b]+[c] 는 접힘 8 → 상한 6 -- d66 구현 때 무작위 대조가 찾은 하락). 그래서 nsync 는
+      면마다 규칙을 쓴 선택(set_ties=True)과 끈 선택(set_ties=False)의 조합을 잡 전체 값으로 비교한다(_pick_nsync, 2026-12-15 사용자
+      결정 「nsync에 규칙 적용해」). 양면이 서로소면 잡 전체 값은 면별 m 의 최솟값이라 늘 양면 다 규칙을 쓴 조합이 이긴다."""
     strict = default_per_node is not None and per_node > default_per_node
 
     def key(n):
@@ -341,17 +347,19 @@ def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
     required 의 전제 -- execution_manifests._worker_affinity).
 
     CPU 상한 모름 규칙(2026-12-15, 프로세스만): 정책 단계 뒤 per_node 가 기본값보다 크면 (a) _pick_nodes 가 상한 모름 노드를
-    「못 담음」으로 쳐서 뒤로 미루고(잡 전체 값이 같은 집합 동점에서는 상한을 아는 노드가 이긴다 -- 양면 후보가 겹치는 nsync 는
-    빼고, _pick_nodes docstring 「집합 동점 규칙」), (b) 고른 노드 중 하나라도 상한이 None 이면 per_node 를 기본값으로 접는다(kind
-    "cpu_unknown"). 집합은 다시 고르지 않는다 -- 줄이기만이라 「상한을 본 집합 == 굳힌 집합」이 유지된다. 이유: 모름은
-    fail-open(클램프 안 함)인데, 그 상한이 예전엔 감사된 기본값이었고 이제는 배치 지정 상한(≤1024)이라 모름 노드에 기본값보다
-    큰 코어를 요청하면 gang 이 Pending 에 머문다. per_node ≤ 기본값이면 지금과 같다(모름 = 담음 쪽). 노드 수에는 이 규칙이 없다
-    (노드가 늘어도 워커당 코어는 per_node).
+    「못 담음」으로 쳐서 뒤로 미루고(잡 전체 값이 같은 집합 동점에서는 상한을 아는 노드가 이긴다 -- _pick_nodes docstring 「집합
+    동점 규칙」, nsync 는 면마다 규칙을 쓴·안 쓴 선택의 조합을 잡 전체 값으로 비교한다 -- 면마다라 남는 한계와 함께 _pick_nsync),
+    (b) 고른 노드 중 하나라도 상한이 None 이면 per_node 를 기본값으로 접는다(kind "cpu_unknown"). 집합은 다시 고르지 않는다 --
+    줄이기만이라 「상한을 본 집합 == 굳힌 집합」이 유지된다(nsync 조합도 조합마다 접고 자른 값으로 고르고, 고른 조합을 그대로
+    굳힌다). 이유: 모름은 fail-open(클램프 안 함)인데, 그 상한이 예전엔 감사된 기본값이었고 이제는 배치 지정 상한(≤1024)이라
+    모름 노드에 기본값보다 큰 코어를 요청하면 gang 이 Pending 에 머문다. per_node ≤ 기본값이면 지금과 같다(모름 = 담음 쪽).
+    노드 수에는 이 규칙이 없다(노드가 늘어도 워커당 코어는 per_node).
 
     자르기를 여기서 하는 이유(2026-10-16): 노드당 프로세스의 CPU 상한은 실제로 고른 노드들의 최솟값이어야 한다(슬롯은
     전 워커가 같은 값 -- hostfile slots). planner 가 따로 자르면 상한을 본 노드 집합과 굳힌 노드 집합이 갈라질 수 있다.
     고르는 순서는 _pick_nodes(상한 충족 → 남은 여유 충족 → DMS 예약 코어 적은 순 → 이름) -- 예전의 이름순 앞 N대 고정은 워커 CPU 요청과
-    겹쳐 노드가 놀아도 같은 노드에 줄을 세웠다(2026-10-16 리뷰). nsync 는 면마다 따로 고른다.
+    겹쳐 노드가 놀아도 같은 노드에 줄을 세웠다(2026-10-16 리뷰). nsync 는 면마다 따로 고르고, 집합 동점 규칙의 면별 적용만
+    잡 전체 값으로 고른다(_pick_nsync).
     node_cpu_caps: {노드: 상한 | None}(select_tool_and_candidates). None·키 부재 = 모름 = 클램프 안 함(fail-open) --
     worker_pool 에 cpu_cap_known=False 로 남는다. node_load: {노드: DMS 예약 코어}(dms_node_load) -- None·키 부재 = 0.
 
@@ -387,25 +395,43 @@ def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
     all_caps = node_cpu_caps or {}
     pick = {"per_node": per_node, "caps": all_caps, "load": node_load or {},
             "default_per_node": default_per_node}
+    fit = {"per_node": per_node, "default_per_node": default_per_node, "ppn_limit": ppn_limit,
+           "ppn_kind": ppn_kind, "all_caps": all_caps}
     if "primary" in candidates:
         node_count = min(len(candidates["primary"]), max_nodes)
         chosen = {"primary": _pick_nodes(candidates["primary"], node_count, **pick)}
         counts = {"node_count": node_count}
+        cpu = _fit_chosen(chosen, **fit)
     else:
         source_count = min(len(candidates["source"]), max_nodes)
         destination_count = min(len(candidates["destination"]), max_nodes)
-        # 집합 동점 규칙은 양면 후보가 겹치지 않을 때만(_pick_nodes docstring) -- 겹치면 아는 노드를 고르다 양면이 같은 노드를
-        # 뽑아 그 상한을 나눌 수 있다(잡 전체 값이 준다). 그때는 예전 탐욕 그대로다. 겹침은 드물다: 두 면을 다 담는 노드가 dsync
-        # 도 준비돼 있으면 _select 가 dsync 를 고르므로, nsync 후보가 겹치는 것은 dsync 도구만 준비 안 된 그런 노드가 있을 때뿐이다.
-        pick["set_ties"] = not set(candidates["source"]) & set(candidates["destination"])
-        chosen = {"source": _pick_nodes(candidates["source"], source_count, **pick),
-                  "destination": _pick_nodes(candidates["destination"], destination_count, **pick)}
+        chosen, cpu = _pick_nsync(candidates, source_count, destination_count, pick, fit)
         counts = {"source_count": source_count, "destination_count": destination_count,
                   "node_count": source_count + destination_count}
-    # 상한을 보는 집합 == 굳히는 집합(chosen) -- 이 아래는 chosen 만 본다.
+    caps = cpu["node_cpu_caps"]
+    fanout_limits = {
+        "policy": policy.get("tool"),
+        "procs_per_node": {"asked": requested_procs_per_node, "limit": cpu["ppn_limit"],
+                           "kind": cpu["ppn_kind"]},
+        "nodes": {"asked": requested_node_count, "limit": node_limit, "kind": node_kind,
+                  "per_side": "primary" not in candidates},
+    }
+    return {**common, **counts, "candidates": chosen,
+            "process_count": counts["node_count"] * cpu["procs_per_node"],
+            "procs_per_node": cpu["procs_per_node"],
+            "procs_per_node_requested": cpu["procs_per_node_requested"],
+            "node_cpu_caps": caps, "cpu_cap_known": all(c is not None for c in caps.values()),
+            "fanout_limits": fanout_limits}
+
+
+def _fit_chosen(chosen, *, per_node, default_per_node, ppn_limit, ppn_kind, all_caps):
+    """고른 노드({면: 노드 목록}) -> 잡 전체 노드당 프로세스(resolve_fanout 의 「고른 뒤」 계산: CPU 상한 모름 접기 → 노드 CPU 상한
+    클램프). 상한을 보는 집합 == 굳히는 집합(chosen) -- 이 함수는 chosen 만 본다. 반환: procs_per_node(실제)·
+    procs_per_node_requested(접기 뒤, 클램프 전)·node_cpu_caps(고른 노드만)·ppn_limit·ppn_kind(접었으면 기본값·"cpu_unknown").
+    _pick_nsync 가 조합마다 부르므로 접기 kind·limit 은 그 조합의 것이다(조합을 고른 뒤 다시 계산하지 않는다)."""
     workers = [n for nodes in chosen.values() for n in nodes]
     caps = {n: all_caps.get(n) for n in workers}
-    # CPU 상한 모름 규칙(docstring): 기본값 위로 올린 값은 고른 노드의 상한을 모두 알 때만 -- 하나라도 모르면 기본값으로 접는다.
+    # CPU 상한 모름 규칙(resolve_fanout docstring): 기본값 위로 올린 값은 고른 노드의 상한을 모두 알 때만 -- 하나라도 모르면 기본값으로 접는다.
     if per_node > default_per_node and any(c is None for c in caps.values()):
         per_node = default_per_node
         ppn_limit, ppn_kind = default_per_node, "cpu_unknown"
@@ -416,14 +442,66 @@ def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
         if limit < 1:
             raise PlacementError("node_cpu_insufficient")
         per_node = min(per_node, limit)
-    fanout_limits = {
-        "policy": policy.get("tool"),
-        "procs_per_node": {"asked": requested_procs_per_node, "limit": ppn_limit, "kind": ppn_kind},
-        "nodes": {"asked": requested_node_count, "limit": node_limit, "kind": node_kind,
-                  "per_side": "primary" not in candidates},
-    }
-    return {**common, **counts, "candidates": chosen,
-            "process_count": counts["node_count"] * per_node,
-            "procs_per_node": per_node, "procs_per_node_requested": requested_per_node,
-            "node_cpu_caps": caps, "cpu_cap_known": all(c is not None for c in caps.values()),
-            "fanout_limits": fanout_limits}
+    return {"procs_per_node": per_node, "procs_per_node_requested": requested_per_node, "node_cpu_caps": caps,
+            "ppn_limit": ppn_limit, "ppn_kind": ppn_kind}
+
+
+def _pick_nsync(candidates, source_count, destination_count, pick, fit):
+    """nsync 의 양면 선택(2026-12-15 사용자 결정 「nsync에 규칙 적용해」) -> (chosen, _fit_chosen 결과).
+
+    면마다 집합 동점 규칙을 쓴 선택 T(set_ties=True)와 끈 선택 G(예전 탐욕)를 구하고, 조합 (T, T)·(T, G)·(G, T)·(G, G) 마다
+    「고른 뒤」 계산(_fit_chosen)을 돌려 (잡 전체 노드당 프로세스 큰 것 → 상한 모름 워커 수 적은 것 → 규칙을 더 쓴 것, 곧 이 차례)
+    으로 하나를 고른다. 오류 난 조합(node_cpu_insufficient)은 후보에서 빼고, 모든 조합이 오류면 (G, G) 의 오류 -- 예전 탐욕과
+    같은 거부 -- 를 낸다. T == G 인 면(규칙이 바꾼 것이 없거나, 기본값 이하라 _pick_nodes 가 규칙을 쓰지 않음)은 한 번만 센다 --
+    양면 다 그러면 조합은 하나이고 예전 계산 그대로다.
+    - 면마다가 아니라 조합인 이유: 면마다 같은 m 이 잡 전체로는 줄 수 있다(_pick_nodes docstring 「집합 동점 규칙」 -- 양면이 같은
+      노드를 뽑으면 그 상한을 나눈다). 소스 a(모름)·b(6)·c(6) 중 2대 + 목적지 c 면 소스 T [b, c]+[c] 는 6 // 2 = 3, 소스 G [a, b]+[c]
+      는 접힘 8 → 6 -- 소스는 규칙을 끈 쪽이 이긴다. d66 은 양면 후보가 겹치면 규칙을 통째로 껐다 -- 그러면 겹치는 nsync 에서는
+      잡 전체 값을 줄이지 않는 동점 깨기도 못 해 화면이 헛되이 「노드 CPU 상한 모름」 단계를 그렸다. 겹침은 드물다: 두 면을 다 담는
+      노드가 dsync 도 준비돼 있으면 _select 가 dsync 를 고르므로, nsync 후보가 겹치는 것은 dsync 도구만 준비 안 된 그런 노드가
+      있을 때뿐이다.
+    - (G, G) 가 늘 후보라 잡 전체 값·거부 여부는 예전 탐욕보다 나빠지지 않는다. 실제로는 같다: T 는 그 면 G 의 아는 노드를 모두
+      담고 G 의 모름 노드 일부만 아는 노드로 바꾼다(_pick_nodes docstring). 그래서 어느 조합이든 (G, G) 의 아는 노드를 같은 면에
+      그대로 담아 상한 나누기가 줄지 않고(클램프 ≤ (G, G)), 모름을 다 없앤 면의 새 최솟값은 그 면의 m ≤ 기본값이라 접힘이 풀려도
+      (G, G) 의 값(접힌 기본값과 아는 상한의 최솟값)을 넘지 못한다. (G, G) 가 거부되면(1코어 노드를 양면이 나눔) 다른 조합도 그
+      노드를 양면에 담아 거부된다. 그러니 실제로 하는 일은 「잡 전체 값을 줄이지 않는 조합 중 모름 워커가 가장 적은 것」이다. 값
+      비교를 그래도 하는 것은 이 증명이 _pick_nodes 꼬리 정렬의 세부에 기대기 때문이다 -- 그것이 바뀌어도 「줄지 않음」은 여기서
+      지킨다.
+    - 모름 수는 양면 워커 목록으로 센다(양면에 같은 모름 노드면 2) -- 상한을 모르는 노드에 클램프 없이 코어를 요청하는 워커 수다
+      (모름 접기의 이유인 영구 Pending 위험은 워커마다다). 면별 합이라, T 가 G 와 다른 면은 그 면의 모름이 반드시 준다(T 의 모름
+      집합은 G 의 부분집합이고 수가 같으면 T == G) -- (G, G) 에서 바뀌는 선택은 늘 모름 워커가 줄고, 화면의 None 노드 수(고유
+      이름)도 늘지 않는다. 고유 이름으로 세면 양면에 남은 같은 모름 노드 때문에 수가 같아 차례만으로 바뀌는 선택이 생기고, 같은
+      모름 노드에 워커 둘을 앉히는 조합이 이길 수 있다.
+    - 서로소면 네 조합의 잡 전체 값이 같고 (T, T) 의 모름이 가장 적다 -- d66 과 같은 결과다(무작위 대조로 확인).
+    - 한계(면마다 고르는 탓): 잡 전체로는 같은 값에 상한을 다 아는 선택이 있는데도 모름 노드가 남는 모양이 둘이다. 둘 다 네 조합
+      밖(면을 넘어 잡 전체 값으로 다시 고르기)이라 여기서 하지 않는다 -- BACKLOG 📝 「기본 탐욕은 nsync 양면 겹침을 보지 않는다」와
+      같은 뿌리다(둘 다 2026-12-15 검토 확인).
+      (1) 다른 면이 잡 전체 값을 그 면의 m 보다 작게 정할 때(d66 부터, 서로소도 같다): T 는 그 면의 m 안의 동점만 봐서, m 보다
+          작아도 잡 전체 값 이상인 아는 노드로는 바꾸지 않는다. 예: 소스 a(모름)·b(6) 중 1대 + 목적지 c(6) → [a]+[c] 는 접힘 8 →
+          상한 6 으로 「노드 CPU 상한 모름」 단계가 뜨지만 [b]+[c] 도 6 이고 상한을 다 안다.
+      (2) 그 면의 T 가 다른 면이 고른 노드를 뽑아 상한 나누기로 값이 줄어 G 가 이길 때(겹치는 nsync -- 잡 전체 값은 그 면의 m 과
+          같아도 된다): 다른 면이 그 노드를 피하면 같은 값에 상한을 다 아는 선택이 있어도, 면마다의 T·G 에는 그 선택이 없다. 예: 소스
+          a(모름)·b(6)·c(6) 중 2대 + 목적지 c·d·f(모두 6) 중 2대 → 목적지는 T == G == [c, d](상한·예약이 같아 이름순)라 조합은
+          (T, G) [b, c]+[c, d](c 를 나눠 3)와 (G, G) [a, b]+[c, d](접힘 8 → 6, 모름 단계)뿐이고 (G, G) 가 이긴다 -- [b, c]+[d, f] 도
+          6 이고 상한을 다 안다."""
+    sides = []
+    for side, count in (("source", source_count), ("destination", destination_count)):
+        rule = _pick_nodes(candidates[side], count, **pick)
+        greedy = _pick_nodes(candidates[side], count, **pick, set_ties=False)
+        sides.append([rule] if rule == greedy else [rule, greedy])
+    best = err = None
+    # itertools.product 차례가 곧 「규칙을 더 쓴 것」 차례 -- (T, T)·(T, G)·(G, T)·(G, G), 마지막이 늘 (G, G)(T == G 면 같은 것).
+    for rank, (src, dst) in enumerate(itertools.product(*sides)):
+        chosen = {"source": src, "destination": dst}
+        try:
+            cpu = _fit_chosen(chosen, **fit)
+        except PlacementError as exc:
+            err = exc       # 마지막(G, G) 의 오류가 남는다 -- 모든 조합이 오류면 그것을 낸다
+            continue
+        unknown = sum(1 for n in src + dst if cpu["node_cpu_caps"][n] is None)
+        key = (-cpu["procs_per_node"], unknown, rank)   # rank 는 순회 차례와 같다 -- 동점이면 먼저 본 조합(명시해 둔다)
+        if best is None or key < best[0]:
+            best = (key, chosen, cpu)
+    if best is None:
+        raise err
+    return best[1], best[2]

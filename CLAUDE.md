@@ -207,11 +207,11 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 
 ## 테스트·검증
 
-- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~7분 — 디스크 TMPDIR 이 테스트베드 VM IO 와 겹치면 수십 분이라 tmpfs basetemp 를 새로 만들고 끝나면 지운다(~1.1G), 5398+ passed·52 skipped — 2026-12-15 정책 상한 후속 이식(d215) 기준)
+- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~7분 — 디스크 TMPDIR 이 테스트베드 VM IO 와 겹치면 수십 분이라 tmpfs basetemp 를 새로 만들고 끝나면 지운다(~1.1G), 5404+ passed·52 skipped — 2026-12-16 겹치는 nsync 조합 비교 이식(d216) 기준)
 - 백엔드 PG 갈래(경합·교착 시험 `test_pg_*` 는 sqlite 에서 건너뛴다): 일회용 PostgreSQL 에 `DMS_TEST_DB=postgresql DMS_TEST_PG_URL=…` 로
   `test_batch_pause·test_batch_cancel_race·test_repo_batches·test_api_batch_cancel` (161 passed, 건너뜀 0 — 2026-12-13 기준) + 정책 갈래
   `test_api_policies·test_repo_control·test_migrations_policy_seed·test_planner·test_node_cpu_cap·test_placement·test_fanout_limit_contract·test_controller_planner·test_migrations`
-  (열셋 합계 522 passed·실패 6 — 6건은 `test_migrations.py` 의 sqlite 전용 시험이라 PG 에서 늘 실패한다(전부터), 그 밖의 실패가 결함 — 2026-12-15 기준). 공용 venv 에 psycopg 가 없다 —
+  (열셋 합계 528 passed·실패 6 — 6건은 `test_migrations.py` 의 sqlite 전용 시험이라 PG 에서 늘 실패한다(전부터), 그 밖의 실패가 결함 — 2026-12-16 기준). 공용 venv 에 psycopg 가 없다 —
   임시 디렉터리에 `pip install --target` 하고 PYTHONPATH 에 더한다. 컨테이너는 `docker rm -f -v`(볼륨까지)
 - 프론트: `cd frontend && npx vitest run` (2244+ passed, 118 파일 — 2026-12-15 정책 상한 후속 이식(d215) 기준) · `npx tsc -b`
 - e2e(실 브라우저): `cd frontend && npm run test:e2e` (40 passed, ~5분 — 2026-12-15 기준) — **CI 없음, 수기 게이트**

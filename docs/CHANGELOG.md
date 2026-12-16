@@ -95,6 +95,51 @@ DMS 를 clean-slate 로 지은 과정의 **완료 기록**이다. 각 슬라이�
   10.10.10.11~15. 실 Chrome: 컨트롤 상태 화면 힌트 문구 동일 + 「권장 값 채우기」로
   입력이 그 목록으로 채워짐(캡처 d126-no-proxy-hint.png).
 
+### ✅ 겹치는 nsync 에도 집합 동점 규칙 — 조합 넷의 잡 전체 값 비교(dms-k8s d67 이식) — **d216 출하**(2026-12-16, dms-ssc)
+
+출처: d215 는 dms-k8s d66 의 ② 를 옮기며 nsync 양면 후보가 겹치면 집합 동점 규칙을 통째로 끄는 가드를 함께 가져왔고, 그 자리를 BACKLOG 💡 「양면 후보가 겹치는
+nsync 의 집합 동점」으로 남겼다. dms-k8s 는 같은 날 사용자 결정 「nsync에 규칙 적용해」로 그 💡 를 37519960(k8s d67)에서 풀었고, 사용자가 ssc 에도 옮기라고 했다
+(2026-12-16 「K8s d67을 ssc에도 이식해줘」). k8s d67 의 「dms-ssc 에 넘길 것」: 겹침 가드 대신 조합 비교(`_pick_nsync`·`_fit_chosen`, `_pick_nodes` docstring 의
+「T 는 G 의 아는 노드를 모두 담는다」 성질)와 시험 일곱을 가져간다 — 가드만 있으면 겹치는 nsync 에서 「노드 CPU 상한 모름」 단계가 헛되이 남는다.
+
+- **바꾼 것**(`src/dms/placement.py` — k8s 37519960 의 hunk 를 그대로 적용, `_pick_nodes` 부터 파일 끝까지 k8s 와 바이트 동일 — ssc 와 k8s 의 차이는 그 위의 LDAP
+  신원 코드뿐이다):
+  - d215 의 겹침 가드(`pick["set_ties"] = not set(source) & set(destination)`)를 지웠다. nsync 는 겹침과 상관없이 면마다 규칙을 쓴 선택 T(`set_ties=True`)와 끈 선택
+    G(예전 탐욕)를 구하고, 조합 (T, T)·(T, G)·(G, T)·(G, G) 마다 「고른 뒤」 계산(`_fit_chosen` — CPU 상한 모름 접기 → `node_cpu.per_node_limit` 클램프 → limit < 1
+    이면 `node_cpu_insufficient`)을 돌려 (잡 전체 노드당 프로세스 큰 것 → 상한 모름 **워커** 수 적은 것 → 규칙을 더 쓴 것)으로 고른다. 오류 난 조합은 빼고, 모두
+    오류면 (G, G) 의 오류. T == G 인 면은 한 번만 센다 — 기본값 이하(strict 아님)는 조합이 하나라 예전 그대로다. primary 도 `_fit_chosen` 을 한 번 부른다(리팩터).
+  - (G, G) 가 늘 후보라 잡 전체 값·거부는 규칙을 끈 탐욕보다 나빠지지 않고, 실제로는 같다(T 는 그 면 G 의 아는 노드를 모두 담는다 — k8s 의 증명·무작위 대조).
+    바뀌는 것은 기본값 위 지정 + 양면 후보가 겹치는 nsync 의 노드 선택뿐이고, 바뀌면 늘 모름 워커가 준다. primary·서로소 nsync 는 d215 와 반환이 같다.
+  - 반환 모양·키·의미(candidates·process_count·procs_per_node·procs_per_node_requested·node_cpu_caps·cpu_cap_known·`fanout_limits`)는 그대로 — 포탈·stepper
+    재클램프·planner 이벤트·ssc 6b 신원 유예(목표 = min(지정, `fanout_limits.nodes.limit`) — 노드 단계는 이 변경과 무관)·kinds 계약이 그대로 읽는다.
+  - 남는 한계(면을 넘어 다시 고르지 않아 모름 노드가 남는 두 모양)는 `_pick_nsync` docstring 「한계」·BACKLOG 📝·deploy/README §12h-3·§12h-4 에.
+- **시험**(`tests/test_node_cpu_cap.py` 「④c 집합 동점 규칙」 절): k8s 의 일곱(d66 반례를 「규칙을 끈 쪽이 이김」으로 바꾼 것 하나 + 규칙이 이기는 겹침·한 면만 규칙·
+  모름 워커 기준·전부 오류면 탐욕의 거부·남는 한계 두 모양·1536 격자 전수 대조)을 그대로 옮겼다. ssc 에만 있던 목적지 쪽 거울 시험(d215 검토가 찾은 빈칸)은
+  가드 시험에서 조합 비교 시험으로 바꿔 남겼다(`test_nsync_shared_candidates_skip_the_rule_on_the_destination_side_too` — 목적지에서 규칙 선택이 소스와 c 를 나눠
+  3 이 되면 규칙을 끈 목적지가 이긴다).
+- **문서**: ARCHITECTURE 「고르는 순서」, deploy/README §12h-3(노드당 프로세스 상한 문단)·§12h-4(줄어든 값 읽기), BACKLOG(💡 해소, d215 ② 해소 항목의 「예외」,
+  📝 「기본 탐욕은 nsync 양면 겹침을 보지 않는다」에 조합 비교 뒤의 남는 맹점).
+- **검토**: 리뷰어 셋(이식 충실도·ssc 상호작용·변이) + 검증자 둘(상호작용은 지적 0). 코드 결함 없음.
+  - 이식 충실도: `_pick_nodes` 부터 파일 끝이 k8s 37519960 과 바이트 동일(sha256 일치), 빠진 hunk 없음, LDAP 차이 보존, k8s 검토가 찾은 문서 드리프트 셋의
+    ssc 짝(ARCHITECTURE 「고르는 순서」·README §12h-3·§12h-4) 모두 반영.
+  - ssc 상호작용: `resolve_fanout` 을 부르는 곳은 planner 하나 — 6b 목표(`fanout_limits.nodes.limit`)·`_record_*_event`·`_account_load`, stepper 재클램프
+    (`candidate_nodes` 중복 보존 → 같은 나누기 규칙), 워커 반친화·launcher 합집합, confirm 의 blocked_nodes 모두 그대로. 무작위 대조 210만 사례(primary·서로소·
+    겹침 × strict·비 strict, caps 0·키 부재·후보 밖 키, 변조 override 포함): 새 ssc == k8s 37519960 전부(repr·오류 같음), d215 대비 primary·서로소·비 strict·
+    오류 전부 같고, 겹치는 strict 성공 723,677 중 선택이 바뀐 21,943 은 모두 값·process_count·노드 수 같고 모름 워커 감소(8,205 는 상한을 다 아는 조합이 됨) —
+    면별 모름 증가·`cpu_cap_known` 참 → 거짓 0.
+  - 변이 69(k8s 의 20 포함): 빨강 58 + 동치 10(증명·무작위 69만 차이 0) + **시험 빈칸 1**. 이식 충실도 쪽 변이에서 **빈칸 1** 더. 둘 다 k8s 에도 있는 빈칸이라
+    시험을 더하고 변이마다 빨강을 확인했다: (가) 1536 격자는 모양 여섯이 모두 소스가 큰 쪽이라 「목적지는 늘 규칙 선택」 변이에 초록이었다(맞바꾼 모양에서는
+    불변식 위반 71) → 격자에 양면을 맞바꾼 모양을 더함(3072 사례), (나) 모름 워커 수가 caps **키 부재**를 모름으로 세는지 지키는 시험이 없었다(명시 None 만
+    모름으로 세는 변이 초록) → `…rule_on_one_side_only…` 끝에 키 부재 경우. 문구: 거울 시험 주석(양면을 「함께」 본다·k8s 태그 한정), README 「(d216)」 위치.
+  - 주의: `placement._pick_nodes`·`_pick_nsync` docstring 과 k8s 에서 그대로 옮긴 시험 주석의 「d66」·「d67」은 **dms-k8s 태그**다(ssc d215·d216 에 해당 — ssc
+    자기 d66·d67 은 2026-08 릴리스). 바이트 동일을 지키려고 고치지 않았다.
+- **시험 결과**: 백엔드 5404 passed·52 skipped(d215 보다 6 — 새 시험 여섯), PG 열세 파일 528 passed·실패 6(늘 같은 sqlite
+  전용 `test_migrations`; `test_execution_manifests` 를 더한 열넷도 593 passed·같은 실패 6), tsc 0·vitest 2244(118 파일, 포탈 변화 없음 — d215 와 같음), e2e 40(4.3분).
+- **dms-k8s 에 넘길 것**: 위 시험 빈칸 (가) 1536 격자에 양면을 맞바꾼 모양·(나) 키 부재 모름 워커 — 코드는 같고(`_pick_nodes` 부터 바이트 동일) 시험만 없다.
+  ssc 의 시험 블록은 이제 k8s 와 셋만 다르다(목적지 거울 시험 하나 + 이 둘).
+- **롤아웃**: dms 이미지만(api·controller — 계획은 controller 의 planner), 에이전트·잡 이미지 d210 그대로, 스키마·설정·포탈 코드 변화 없음. 이미 계획된 잡은
+  다시 고르지 않는다(stepper 재클램프는 굳힌 candidates 로 줄이기만 한다).
+
 ### ✅ 정책 기본값·배치 지정 상한 후속 — 노드 집합 동점·kind 어휘 계약·nsync 접근 이름·시험 보강(dms-k8s d66 이식) — **d215 출하**(2026-12-15, dms-ssc)
 
 출처: dms-ssc 가 d214 이식 검토에서 「dms-k8s 에도 해당」으로 보고한 넷을 dms-k8s 가 2b9a444b(k8s d66)로 고치고 되돌려 보냈다(사용자 전달 2026-12-15 —
