@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef } from "react";
-import { NavLink, useLocation } from "react-router-dom";
+import { NavLink } from "react-router-dom";
+import { tabLinkCls, useRevealActiveTab } from "../../components/ui/tabNav";
 
 // k8s 연동의 하위 내비게이션(BuildTabs 선례). 사이드바 항목은 「k8s 연동」 하나(navigation.ts)이고 여섯 화면은 여기 탭으로
 // 가른다 -- 사이드바에 여섯을 늘어놓으면 스토리지 그룹이 길어지고 「k8s 연동」이라는 한 가지 일이 여러 일처럼 읽힌다.
@@ -24,36 +24,16 @@ export const K8S_TABS = [
   { to: "/admin/k8s/history", label: "동기화 이력", end: false },
 ] as const;
 
-const tabCls = ({ isActive }: { isActive: boolean }) =>
-  `-mb-px whitespace-nowrap border-b-2 px-3 py-2 text-sm leading-6 ${
-    isActive ? "border-accent font-medium text-accent" : "border-transparent text-ink/70 hover:text-ink"}`;
-
-/** 탭 줄이 넘칠 때 켜진 탭이 보이는 곳에 있게 탭 줄만 가로로 옮긴다. scrollIntoView 는 쓰지 않는다(페이지 세로 스크롤까지
- *  움직인다). offsetLeft 는 nav(relative = offsetParent) 기준이다. 이미 다 보이면 건드리지 않는다. */
-function revealActiveTab(nav: HTMLElement | null): void {
-  const a = nav?.querySelector<HTMLElement>('[aria-current="page"]');
-  if (!nav || !a) return;
-  const left = a.offsetLeft;
-  const right = left + a.offsetWidth;
-  if (left < nav.scrollLeft || right > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = Math.max(0, left - 16);
-}
-
 /** 현재 위치는 NavLink 의 aria-current="page" 가 알린다(색만으로 말하지 않는다). 좁은 폭에선 가로로 스크롤하고, 켜진 탭은 보이는
  *  곳으로 옮긴다 -- 탭이 여섯이 되며(2026-11-11 클러스터) 375·390 에서 「사용자 권한」·「동기화 이력」, 768(사이드바 포함)에서
- *  「동기화 이력」이 켜진 채 화면 밖에 있었다(리뷰 실측). 웹폰트가 늦게 들어와 탭 폭이 바뀌면 한 번 더 맞춘다. */
+ *  「동기화 이력」이 켜진 채 화면 밖에 있었다(리뷰 실측). 웹폰트가 늦게 들어와 탭 폭이 바뀌면 한 번 더 맞춘다(useRevealActiveTab --
+ *  2026-12-22 정책 화면과 함께 쓰려고 components/ui/tabNav 로 옮겼다). */
 export function K8sTabs() {
-  const ref = useRef<HTMLElement>(null);
-  const { pathname } = useLocation();
-  useLayoutEffect(() => {
-    revealActiveTab(ref.current);
-    let live = true;
-    void document.fonts?.ready.then(() => { if (live) revealActiveTab(ref.current); });
-    return () => { live = false; };
-  }, [pathname]);
+  const ref = useRevealActiveTab();
   return (
-    <nav ref={ref} aria-label="k8s 연동 하위 메뉴" className="relative flex gap-1 overflow-x-auto border-b border-line">
+    <nav ref={ref} aria-label="k8s 연동 하위 메뉴" className="relative flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line">
       {K8S_TABS.map((t) => (
-        <NavLink key={t.to} to={t.to} end={t.end} className={tabCls}>{t.label}</NavLink>
+        <NavLink key={t.to} to={t.to} end={t.end} className={tabLinkCls}>{t.label}</NavLink>
       ))}
     </nav>
   );

@@ -83,6 +83,46 @@ async function visitMounts(page: Page, view: "table" | "cards"): Promise<void> {
   await expect(scope.getByRole("button", { name: "e2e-node", exact: true })).toBeVisible();
 }
 
+// 정책(2026-12-22): 도구 넷 + 사용자 Sync 허용 쌍, 다섯 화면 모두 h1 「정책」이다. 탭 줄(가로 스크롤)·곱셈식 칸(375 에서 넷으로 나뉜다)·
+// nsync 의 Site 쌍 카드·허용 쌍 격자가 L1 위험이다. 값이 그려진 뒤에 잰다 -- Site 쌍 표가 차 있는 375 는 E24 가 잰다.
+const POLICY_PAGES: Array<[string, string]> = [
+  ["/admin/policies/dsync", "dsync"], ["/admin/policies/nsync", "nsync"], ["/admin/policies/scan", "scan"],
+  ["/admin/policies/rm", "rm"], ["/admin/policies/sync-pairs", "사용자 Sync 허용 쌍"],
+];
+async function visitPolicy(page: Page, path: string, tab: string): Promise<void> {
+  await visit(page, path, "정책");
+  await expect(page.getByText("불러오는 중…", { exact: true })).toHaveCount(0);
+  await expect(path.endsWith("/sync-pairs")
+    ? page.getByRole("checkbox", { name: `${STORAGE_NAME} → ${STORAGE_NAME} 허용`, exact: true })
+    : page.getByRole("article", { name: `${tab} 정책` })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "정책 하위 메뉴" }).locator('[aria-current="page"]')).toHaveText(tab);
+  await expectActiveTabShown(page, "정책 하위 메뉴", path);
+  await expectNoVerticalScroll(page, path);
+}
+
+// 가로 스크롤 상자(탭 줄·표)는 세로로 스크롤되면 안 된다(2026-12-22 리뷰). overflow-x 만 auto 로 두면 세로도 auto 로 계산되어, 음수 여백으로
+// 1px 만 넘쳐도 스크롤바가 자리를 차지하는 브라우저(Windows·Linux)에서 필요 없는 세로 막대가 뜬다. Playwright 는 스크롤바를 숨겨 막대로는
+// 못 보므로 「세로로 스크롤되는가」를 잰다. overflow-y hidden 은 넘쳐도 막대가 없다.
+async function expectNoVerticalScroll(page: Page, path: string): Promise<void> {
+  const boxes = await page.locator("main .overflow-x-auto").evaluateAll((els) => els.map((el) => ({
+    what: el.getAttribute("aria-label") ?? el.tagName.toLowerCase(), y: getComputedStyle(el).overflowY, over: el.scrollHeight - el.clientHeight })));
+  expect(boxes.length, `${path}: 가로 스크롤 상자를 하나도 못 찾았다`).toBeGreaterThan(0);
+  expect(boxes.filter((b) => b.y !== "hidden" && b.over > 0), `${path}: 필요 없는 세로 스크롤`).toEqual([]);
+}
+
+// 켜진 탭은 탭 줄 안에 보여야 한다 -- 여섯 탭이 375·390·768 에서 넘쳐 「사용자 권한」·「동기화 이력」이 켜진 채 화면 밖에 있었다
+// (2026-11-11 리뷰; 문서 가로 넘침 L1 은 탭 줄 안의 스크롤이라 못 잡는다). tabNav 의 useRevealActiveTab 이 켜진 탭으로 옮긴다.
+async function expectActiveTabShown(page: Page, navName: string, path: string): Promise<void> {
+  const nav = page.getByRole("navigation", { name: navName });
+  await expect.poll(async () => nav.evaluate((el) => {
+    const a = el.querySelector<HTMLElement>('[aria-current="page"]');
+    if (!a) return "켜진 탭 없음";
+    const n = el.getBoundingClientRect();
+    const t = a.getBoundingClientRect();
+    return t.left >= n.left - 1 && t.right <= n.right + 1 ? "보임" : `밖: 탭 [${t.left},${t.right}] nav [${n.left},${n.right}]`;
+  }), { message: `${path} 켜진 탭이 탭 줄 밖에 있다` }).toBe("보임");
+}
+
 async function visitK8s(page: Page, path: string, heading: string): Promise<void> {
   await visit(page, path, heading);
   await expect(page.getByText("불러오는 중…", { exact: true })).toHaveCount(0);
@@ -91,16 +131,8 @@ async function visitK8s(page: Page, path: string, heading: string): Promise<void
     await expect(page.getByRole("heading", { name: "등록된 클러스터가 없습니다", level: 2 })
       .or(page.getByRole("button", { name: "지금 동기화", exact: true }).first())).toBeVisible();
   }
-  // 켜진 탭은 탭 줄 안에 보여야 한다 -- 여섯 탭이 375·390·768 에서 넘쳐 「사용자 권한」·「동기화 이력」이 켜진 채 화면 밖에 있었다
-  // (2026-11-11 리뷰; 문서 가로 넘침 L1 은 탭 줄 안의 스크롤이라 못 잡는다). K8sTabs 가 켜진 탭으로 탭 줄을 옮긴다.
-  const nav = page.getByRole("navigation", { name: "k8s 연동 하위 메뉴" });
-  await expect.poll(async () => nav.evaluate((el) => {
-    const a = el.querySelector<HTMLElement>('[aria-current="page"]');
-    if (!a) return "켜진 탭 없음";
-    const n = el.getBoundingClientRect();
-    const t = a.getBoundingClientRect();
-    return t.left >= n.left - 1 && t.right <= n.right + 1 ? "보임" : `밖: 탭 [${t.left},${t.right}] nav [${n.left},${n.right}]`;
-  }), { message: `${path} 켜진 탭이 탭 줄 밖에 있다` }).toBe("보임");
+  await expectActiveTabShown(page, "k8s 연동 하위 메뉴", path);
+  await expectNoVerticalScroll(page, path);
 }
 
 // 제출 화면 둘(단일 작업·배치 생성)의 흐름은 helpers/layoutSingle·layoutBatch 에 있다(2026-11-26 단계별 등록 준비 -- 단일·배치 위저드
@@ -126,7 +158,7 @@ async function assertCellsOneLine(page: Page, selector: string, label: string): 
 //   /jobs            th 10(관리자 선택 열 1 + 관리자 배치 열 1 + 요청·요청자·작업·대상·우선순위·상태·생성·갱신 8)
 //                    + 0행(이 파일 시점엔 요청이 없다) = 10. 하한은 4 로 둔다 -- 선택·배치 열은 me 도착 뒤에 생겨(그
 //                    전엔 8) 바닥만 건다. 체크·배치 열이 있는 표의 셀 불변식은 E7(06-request-delete)이 행과 함께 잰다.
-//   /admin/storages  th 6 + e2e-store 1행 × td 6 = 12
+//   /admin/storages  th 9 + e2e-store 1행 × td 9 = 18 >= 12
 //   /admin/builds    빌드하기(폼 전용) -- 표가 없다 -> 하한 0. L1/L3/L4 가 진다.
 //   /admin/builds/history
 //                    th 8(시각·ref·이미지·상태·사유·경과·태그·작업) + 0행 = 8
@@ -196,6 +228,12 @@ test.describe("E3 레이아웃 불변식", () => {
       await assertLayoutSane(page, { minTableCells: 0 });
     }
 
+    // 정책: 허용 쌍 격자는 머리 th 2(모서리·e2e-store) + 1행(th·td) = 4
+    for (const [path, tab] of POLICY_PAGES) {
+      await visitPolicy(page, path, tab);
+      await assertLayoutSane(page, { minTableCells: path.endsWith("/sync-pairs") ? 4 : 0 });
+    }
+
     await visitSecurity(page);
     await assertLayoutSane(page, { minTableCells: 0 });
   });
@@ -252,6 +290,12 @@ test.describe("E3 레이아웃 불변식", () => {
     for (const [path, heading] of K8S_PAGES) {
       await visitK8s(page, path, heading);
       await assertLayoutSane(page, { sidebarFixed: false, minTableCells: 0 });
+    }
+
+    // 정책: 다섯째 탭(허용 쌍)은 375 에서 탭 줄 밖에 있다 -- 켜면 드러난다(visitPolicy)
+    for (const [path, tab] of POLICY_PAGES) {
+      await visitPolicy(page, path, tab);
+      await assertLayoutSane(page, { sidebarFixed: false, minTableCells: path.endsWith("/sync-pairs") ? 4 : 0 });
     }
 
     // 보안 이벤트: 상태 dl 1열·필터 줄 접힘(문서 L1)

@@ -8,7 +8,7 @@ import { chooseOperation, pickStorageCard, wizardNext } from "./helpers/wizard";
 // E23 — 정책 기본값·배치 지정 상한(2026-12-15 사용자: 「포탈의 배치에서 설정변경을 했는데, 적용되지않는것 같아서 너가 검증좀 해봐」
 // → 결정 「정책을 기본값·상한 둘로」). 프로덕션 배치가 노드당 프로세스 32 를 지정했는데 정책(dsync 시드 8)이 상한이라 8 로 돌았고,
 // 화면 어디에도 줄어든 사실이 없었다. 단위 시험이 못 보는 것을 실 스택으로 본다:
-//   ① 세션 관리자가 정책 화면에서 배치 지정 상한을 저장하면(새 서버는 저장 응답에 두 칸을 돌려준다 -- 창이 닫힌다) 지표가 「기본 / 상한」
+//   ① 세션 관리자가 정책 화면에서 배치 지정 상한을 저장하면(새 서버는 저장 응답에 두 칸을 돌려준다 -- 창이 닫힌다) 「배치 지정 상한」 식이 그 값
 //   ② 공유 토큰(모든 노드 에이전트가 가진 Bearer)으로는 상한을 올릴 수 없다(403 admin_session_required)
 //   ③ 배치 생성 화면이 상한 초과 지정을 미리 말한다(④ 칸 경고·⑤ 검토 행)
 //   ④ 실 planner 가 계획한 항목의 도구 줄이 줄어든 단계를 말한다. 하네스는 노드 1대(e2e-node)이고 에이전트가 클러스터 밖이라 노드 CPU
@@ -72,11 +72,14 @@ test.describe.serial("E23 — 정책 기본값·배치 지정 상한", () => {
 
   test.beforeEach(async ({ page }) => { await apiLogin(page); });
 
-  test("정책 화면: 세션 관리자가 배치 지정 상한을 저장하면 창이 닫히고 지표가 「기본 / 상한」 · 공유 토큰으로는 올릴 수 없다", async ({ page }) => {
-    await page.goto("/admin/policies");
+  test("정책 화면: 세션 관리자가 배치 지정 상한을 저장하면 창이 닫히고 「배치 지정 상한」 식이 그 값 · 공유 토큰으로는 올릴 수 없다", async ({ page }) => {
+    await page.goto("/admin/policies/scan");
     const card = page.getByRole("article", { name: "scan 정책" });
+    // 병렬 자원은 두 줄의 곱셈식이다(2026-12-22 탭 분리): 노드 × 노드당 프로세스 = 최대 프로세스. 「노드당 프로세스」는 둘째 칸
+    const procs = (row: "기본값" | "배치 지정 상한") => card.getByRole("group", { name: row, exact: true }).getByRole("definition").nth(1);
     // 저장 전: 상한을 정하지 않은 행도 생략하지 않는다(이번 사고의 침묵)
-    await expect(card.getByLabel("정책 지표")).toContainText(`${D} / ${original.override_max_procs_per_node ?? D}`);
+    await expect(procs("기본값")).toHaveText(String(D));
+    await expect(procs("배치 지정 상한")).toHaveText(String(original.override_max_procs_per_node ?? D));
     await card.getByRole("button", { name: "수정" }).click();
     const dlg = page.getByRole("dialog");
     await expect(dlg.getByText("배치 지정 상한 — 배치가 노드·프로세스를 지정할 때")).toBeVisible();
@@ -85,8 +88,9 @@ test.describe.serial("E23 — 정책 기본값·배치 지정 상한", () => {
     await dlg.getByRole("button", { name: "저장", exact: true }).click();
     // 새 서버는 저장 응답에 두 칸을 돌려준다 -- 옛 서버면 창이 「배포 중」 경고와 함께 남는다(그러면 여기서 실패한다)
     await expect(dlg, "저장 뒤 창이 닫히지 않았다 -- 서버가 배치 지정 상한을 돌려주지 않았나").toBeHidden();
-    await expect(card.getByText(`${D} / ${OVER}`, { exact: true })).toBeVisible();
-    await expect(card.getByText("배치가 더 크게 지정하면 상한으로 낮춰집니다")).toBeVisible();
+    await expect(procs("배치 지정 상한")).toHaveText(String(OVER));
+    await expect(procs("기본값")).toHaveText(String(D));
+    await expect(card.getByText(/배치가 더 크게 지정하면 이 상한으로 낮춰집니다/)).toBeVisible();
     expect((await scanPolicy(page)).override_max_procs_per_node).toBe(OVER);
 
     // 공유 토큰(auth=token)으로 상한을 더 올리면 403 -- 배치 실행 설정의 3중 게이트를 정책 화면으로 우회하지 못하게.

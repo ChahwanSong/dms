@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useStorages, useUpdateStorage, useDeleteStorage } from "./useStorages";
 import { StorageDialog } from "./StorageDialog";
 import { Table } from "../../components/ui/Table";
@@ -11,6 +11,7 @@ import { storagePillVariant } from "../../lib/jobState";
 import type { Storage } from "../../lib/types";
 import { SCOPES, flagsFor, scopeMeta, scopeOf } from "./storageScope";
 import type { StorageScope } from "./storageScope";
+import { siteOf } from "./storageSite";
 import { KIND_LABEL, storageKindOf, storageOwnerOf } from "../k8s/k8sTerms";
 import { ownerText } from "../../lib/syncOwnership";
 import { Tag } from "../k8s/parts";
@@ -20,6 +21,28 @@ import { useSyncPairs } from "../policies/useSyncPairs";
 
 // 종류 배지(dms-k8s 설계 D11) -- 글자 배지(점 없음, 디자인 규약). PV 를 담는 종류(pv·both)는 파랑, 파일시스템은 중립.
 const KIND_TONE: Record<StorageKind, "neutral" | "info"> = { filesystem: "neutral", pv: "info", both: "info" };
+
+// 칸 사이 간격(2026-12-22 Site 열이 늘며): 예전엔 칸 여백이 없어 긴 백엔드 이름이 마운트 경로와 붙고, 두세 줄로 접힌 경로가 줄 선에 닿았다.
+const CELL_GAP = "[&>*]:py-2 [&>*]:pr-3 [&>*:last-child]:pr-0";
+
+/** Site(위치) 칸. NULL·빈칸은 주의색 「미지정」 -- 숨기지 않는다(그 스토리지가 낀 nsync 에는 Site 쌍 한도가 안 걸린다). 폭은 w-max + 상한:
+ *  좁은 화면에서 표가 이 열을 먼저 짜부라뜨려 「데이터센/터」로 낱자가 떨어지지 않게. */
+function SiteCell({ s }: { s: Storage }) {
+  const site = siteOf(s);
+  if (site === null) return <Tag tone="warn">미지정</Tag>;
+  return <span className="block w-max max-w-[9rem] break-keep [overflow-wrap:anywhere]">{site}</span>;
+}
+
+/** 경로 칸(2026-12-22): 「/」 뒤에서 먼저 접히고(<wbr>) 한 마디가 칸보다 길 때만 그 안에서 접힌다. Site 열이 늘어 1440 에서 두 경로 열이
+ *  좁아지자, 관리 디렉토리만 break-all 이던 예전 모양은 짧은 경로까지 「/cephfs/manage·d」로 낱자가 떨어졌다. 두 열이 같은 규칙이라야
+ *  폭도 고르게 나눠 갖는다(한쪽만 접히면 그 열이 모자란 폭을 다 떠안는다). */
+function PathText({ path }: { path: string }) {
+  return (
+    <span className="block min-w-[8.5rem] [overflow-wrap:anywhere]">
+      {path.split("/").map((seg, i) => <Fragment key={i}>{i > 0 && <>/<wbr /></>}{seg}</Fragment>)}
+    </span>
+  );
+}
 
 /** 종류 배지 아래 둘째 줄(PV·둘 다만): 기본 소유 uid:gid(2026-10-26 -- PV 목적지 sync 결과 소유). 0:0 은 「0:0(root)」, 저장값이
  *  올바르지 않으면 그 사실(그 PV 로의 sync 가 409 invalid_storage_owner), 옛 응답(키 없음)은 모름. */
@@ -97,7 +120,7 @@ function ScopeSelect({ s, onChange, pending }: {
       </select>
       {/* 비활성 동안에도 DB 에 남아 있는 이전 범위 -- 다시 켤 때 모르고 사용자에게 여는 실수 방지 */}
       {scope === "off" && s.user_enabled === 0 && (
-        <span className="mt-0.5 block text-xs text-muted">이전 설정: 관리자 전용</span>
+        <span className="mt-0.5 block break-keep text-xs text-muted">이전 설정: 관리자 전용</span>
       )}
     </div>
   );
@@ -106,6 +129,7 @@ function ScopeSelect({ s, onChange, pending }: {
 export function StoragesList() {
   const q = useStorages(); const update = useUpdateStorage();
   // 범위만 바꿔도 지금 종류를 함께 싣는다 -- 서버가 생략을 「유지」로 읽든 「파일시스템」으로 읽든 종류가 바뀌지 않게.
+  // Site 는 싣지 않는다(생략 = 서버가 저장값 유지, 2026-12-22): 「미지정」 행의 빈칸을 실으면 범위만 바꾸려던 PUT 이 422 가 된다.
   const setScope = (s: Storage, scope: StorageScope) => update.mutate({ name: s.storage_name,
     body: { mount_path: s.mount_path, managed_root: s.managed_root, backend_type: s.backend_type,
             ...flagsFor(scope), kind: storageKindOf(s) } });
@@ -113,11 +137,12 @@ export function StoragesList() {
   // 개수는 목록을 받았을 때만 센다(2026-11-11): 첫 조회가 실패하면 data 가 없어 범례가 0·0·0 이 됐다 -- 「모름」을 정상값 0 으로
   // 뭉개 스토리지가 모두 사라진 것처럼 보였다. 받기 전(불러오는 중·실패)은 「–」.
   const count = (scope: StorageScope) => q.data === undefined ? "–" : rows.filter((s) => scopeOf(s) === scope).length;
+  const unsetSites = rows.filter((s) => siteOf(s) === null).length;
   return (
     <section className="space-y-4">
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold">스토리지</h1>
-        <StorageDialog mode="create" trigger={<Button>스토리지 등록</Button>} />
+        <StorageDialog mode="create" storages={rows} trigger={<Button>스토리지 등록</Button>} />
       </div>
       {/* 사용 범위 범례 = 요약: 세 상태의 뜻과 지금 개수를 한눈에(표 안 셀렉트와 같은 색). */}
       <div className="grid gap-3 sm:grid-cols-3" role="region" aria-label="사용 범위 안내">
@@ -142,15 +167,25 @@ export function StoragesList() {
       ) : rows.length === 0 ? (
         <p className="text-muted">등록된 스토리지가 없습니다 — 「스토리지 등록」으로 추가하세요</p>
       ) : (
+        <>
+        {/* Site 를 채우라는 안내(2026-12-22): Site 칸 이전에 등록된 행은 NULL 이다 -- 백필하지 않으므로(위치를 지어내지 않는다) 사람이
+            채워야 하고, 그 전까지 그 스토리지가 낀 nsync 에는 Site 쌍 한도가 조용히 안 걸린다. */}
+        {unsetSites > 0 && (
+          <p role="note" aria-label="Site 미지정 안내" className="mb-3 break-keep rounded-lg border border-attn/30 bg-attnbg/50 px-3 py-2 text-sm text-ink">
+            <span className="font-semibold text-attn">Site 미지정 {unsetSites}개</span>{" "}
+            — 「수정」에서 Site(위치)를 채우세요. 비어 있으면 그 스토리지가 낀 nsync 에는 Site 쌍별 추가 한도가 걸리지 않습니다.
+          </p>
+        )}
         <Table>
           {/* 관리 디렉토리(managed_root)는 마운트 옆에 둔다: 잡이 실제로 도는 뿌리는
               마운트가 아니라 이쪽이고(입력 경로는 이 아래 상대경로다), 운영자가
               스토리지↔경로 매핑을 이 표 한 줄에서 읽는 기준점이 된다. */}
-          <thead><tr className="text-muted"><th className="py-2">이름</th><th>종류</th><th>백엔드</th><th>마운트</th><th>관리 디렉토리</th><th>상태</th><th>사용 범위</th><th>작업</th></tr></thead>
+          <thead><tr className={`text-muted ${CELL_GAP}`}><th className="py-2">이름</th><th>Site</th><th>종류</th><th>백엔드</th><th>마운트</th><th>관리 디렉토리</th><th>상태</th><th>사용 범위</th><th>작업</th></tr></thead>
           <tbody>
             {rows.map((s) => (
-              <tr key={s.storage_name} className={`border-t border-line ${scopeOf(s) === "off" ? "opacity-60" : ""}`}>
+              <tr key={s.storage_name} className={`border-t border-line ${CELL_GAP} ${scopeOf(s) === "off" ? "opacity-60" : ""}`}>
                 <td className="py-2 font-medium">{s.storage_name}</td>
+                <td><SiteCell s={s} /></td>
                 <td>
                   <Tag tone={KIND_TONE[storageKindOf(s)]}>{KIND_LABEL[storageKindOf(s)]}</Tag>
                   {storageKindOf(s) !== "filesystem" && <OwnerLine s={s} />}
@@ -158,8 +193,8 @@ export function StoragesList() {
                 <td>{s.backend_type}</td>
                 {/* 스토리지 전용 storagePillVariant: Ready=ok, Degraded=busy(주의 --
                     planner 가 Degraded 에도 잡을 보낸다), Unknown 등=neutral. */}
-                <td className="text-muted">{s.mount_path}</td>
-                <td className="text-muted break-all">{s.managed_root}</td>
+                <td className="text-muted"><PathText path={s.mount_path} /></td>
+                <td className="text-muted"><PathText path={s.managed_root} /></td>
                 <td><StatusPill state={s.status} variant={storagePillVariant(s.status)} /></td>
                 <td>
                   <ScopeSelect s={s} pending={update.isPending}
@@ -170,7 +205,7 @@ export function StoragesList() {
                     구조 -- e2e L2 가 감시). flex 는 td 안 div 가 진다. */}
                 <td className="py-2">
                   <div className="flex items-center gap-2 whitespace-nowrap">
-                    <StorageDialog mode="edit" storage={s} trigger={<Button variant="ghost">수정</Button>} />
+                    <StorageDialog mode="edit" storage={s} storages={rows} trigger={<Button variant="ghost">수정</Button>} />
                     <DeleteButton s={s} />
                   </div>
                 </td>
@@ -178,6 +213,7 @@ export function StoragesList() {
             ))}
           </tbody>
         </Table>
+        </>
       )}
       {update.isError && <p className="text-bad text-sm mt-2">{(update.error as ApiError).message}</p>}
       </Card>

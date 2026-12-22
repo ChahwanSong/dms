@@ -1,6 +1,6 @@
 ADMIN = {"Authorization": "Bearer tok-shared"}
 BODY = {"storage_name": "ceph-a", "mount_path": "/mnt/ceph",
-        "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs"}
+        "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs", "site": "DC1"}
 
 
 def test_requires_admin(client):

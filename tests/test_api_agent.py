@@ -12,7 +12,7 @@ REPORT = {"node_name": "node-a", "mounts": [], "tools": [], "os": {}}
 def test_report_roundtrip_returns_config(client):
     client.post("/api/admin/storages", json={
         "storage_name": "ceph-a", "mount_path": "/mnt/ceph",
-        "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs"}, headers=ADMIN)
+        "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs", "site": "DC1"}, headers=ADMIN)
     r = client.post("/api/agent/report", json=REPORT, headers=_agent_headers())
     assert r.status_code == 200
     body = r.json()
@@ -26,7 +26,7 @@ def test_report_roundtrip_returns_config(client):
 def test_disabled_storage_not_served(client):
     client.post("/api/admin/storages", json={
         "storage_name": "ceph-a", "mount_path": "/mnt/ceph",
-        "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs"}, headers=ADMIN)
+        "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs", "site": "DC1"}, headers=ADMIN)
     client.put("/api/admin/storages/ceph-a", json={
         "mount_path": "/mnt/ceph", "managed_root": "/mnt/ceph/dms",
         "backend_type": "cephfs", "enabled": False}, headers=ADMIN)

@@ -13,8 +13,8 @@ test("useCreateStorage posts body", async () => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const { result } = renderHook(() => useCreateStorage(), { wrapper: ({ children }) =>
     <QueryClientProvider client={qc}>{children}</QueryClientProvider> });
-  result.current.mutate({ storage_name: "s1", mount_path: "/s1", managed_root: "/s1/dms", backend_type: "cephfs" });
-  await waitFor(() => expect(body).toMatchObject({ storage_name: "s1", backend_type: "cephfs" }));
+  result.current.mutate({ storage_name: "s1", mount_path: "/s1", managed_root: "/s1/dms", backend_type: "cephfs", site: "본사" });
+  await waitFor(() => expect(body).toMatchObject({ storage_name: "s1", backend_type: "cephfs", site: "본사" }));
 });
 
 test("useDeleteStorage 는 sync 허용 쌍 캐시도 무효화한다(서버가 그 스토리지의 쌍을 함께 지운다)", async () => {
@@ -51,7 +51,7 @@ test("등록·수정·삭제는 사용량 경로별 행(usage-targets)을 무효
   {
     const { qc, wrapper } = seeded();
     const { result } = renderHook(() => useCreateStorage(), { wrapper });
-    result.current.mutate({ storage_name: "s1", mount_path: "/s1", managed_root: "/s1/dms", backend_type: "cephfs" });
+    result.current.mutate({ storage_name: "s1", mount_path: "/s1", managed_root: "/s1/dms", backend_type: "cephfs", site: "본사" });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(qc.getQueryState(USAGE_TARGETS_KEY)?.isInvalidated).toBe(true);
   }

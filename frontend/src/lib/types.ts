@@ -169,6 +169,13 @@ export interface FanoutLimits {
   policy?: unknown;
   procs_per_node?: FanoutLimitStep | null;
   nodes?: (FanoutLimitStep & { per_side?: unknown }) | null;
+  // nsync Site 쌍별 추가 한도(2026-12-22): 소스·목적지 스토리지의 Site 쌍에 한도 행이 있을 때만 실린다. 칸 null = 그 칸은 한도 없음.
+  // 모양은 서버와 공용 사례 fanoutLimitCases.json 의 site_pair 로 맞춘다.
+  site_pair?: FanoutSitePair | null;
+}
+export interface FanoutSitePair {
+  source_site?: unknown; destination_site?: unknown;
+  max_nodes?: unknown; procs_per_node?: unknown;   // max_nodes 는 면당(소스·목적지 각각)
 }
 // 계획 시점 실행 신원(planner 의 ResolvedIdentity). 옛 스냅숏엔 LDAP 보조 그룹 키(supplementary_gids*)가 남아 있을 수 있지만
 // 화면은 읽지 않는다(2026-10-26 LDAP 정리).
@@ -329,6 +336,9 @@ export interface Storage {
   // 사용 범위(2026-09-30): enabled=0 완전 비활성, user_enabled=0 관리자 전용(사용자에게만
   // 비활성). user_enabled 부재·null(옛 서버·컬럼 이전 행)은 사용자 공개로 읽는다.
   enabled: number; user_enabled?: number | null; status: string; status_detail: string | null;
+  // Site(위치, 2026-12-22): 등록할 때 필수(서버 422 storage_site_required). null·부재 = 이 칸 이전에 등록된 행(미지정) --
+  // 그 스토리지가 낀 nsync 에는 Site 쌍별 추가 한도가 걸리지 않는다(placement.resolve_fanout).
+  site?: string | null;
 }
 export interface AuditEntry {
   id: number; mutation_class: string; operation: string; target_key: string;

@@ -12,6 +12,7 @@ from .observability import ObservabilityRepository
 from .releases import ReleasesRepository
 from .metrics import MetricsRepository
 from .sync_pairs import SyncPairsRepository
+from .nsync_site_limits import NsyncSiteLimitsRepository
 from .mail_settings import MailSettingsRepository
 from .scan_digests import ScanDigestsRepository
 from .node_exclusions import NodeExclusionsRepository
@@ -38,6 +39,7 @@ class Repositories:
         self.releases = ReleasesRepository(db)
         self.metrics = MetricsRepository(db)
         self.sync_pairs = SyncPairsRepository(db)
+        self.nsync_site_limits = NsyncSiteLimitsRepository(db)
         self.mail_settings = MailSettingsRepository(db)
         self.scan_digests = ScanDigestsRepository(db)
         self.node_exclusions = NodeExclusionsRepository(db)

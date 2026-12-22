@@ -2102,7 +2102,9 @@ dms-api·dms-controller 에는 initContainer `migrate` 가 있다(`deploy/k8s/40
       릴리스는 옛 api 가 내므로 새 태그로 하고, digest 로 고정되지 않는다). 「일시중단」도 dms-controller 까지 `Applied` 된 뒤에 쓴다 — 그 전에 누른 배치는
       「일시중단 중」에 머물고(재시작은 409 `batch_pausing`, 취소는 된다) 새 컨트롤러가 뜨면 이어서 「일시중단됨」이 된다. 설치 호스트의 체크아웃도 같은 커밋이어야 한다 — 옛 `render.sh`·`install.sh` 는 고정된
       이미지의 태그를 읽지 못하고 S11 이 고정을 푼다(4-2 1). 정책 배치 지정 상한(2026-12-15)이 처음 들어가는 릴리스도 둘 다 `Applied` 된 뒤에 상한을 정한다 —
-      옛 api 는 저장할 때 상한을 지우고, 옛 controller 는 상한을 보지 않는다(§6-4 「배치 지정 상한 — 롤아웃·롤백」).
+      옛 api 는 저장할 때 상한을 지우고, 옛 controller 는 상한을 보지 않는다(§6-4 「배치 지정 상한 — 롤아웃·롤백」). nsync Site 쌍 한도(2026-12-22)도 둘 다 `Applied` 된
+      뒤에, 기존 스토리지의 Site(「미지정」)를 채우고 나서 정한다(§6-4 「nsync Site 쌍별 추가 한도」).
+- [ ] 스토리지를 API 로 등록하는 스크립트가 있으면 `site` 를 싣는다 — 2026-12-22 판부터 없으면 422 `storage_site_required`(§6-4).
 - [ ] 점검 창을 사용자에게 알렸다.
 
 ## 5. 롤백·복구
@@ -2141,7 +2143,7 @@ dms-api·dms-controller 에는 initContainer `migrate` 가 있다(`deploy/k8s/40
   일반 보장은 없다(**미검증**). 그 커밋의 CHANGELOG 항목을 먼저 본다(예: §12 「정리 대기 중 이미지 롤백 금지」, §12 「롤백 노트(2026-11-19 백그라운드
   배치 삭제)」 — 묘비 `Deleting` 은 옛 컨트롤러가 끝내지 못한다, §12 「롤백 노트(2026-12-12 배치 일시중단·같은 태그 재배포)」 — 일시중단된 배치를 먼저 비우고 이미지
   태그를 지우지 않는다, §12b — api 와 controller 둘 다 새 이미지여야 한다, §6-4 「배치 지정 상한 — 롤아웃·롤백」 — ≤ d64 로 내린 동안 정책을 저장하면
-  배치 지정 상한이 지워진다). 옛 이미지가 새 스키마에서 못 돌면 업그레이드 직전 덤프로 DB 를 되돌린다(5-3 — 그 뒤의 쓰기는 잃는다).
+  배치 지정 상한이 지워진다, §6-4 「nsync Site 쌍별 추가 한도」 — ≤ d67 로 내린 동안에는 쌍 한도가 걸리지 않는다). 옛 이미지가 새 스키마에서 못 돌면 업그레이드 직전 덤프로 DB 를 되돌린다(5-3 — 그 뒤의 쓰기는 잃는다).
   - 예: 배치 스케줄러(2026-11-16, 커밋 a5cc398f — 테이블 `batch_schedules`·`batch_schedule_runs`, 새 설정 키 없음)가 없는 옛 이미지로 내리면 회차만
     멈추고 행은 남는다. 다시 올리면 유예를 넘긴 슬롯은 missed 로 한 번 기록하고 다음 슬롯부터 돈다. 그사이 옛 api 로 지운 배치의 스케줄은
     `batch_not_found` 로 자동 일시정지되고, 작업 → 배치 스케줄러에서 세션 관리자가 지운다(코드 읽기 — **미검증**).
@@ -2354,6 +2356,7 @@ GET 한 값에서 바꿀 칸만 고쳐 전 필드를 보낸다(빠진 칸은 NUL
 | 칸 | 값 |
 |---|---|
 | 이름 | 사용자에게 보이는 이름 |
+| Site (위치) `site` | **등록 필수**(2026-12-22). 스토리지가 있는 곳의 이름(예: 본사, DC2) — nsync 의 Site 쌍별 추가 한도(아래 정책)가 이 값으로 걸린다. 64자 이하, 제어 문자·폭 없는 문자 금지, 대소문자 구별(앞뒤 공백은 지우고 연속 공백은 한 칸으로 저장 — `repositories.storages.normalize_site`). 없음·`null`·빈칸은 422 `storage_site_required`, 못 쓰는 값은 422 `invalid_storage_site`. 이 칸 이전에 등록된 스토리지는 「미지정」(NULL)이고 자동으로 채우지 않는다 — 「수정」에서 채운다 |
 | `mount_path` | 노드의 마운트 경로 |
 | `managed_root` | `mount_path` 자신 또는 그 아래(`repositories.storages` 검증) — DMS 가 다루는 루트 |
 | `backend_type` | `cephfs`·`gpfs`·`wekafs`·`lustre`·`purestorage`·`netapp`·`onefs`·`nfs`(`repositories.storages._BACKENDS`). 경로 해석에는 쓰이지 않는 라벨이다 — 단 `gpfs`·`onefs`·`nfs` 는 PV 경로 프리셋 키다(`pv_paths.PRESETS`, 6-5) |
@@ -2365,7 +2368,7 @@ GET 한 값에서 바꿀 칸만 고쳐 전 필드를 보낸다(빠진 칸은 NUL
 - 진행 중인 작업이 쓰는 스토리지는 삭제가 409 `storage_in_use` 다(대신 사용 범위를 「비활성」으로). `mount_path`·`managed_root`·`backend_type` 변경도
   409 `storage_in_use_path_change` 로 막힌다(미리보기와 실행 경로가 갈라지지 않게 — 작업이 끝난 뒤 다시, `routes_storages.update_storage`). 일시중단된
   배치가 쓰는 스토리지도 같다 — 저절로 끝나지 않으므로 그 배치를 재시작해 끝내거나 취소한다. 사용 범위·
-  종류·기본 소유는 진행 중에도 바꿀 수 있다(비상 차단 = 비활성화. 기본 소유를 바꾸면 아직 실행되지 않은 그 PV 목적지 sync 는 `storage_owner_changed` — 6-5).
+  종류·기본 소유·Site 는 진행 중에도 바꿀 수 있다(Site 는 이후 계획되는 작업부터 적용된다. PUT 에서 `site` 를 빼거나 `null` 이면 지금 값 유지. 비상 차단 = 비활성화. 기본 소유를 바꾸면 아직 실행되지 않은 그 PV 목적지 sync 는 `storage_owner_changed` — 6-5).
 - API 로 할 때는 공유 토큰 Bearer 만 싣는다. **`x-dms-actor` 헤더는 넣지 않는다**(400 `invalid_actor` — §3b-3):
 
   ```sh
@@ -2374,7 +2377,8 @@ GET 한 값에서 바꿀 칸만 고쳐 전 필드를 보낸다(빠진 칸은 NUL
     | sed 's/^/Authorization: Bearer /' > "$AUTH"
   API=http://127.0.0.1:18080          # port-forward(6-1). 또는 https://<FQDN> + --cacert <사내CA>
   curl --noproxy '*' -sf -X POST "$API/api/admin/storages" -H @"$AUTH" -H 'content-type: application/json' -d '{
-    "storage_name": "<이름>", "mount_path": "<마운트 경로>", "managed_root": "<마운트 경로>/<하위>",
+    "storage_name": "<이름>", "site": "<위치 이름, 예: 본사>",
+    "mount_path": "<마운트 경로>", "managed_root": "<마운트 경로>/<하위>",
     "backend_type": "nfs", "kind": "pv", "default_uid": 0, "default_gid": 0}'
   curl --noproxy '*' -sf "$API/api/admin/storages" -H @"$AUTH" | python3 -m json.tool
   # 끝나면: rm -f "$AUTH"
@@ -2382,11 +2386,14 @@ GET 한 값에서 바꿀 칸만 고쳐 전 필드를 보낸다(빠진 칸은 NUL
 
 **정책**(관리 → 정책) — 도구 4개 `scan`·`dsync`·`nsync`·`rm`(`repositories.control.POLICY_TOOLS` — 「sync」가 아니라 dsync·nsync)
 
+화면은 탭마다 주소가 있다(2026-12-22): `/admin/policies/dsync`·`/nsync`·`/scan`·`/rm` 이 도구별 실행 한도, `/admin/policies/sync-pairs` 가 「사용자 Sync 허용 쌍」이다.
+옛 주소 `/admin/policies` 는 dsync 탭으로 옮겨진다. nsync 탭 아래에 「Site 쌍별 추가 한도」가 있다(아래).
+
 | 칸 | 뜻 |
 |---|---|
 | `max_nodes` | **기본값** — 잡 하나가 쓰는 노드 수 상한(단건 작업과 노드 수를 비운 배치). 후보 노드가 적으면 더 적게 쓴다. nsync 는 소스·목적지 각각 |
 | `procs_per_node` | **기본값** — 노드당 프로세스 = 워커가 **요청하는 CPU 코어 수**(1..1024, 단건 작업과 노드당 프로세스를 비운 배치). 노드 CPU 상한 = floor((allocatable − launcher 100m − `DMS_NODE_CPU_RESERVE_MILLICORES`(기본 500m)) / 1000) 보다 크면 그 상한으로 줄어들고, 한 코어도 못 담는 노드는 후보에서 빠진다(다 빠지면 `node_cpu_insufficient`). 의도대로 돌리려면 상한 이하로 둔다(예: 테스트베드 워커 allocatable 1800m → 상한 1) |
-| `override_max_nodes`·`override_max_procs_per_node` | **배치 지정 상한**(2026-12-15 — 포탈 정책 창의 「배치 지정 상한」 칸, 비우면 NULL = 기본값과 같음). 배치가 노드 수·노드당 프로세스를 **지정**했을 때 그 값이 올라갈 수 있는 끝이다: 적용 = min(지정, max(기본값, 상한)). 노드당 프로세스는 그 뒤 노드 CPU 상한으로 더 줄어들 수 있고, 고른 노드 중 하나라도 상한을 모르면(`cpu_cap_known: false`) 기본값보다 올리지 않는다(노드를 고를 때 상한을 아는 노드가 먼저고, 잡 전체 값이 같은 집합끼리도 상한을 아는 노드가 이긴다 — nsync 는 면마다 고르고 면을 넘어 다시 고르지 않으므로, 다른 면이 잡 전체 값을 더 작게 정하거나 한 면을 상한을 아는 노드로 채우면 다른 면이 고른 노드와 겹쳐 그 노드의 상한을 두 워커가 나누게 될 때는 모름 노드가 남을 수 있다, 2026-12-15). 단건 작업에는 쓰이지 않는다(지정할 칸이 없다). 범위는 노드 1..2147483647 · 프로세스 1..1024, 기본값보다 작으면 422 `policy_override_below_default`, 기본값과 같으면 NULL 로 저장한다. 줄어든 단계(예: 「프로세스: 지정 32 → 정책 상한 16 → 노드 CPU 상한 8」)는 작업·배치 항목의 실행 도구 줄 아래와 진단 이벤트 `fanout_clamped_to_policy` 에 보인다 |
+| `override_max_nodes`·`override_max_procs_per_node` | **배치 지정 상한**(2026-12-15 — 포탈 정책 창의 「배치 지정 상한」 칸, 비우면 NULL = 기본값과 같음). 배치가 노드 수·노드당 프로세스를 **지정**했을 때 그 값이 올라갈 수 있는 끝이다: 적용 = min(지정, max(기본값, 상한)). nsync 는 그 뒤 Site 쌍별 추가 한도(아래)가 있으면 그만큼 더 줄어든다. 노드당 프로세스는 그 뒤 노드 CPU 상한으로 더 줄어들 수 있고, 고른 노드 중 하나라도 상한을 모르면(`cpu_cap_known: false`) 기본값보다 올리지 않는다(노드를 고를 때 상한을 아는 노드가 먼저고, 잡 전체 값이 같은 집합끼리도 상한을 아는 노드가 이긴다 — nsync 는 면마다 고르고 면을 넘어 다시 고르지 않으므로, 다른 면이 잡 전체 값을 더 작게 정하거나 한 면을 상한을 아는 노드로 채우면 다른 면이 고른 노드와 겹쳐 그 노드의 상한을 두 워커가 나누게 될 때는 모름 노드가 남을 수 있다, 2026-12-15). 단건 작업에는 쓰이지 않는다(지정할 칸이 없다). 범위는 노드 1..2147483647 · 프로세스 1..1024, 기본값보다 작으면 422 `policy_override_below_default`, 기본값과 같으면 NULL 로 저장한다. 줄어든 단계(예: 「프로세스: 지정 32 → 정책 상한 16 → 노드 CPU 상한 8」)는 작업·배치 항목의 실행 도구 줄 아래와 진단 이벤트 `fanout_clamped_to_policy` 에 보인다 |
 | `queue` | `dms-data`(DMS 가 만드는 Volcano Queue). 저장할 때 앞뒤 공백을 지우고, k8s 이름 규칙(DNS-1123 subdomain, 253자 이하) 밖이면 422 `invalid_policy` |
 | `default_priority`·`max_priority` | `low`·`mid`·`high`. 우선순위를 생략한 sync 는 **dsync 정책의 `default_priority`** 를 쓴다(제출 때는 도구가 정해지지 않았다 — `domain.resolve_priority`). nsync 행의 `default_priority` 는 읽히지 않고 nsync 에는 `max_priority`(상한)만 걸린다(포탈은 그 칸을 잠그고 「dsync 따름」으로 보인다) |
 | `execution_timeout_seconds`·`preview_timeout_seconds` | 실행·미리보기 시한(초, 1 이상 2147483647 이하 — policies 의 int4). scan 은 미리보기가 없어 scan 행의 `preview_timeout_seconds` 는 쓰이지 않는다(사전 점검·실행 전 재점검은 정책과 무관한 고정 10분 — `stepper.PREFLIGHT_DEADLINE_SECONDS`) |
@@ -2445,6 +2452,33 @@ curl --noproxy '*' -sf -X PUT "$API/api/admin/policies/$TOOL" -H @"$AUTH" -H 'co
 - **≤ d64 로 롤백**: 옛 이미지는 두 칸을 쓰지 않는다(기본값이 곧 상한 — 예전 동작, 기본값보다 큰 지정은 다시 조용히 잘린다). 되돌린 동안 그 도구의
   정책을 **한 번이라도 저장하면** 두 칸이 NULL 로 지워진다(옛 upsert 가 두 칸을 모른다 — 지워지기 전 값은 그 저장의 감사 행 before 에 남는다). 다시 올린
   뒤 정책 화면에서 다시 정한다. 칸 자체는 남고 옛 이미지에 무해하다.
+
+**nsync Site 쌍별 추가 한도**(2026-12-22, 관리 → 정책 → nsync 「Site 쌍별 추가 한도」 — 규칙 원문은 `repositories/nsync_site_limits.py` docstring):
+
+- 소스·목적지 스토리지의 Site 가 등록한 쌍과 같으면 그 nsync 의 노드 수(**면당**)·노드당 프로세스를 그 값까지로 더 줄인다. 방향이 있다(본사 → DC2 와 DC2 → 본사는 따로,
+  같은 Site 끼리도 한 쌍). 단건·배치·지정 여부와 무관하게 걸리는 **절대 상한**이라 배치 지정 상한보다 우선하고, 늘리는 일은 없다. 빈칸은 그 칸의 한도 없음이다(둘 다 비우면 422
+  `site_limit_empty`). dsync 로 도는 sync 에는 걸리지 않는다.
+- **Site 가 「미지정」인 스토리지가 끼면 걸리지 않는다**(거부하지도 않는다). 업그레이드한 사이트는 기존 스토리지의 Site 부터 채운다. Site 이름을 바꾸거나 스토리지를 지워도 한도의 쌍은
+  따라 바뀌지 않는다 — 표가 「이 Site 를 쓰는 스토리지가 없어 지금은 걸리는 작업이 없음」으로 알린다. 등록된 스토리지가 쓰지 않는 이름으로는 쌍을 새로 만들 수 없다(422 `unknown_site`).
+- 추가·수정·삭제는 **세션 관리자만**이다(공유 토큰은 조회만 — 403 `admin_session_required`, §10-4). 완전한 경계는 아니다: 토큰은 스토리지 PUT 으로 Site 를 바꿔 쌍을 벗어날 수
+  있다(기존 능력 — 감사 행에 남는다).
+- 바뀐 한도·Site 는 이후 계획되는 작업부터 적용된다(이미 계획된 작업은 그대로). 실제로 줄였으면 실행 도구 줄 아래의 「Site 쌍 한도 N(본사→DC2)」 단계와 진단 이벤트
+  `fanout_clamped_to_site_pair` 에 보인다.
+- **롤아웃**: dms 이미지만 바뀐다(에이전트·잡 이미지는 그대로). 마이그레이션이 `storages.site` 칸(기존 행 NULL)과 `nsync_site_limits` 표를 더하고, 둘 다 옛 이미지에 무해하다.
+  쌍 한도는 dms-api 와 dms-controller 가 **둘 다** 새 이미지여야 걸린다: 옛 api 에는 이 주소가 없어(404) 저장할 수 없고, 옛 controller 는 한도를 보지 않아 그 사이 계획된 nsync 는
+  한도 없이 굳는다. 차례는 둘 다 `Applied` → 기존 스토리지의 Site 채우기(스토리지 화면이 「미지정」으로 표시한다) → 쌍 한도 추가다. 스토리지를 API 로 등록하는 스크립트에는 `site` 를 더한다
+  (없으면 422 `storage_site_required` — PUT 은 빼도 된다).
+- **≤ d67 로 롤백**: 표와 Site 값은 남지만 **쌍 한도는 걸리지 않는다**(옛 planner 가 보지 않는다 — 배치는 배치 지정 상한까지 다시 커진다). 되돌린 동안 스토리지를 수정해도 Site 는
+  지워지지 않고, 새로 등록한 스토리지는 「미지정」이 된다. 다시 올리면 남아 있던 한도가 그대로 다시 걸린다(d67 코드로 확인, SQLite).
+
+API 는 조회만 공유 토큰으로 된다. 추가·수정·삭제는 세션이 필요하므로 포탈에서 한다(본문 모양은 `routes_nsync_site_limits.NsyncSiteLimitBody`):
+
+```sh
+curl --noproxy '*' -sf "$API/api/admin/nsync-site-limits" -H @"$AUTH" | python3 -m json.tool
+# PUT    /api/admin/nsync-site-limits   {"source_site": "본사", "destination_site": "DC2", "max_nodes": 2, "procs_per_node": null}
+#        두 숫자 칸은 전체 치환이다 — 빼거나 null 이면 그 칸은 한도 없음. max_nodes 1..2147483647(면당), procs_per_node 1..1024
+# DELETE /api/admin/nsync-site-limits?source_site=<소스 Site>&destination_site=<목적지 Site>   없는 쌍은 404 site_limit_not_found
+```
 
 - **사용자 sync 허용 스토리지 쌍**은 dms-k8s 에서 실효가 없다. 일반 사용자는 PV 주소만 낼 수 있고 양쪽이 PV 면 쌍 검사가 면제되며
   (`k8s_access.pair_gate_exempt`), 관리자 역할은 쌍 검사를 받지 않는다(`routes_requests.submit`). 비워 둔다.
@@ -2556,7 +2590,7 @@ S13 의 두 줄이다. 처음 한 번 만들고 주기를 정한다(§14-2).
 - [ ] `<LOCAL_ADMIN>` 로 포탈에 로그인되고 「전체 PV·직접 경로 권한」이 있다(6-1).
 - [ ] 메일 발송 방식이 `knox_relay` 이고 시험 가입의 인증번호가 메일로만 왔다. `dms-config` 의 `DMS_MAILER_BACKEND` = `knox_relay`(6-2).
 - [ ] 컨트롤 상태의 빌드 노드·소스 경로가 맞고, 빌드 프리플라이트가 통과했다(6-3).
-- [ ] 스토리지가 노드 화면에서 Ready, 정책 4개가 켜져 있다(6-4).
+- [ ] 스토리지가 노드 화면에서 Ready 이고 Site 가 「미지정」인 것이 없다, 정책 4개가 켜져 있다(6-4).
 - [ ] k8s 연동 동기화가 성공이고 PVC 수·바인딩이 대상과 맞다(6-5).
 - [ ] §7 스모크를 모두 통과했다.
 - [ ] 공용 스토리지 밖 사본이 있다(6-6).
@@ -3075,7 +3109,7 @@ dms-k8s 는 **k8s 신원 모드 전용**이다. 동작의 근거는 `docs/ARCHIT
 | 되는 것(`require_admin`) | 안 되는 것 |
 |---|---|
 | 관리 조회 전반(`GET /api/admin/...` — 계정·메일 설정·k8s 연동·릴리스 대상·작업 정리 상태 등) | 계정 변경 — 403 `accounts_session_required`(생성·역할·비활성화·삭제·root 부여·관리자 비밀번호 재설정·인증 잠금 해제) |
-| 스토리지 등록·수정·삭제, 정책(기본값 변경, 배치 지정 상한 낮추기·비우기), 허용 쌍 | 빌드·릴리스·컨트롤 상태·아티팩트 경로 변경·레지스트리 이미지 삭제·작업(요청) 삭제·배치 기록 삭제·배치 스케줄 삭제·정책 배치 지정 상한 올리기(저장할 상한 > 지금 실효 상한, 2026-12-15 — §6-4, 그 상한은 특권 배치의 실효 자원이다) — 403 `admin_session_required`(`auth.require_session_admin`, 상한 올리기는 `routes_policies`) |
+| 스토리지 등록·수정·삭제(Site 포함), 정책(기본값 변경, 배치 지정 상한 낮추기·비우기), nsync Site 쌍 한도 조회, 허용 쌍 | 빌드·릴리스·컨트롤 상태·아티팩트 경로 변경·레지스트리 이미지 삭제·작업(요청) 삭제·배치 기록 삭제·배치 스케줄 삭제·정책 배치 지정 상한 올리기(저장할 상한 > 지금 실효 상한, 2026-12-15 — §6-4, 그 상한은 특권 배치의 실효 자원이다) — 403 `admin_session_required`(`auth.require_session_admin`, 상한 올리기는 `routes_policies`)·nsync Site 쌍 한도 추가·수정·삭제(2026-12-22, §6-4 — 같은 403) |
 | 노드 배치 제외(`PUT /api/admin/nodes/{name}/exclusion`), 포탈 부제 | 메일 설정 저장·연결 확인·테스트 메일 — 403 `mail_settings_session_required` |
 | k8s 연동 「지금 동기화」·보조 연결 확인 | k8s 연동 변경(호출 노드·클러스터·토큰·StorageClass 매핑) — `require_session_admin` |
 | 배치 CSV 해석·템플릿, 배치 스케줄 끄기(`:disable`) | 잡 제출 — 403 `privileged_not_authorized`. 배치 생성·배치 스케줄 무장(생성·수정·켜기) — 특권 세션만 |
@@ -3710,7 +3744,9 @@ kubectl --context <ctx> get pv | grep dms-pgdata                        # Releas
 | 413 `request_too_large`(포탈 「요청 본문이 서버 상한(기본 20 MiB)을 넘습니다 — …」) | 요청 본문 > `DMS_MAX_REQUEST_BODY_BYTES`(기본 20MiB) — 클러스터 안 에이전트 요청에도 걸린다. 사용자 요청이면 배치를 나눠 제출, 에이전트 요청(api 로그의 413)이면 키를 올린다 | §2g-2·§3-4 (b) |
 | 잡이 오래 Pending(미리보기·실행 vcjob 이 시작하지 않음) | 포탈 운영 → 대시보드 「큐 현황」: 큐 `dms-data` 배지(Closed = Volcano 쪽에서 닫혔다 — 클러스터 운영자)와 「지금 대기 중」의 PodGroup 사유(`queue_reader`). 클러스터에서: `kubectl --context <ctx> get queue dms-data -o jsonpath='{.status.state}'`(Open 이어야 한다), `kubectl --context <ctx> -n dms get vcjob,podgroup \| grep <job id 앞 12자>` → `kubectl --context <ctx> -n dms describe vcjob <이름>`(이벤트의 Unschedulable 사유). 흔한 원인: 노드 CPU 상한(`procs_per_node`), 다른 잡이 코어를 차지함, 후보 노드 cordon·배치 제외, Volcano 스케줄러 장애. **DMS 의 시한(미리보기·실행·점검 600초)은 파드가 노드에 붙은 뒤부터 센다**(`execution_manifests._apply_task_deadlines`, `stepper.PREFLIGHT_DEADLINE_SECONDS`) — 노드 CPU 상한이 제출 크기보다 작다고 알려진 경우만 `node_cpu_insufficient` 로 끝내고(`stepper._raise_if_cpu_short`), 그 밖의 이유로 끝내 배치되지 않는 잡은 스스로 끝나지 않는다 — 원인을 풀거나 요청 상세에서 취소한다 | §6-4·§14-3 |
 | `node_cpu_insufficient` | 정책의 `procs_per_node` 를 노드 CPU 상한 이하로 | §6-4 |
-| 배치에서 지정한 노드 수·노드당 프로세스보다 작게 돈다(설정을 바꿨는데 적용되지 않는 것 같다) | 그 항목·작업의 실행 도구 줄 아래 줄어든 단계(「지정 → 정책 상한·정책 기본값 → 노드 CPU 상한」, 노드는 「쓸 수 있는 노드」)와 진단 이벤트 `fanout_clamped_to_policy`·`procs_clamped_to_node_cpu`. 정책 상한이면 정책의 배치 지정 상한을(세션 관리자), 「노드 CPU 상한 모름」이면 에이전트의 노드 CPU 보고를 본다 — 그 단계는 상한 모름 노드가 실제로 더 많이 줄 때만 나온다(상한을 다 아는 노드로 같은 값이 되면 그쪽을 고른다, 2026-12-15 — nsync 는 면마다 고르고 면을 넘어 다시 고르지 않으므로 두 경우에 이 단계가 남을 수 있다: 다른 면이 잡 전체 값을 더 작게 정할 때, 그리고 한 면을 상한을 아는 노드로 채우면 다른 면이 고른 노드와 겹쳐 그 노드의 상한을 두 워커가 나누게 될 때(다른 면이 값을 더 작게 정하지 않았는데도 뜬다), `placement._pick_nsync` 「한계」). 이미 계획된 항목은 바뀐 정책을 받지 않는다 — 취소 뒤 다시 실행 | §6-4 |
+| 배치에서 지정한 노드 수·노드당 프로세스보다 작게 돈다(설정을 바꿨는데 적용되지 않는 것 같다) | 그 항목·작업의 실행 도구 줄 아래 줄어든 단계(「지정 → 정책 상한·정책 기본값 → Site 쌍 한도(nsync) → 노드 CPU 상한」, 노드는 「쓸 수 있는 노드」)와 진단 이벤트 `fanout_clamped_to_policy`·`fanout_clamped_to_site_pair`·`procs_clamped_to_node_cpu`. 정책 상한이면 정책의 배치 지정 상한을(세션 관리자), 「Site 쌍 한도」면 관리 → 정책 → nsync 의 그 쌍을(세션 관리자 — 배치 지정 상한을 올려도 이 한도가 우선한다), 「노드 CPU 상한 모름」이면 에이전트의 노드 CPU 보고를 본다 — 그 단계는 상한 모름 노드가 실제로 더 많이 줄 때만 나온다(상한을 다 아는 노드로 같은 값이 되면 그쪽을 고른다, 2026-12-15 — nsync 는 면마다 고르고 면을 넘어 다시 고르지 않으므로 두 경우에 이 단계가 남을 수 있다: 다른 면이 잡 전체 값을 더 작게 정할 때, 그리고 한 면을 상한을 아는 노드로 채우면 다른 면이 고른 노드와 겹쳐 그 노드의 상한을 두 워커가 나누게 될 때(다른 면이 값을 더 작게 정하지 않았는데도 뜬다), `placement._pick_nsync` 「한계」). 이미 계획된 항목은 바뀐 정책을 받지 않는다 — 취소 뒤 다시 실행 | §6-4 |
+| nsync Site 쌍 한도를 정했는데 걸리지 않는다 | ① 두 스토리지의 Site 가 채워졌고(「미지정」이면 걸리지 않는다) 쌍의 이름·방향과 글자까지 같은가(대소문자 구별) — nsync 탭이 쓰는 스토리지가 없는 Site 와 미지정 스토리지를 알린다. ② 실행 도구가 nsync 인가(dsync 에는 걸리지 않는다). ③ 한도·Site 를 바꾸기 전에 계획된 작업은 그대로다. ④ 정책이 이미 더 작으면 줄일 것이 없다(표의 「지금은 효과 없음」). ⑤ dms-controller 가 2026-12-22 판 이상인가 | §6-4 |
+| 스토리지 등록이 422 `storage_site_required` | Site(위치)가 필수다(2026-12-22). 스크립트면 본문에 `site` 를 더하고, 업그레이드 전에 열어 둔 포탈 탭이면 새로 고친다 | §6-4 |
 | 잡이 Pending 인 채 `updated_at` 이 생성 시각 그대로(제출 0)·Running 이 많을 때 완료가 늦게 잡힌다 | stepper claim 순환(2026-12-07) 뒤에는 스윕 상한(⌈N/10⌉×5s) 안에 풀린다. 넘으면 이벤트 `stepper_rotation_failed`(DB 쓰기)·`claim_row_unreadable`(깨진 잡 행)과 컨트롤러 로그 `stepper: tick …s claimed=… saturated=…` | §12f |
 | `no_ready_sync_candidate` | 에이전트 보고가 오래됐거나 그 스토리지 마운트가 없다. 재부팅 직후면 1~2분 뒤 | 14-3 |
 | 노드 화면에 옛 이름(호스트 이름 변경·클러스터에서 뺀 노드)이 「리포트 지연」으로 영원히 남음 | 노드 화면의 행은 보고가 올 때만 바뀐다 — 「기록 삭제」(세션 관리자, 409 `node_fresh`·`node_in_use:<근거>`) 또는 자동 정리(`DMS_AGENT_NODE_FORGET_SECONDS`, 기본 꺼짐) | §14-3 |

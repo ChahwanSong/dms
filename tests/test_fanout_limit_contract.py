@@ -10,6 +10,9 @@ kind 어휘(2026-12-15 dms-ssc 이식 검토): worker_pool.fanout_limits 의 kin
 서버에서만 이름을 바꾸면(planner·pytest 까지 고쳐도) vitest 는 초록인 채 포탈이 「프로세스: 지정 → …」 줄을 조용히 생략했다. 그래서
 같은 파일의 "kinds"(면별 목록)를 두 쪽이 읽는다: 여기서는 resolve_fanout 을 갈래마다 돌려 **실제로 내는** kind 집합이 면마다 목록과
 정확히 같은지(목록의 kind 는 모두 나오고, 목록 밖은 안 나온다), 포탈은 목록의 kind 마다 단계 줄을 그리는지(jobTool.test.ts).
+
+Site 쌍 한도(2026-12-22): worker_pool.fanout_limits.site_pair 의 키도 같은 이유로 "site_pair.keys" 를 두 쪽이 읽는다 -- 포탈은 그 키로
+「Site 쌍 한도」 단계를 그린다. 쌍 한도는 정책 단계의 kind 어휘를 늘리지 않는다(위 갈래 돌리기에 쌍 한도를 함께 태운다).
 """
 import itertools
 import json
@@ -27,6 +30,7 @@ SHARED = json.loads(CASES_FILE.read_text())
 CASES = SHARED["cases"]
 KINDS = SHARED["kinds"]
 SIDES = ("procs_per_node", "nodes")
+SITE_PAIR_KEYS = SHARED["site_pair"]["keys"]
 
 
 def test_cases_file_is_nonempty_and_covers_both_outcomes():
@@ -50,19 +54,27 @@ def test_batch_limit_matches_the_shared_cases(case):
 
 # ---- kind 어휘(모듈 docstring) ----
 
+def _site_pair(max_nodes, procs_per_node):
+    """저장소 행 모양(repositories.nsync_site_limits -- 시각·작성자 칸 포함)."""
+    return {"source_site": "본사", "destination_site": "DC2", "max_nodes": max_nodes, "procs_per_node": procs_per_node,
+            "created_at": "t", "created_by": "ops", "updated_at": "t", "updated_by": "ops"}
+
+
 def _drive_resolve_fanout():
     """resolve_fanout 의 정책 단계 갈래를 두루 돈다 -> {면: 실제로 나온 kind 집합}. 갈래: 지정 없음 · 지정(단건 · 배치 자식) ·
-    한도 안/밖, 노드 CPU 상한 아는/모름/섞임(기본값 위 지정의 접기), primary · nsync, 배치 지정 상한이 있는/없는(옛 행) 정책."""
+    한도 안/밖, 노드 CPU 상한 아는/모름/섞임(기본값 위 지정의 접기), primary · nsync, 배치 지정 상한이 있는/없는(옛 행) 정책,
+    Site 쌍 한도 없음 · 기본값 아래 · 기본값 위(2026-12-22)."""
     seen = {side: set() for side in SIDES}
     base = {"tool": "dsync", "max_nodes": 2, "procs_per_node": 8, "queue": "dms-data", "max_priority": "high",
             "enabled": 1}
     policies = (base, {**base, "override_max_nodes": 4, "override_max_procs_per_node": 32})
     topologies = ({"primary": ["n1", "n2", "n3"]}, {"source": ["n1", "n2"], "destination": ["n3", "n4"]})
     caps_sets = ({}, {n: 63 for n in ("n1", "n2", "n3", "n4")}, {"n1": 63, "n2": None, "n3": 4, "n4": None})
-    for policy, cand, caps, batch, nodes, procs in itertools.product(
-            policies, topologies, caps_sets, (False, True), (None, 1, 5), (None, 4, 8, 32)):
+    pairs = (None, _site_pair(1, 2), _site_pair(3, 12))
+    for policy, cand, caps, batch, nodes, procs, pair in itertools.product(
+            policies, topologies, caps_sets, (False, True), (None, 1, 5), (None, 4, 8, 32), pairs):
         out = resolve_fanout(policy, cand, priority="mid", requested_node_count=nodes, requested_procs_per_node=procs,
-                             node_cpu_caps=caps, allow_batch_limit=batch)
+                             node_cpu_caps=caps, allow_batch_limit=batch, site_pair=pair)
         for side in SIDES:
             seen[side].add(out["fanout_limits"][side]["kind"])
     return seen
@@ -108,3 +120,47 @@ def test_planner_policy_event_names_a_distinct_cause_for_every_shared_kind(side)
     # placement 에만 더하면 프로세스 칸은 KeyError(계획은 됐는데 이벤트가 없다), 노드 칸은 「정책 기본값」으로 뭉개진다.
     messages = {_planner_policy_message(side, kind) for kind in KINDS[side]}
     assert len(messages) == len(KINDS[side])
+
+
+# ---- Site 쌍 한도의 모양(모듈 docstring, 2026-12-22) ----
+
+NSYNC = {"tool": "nsync", "max_nodes": 8, "procs_per_node": 16, "queue": "dms-data", "max_priority": "high", "enabled": 1}
+NSYNC_SIDES = {"source": [f"s{i}" for i in range(9)], "destination": ["d0"]}
+
+
+@pytest.mark.parametrize("max_nodes, procs", [(2, 4), (2, None), (None, 4), (99, 99)])
+def test_site_pair_carries_exactly_the_shared_keys(max_nodes, procs):
+    assert len(SITE_PAIR_KEYS) == len(set(SITE_PAIR_KEYS)) == 4                # 추출 자기 검증
+    out = resolve_fanout(NSYNC, NSYNC_SIDES, priority="mid", site_pair=_site_pair(max_nodes, procs))
+    # 키 순서까지 볼 이유는 없다 -- 빠지거나(포탈이 단계를 생략) 더 실리면(작성자·시각이 잡 상세에 샌다) 빨간불.
+    assert set(out["fanout_limits"]["site_pair"]) == set(SITE_PAIR_KEYS)
+    assert out["fanout_limits"]["site_pair"] == {k: _site_pair(max_nodes, procs)[k] for k in SITE_PAIR_KEYS}
+
+
+def test_site_pair_key_is_absent_without_a_row_or_on_a_single_side():
+    assert "site_pair" not in resolve_fanout(NSYNC, NSYNC_SIDES, priority="mid")["fanout_limits"]
+    assert "site_pair" not in resolve_fanout({**NSYNC, "tool": "dsync"}, {"primary": ["n1"]}, priority="mid",
+                                             site_pair=_site_pair(1, 1))["fanout_limits"]
+
+
+def _planner_site_pair_events(pair, candidates=NSYNC_SIDES):
+    events = []
+    stub = types.SimpleNamespace(_repos=types.SimpleNamespace(
+        observability=types.SimpleNamespace(record_event=lambda **kw: events.append(kw))))
+    Planner._record_site_pair_clamp_event(
+        stub, "r1", resolve_fanout(NSYNC, candidates, priority="mid", site_pair=pair), candidates)
+    return events
+
+
+def test_planner_site_pair_event_message_and_shape():
+    # 화면 타임라인이 그대로 보이는 문구다 -- 정책 이벤트(fanout_clamped_to_policy)와 같은 「A → B (원인)」 모양.
+    [event] = _planner_site_pair_events(_site_pair(2, 4))
+    assert (event["component"], event["severity"], event["event_type"], event["request_id"]) == (
+        "planner", "info", "fanout_clamped_to_site_pair", "r1")
+    assert event["message"] == "노드당 프로세스 16 → 4 · 노드 수(소스·목적지 각각) 8 → 2 (nsync Site 쌍 한도 — 본사 → DC2)"
+    assert set(event["payload"]["site_pair"]) == set(SITE_PAIR_KEYS)
+
+
+@pytest.mark.parametrize("pair", [None, (8, 16), (99, 99), (None, 16)])
+def test_planner_records_no_site_pair_event_when_nothing_was_cut(pair):
+    assert _planner_site_pair_events(None if pair is None else _site_pair(*pair)) == []

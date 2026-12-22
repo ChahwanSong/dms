@@ -10,7 +10,7 @@ import type { ScanRow, SyncRow } from "../../lib/csv";
 import { BatchStorageCards } from "./BatchStoragePicker";
 import { useUserStorages } from "../storages/useUserStorages";
 import { usePolicies } from "../policies/usePolicies";
-import { NODE_CPU_CAP_NOTE } from "../../lib/jobTool";
+import { NODE_CPU_CAP_NOTE, NSYNC_SITE_PAIR_NOTE } from "../../lib/jobTool";
 import { field } from "../jobs/formFields";
 import {
   BATCH_FANOUT_MAX, BUFSIZE_HELP, CHMOD_RE, chownFieldError, DIRECT_HELP, directBufsizeError, fanoutClampNote, fanoutPolicyText,
@@ -1305,8 +1305,10 @@ const RUN_AS_HELP = "배치는 관리자 이관·정리용이라 root 로 실행
 // nsync 면당 캡(placement.resolve_fanout): nsync(공존 노드 없음 폴백)에서 노드 한도(정책 기본값 또는 min(지정, 배치 지정 상한))를
 // 소스·목적지 **각각**에 건다 — 입력값이 면당 한도라 총 노드는 최대 2배. dsync 는 공존 노드 단일 집합(primary)이라 해당 없음. 정책
 // 조회 상태와 무관한 배치 메커니즘 사실이라 sync 에선 항상 싣는다. 면당 표기는 화면 공통 「소스·목적지 각각」(2026-12-15 통일 --
-// 요청 상세·정책 화면·도구 줄이 같은 말).
-const NSYNC_PER_SIDE_NOTE = "nsync 폴백 시 입력한 노드 수는 소스·목적지 각각의 한도라 총 노드는 최대 2배가 될 수 있습니다.";
+// 요청 상세·정책 화면·도구 줄이 같은 말). Site 쌍 한도(2026-12-22 nsync_site_limits)는 배치 지정 상한보다 우선하는 절대 상한이라 여기
+// 적은 값도 더 줄 수 있다 — 어느 쌍에 걸렸는지는 이 화면이 모르므로(스토리지 사용자 목록엔 Site 가 없다) 확인할 곳만 말한다.
+const NSYNC_PER_SIDE_NOTE = "nsync 폴백 시 입력한 노드 수는 소스·목적지 각각의 한도라 총 노드는 최대 2배가 될 수 있습니다. "
+  + NSYNC_SITE_PAIR_NOTE;
 // 자동 실행 도움말(④). 켜면 무엇을 생략하는지를 그대로 말한다(실행은 root). 요약 — 전문은 바로 아래 AUTO_RUN_HELP(_RM) 의 첫 절.
 const AUTO_RUN_SUMMARY_RM = "켜면 미리보기가 끝나는 즉시 「배치 확인」 없이 삭제(root)됩니다.";
 const AUTO_RUN_SUMMARY = "켜면 미리보기가 끝나는 즉시 「배치 확인」 없이 실행(root)됩니다.";

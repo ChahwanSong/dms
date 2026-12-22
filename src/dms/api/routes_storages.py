@@ -26,6 +26,10 @@ class StorageCreate(BaseModel):
     # 강제 변환하지 않는다(true → 1 은 의도와 다른 uid 다). 범위 밖은 422 invalid_storage_owner(저장소 검증).
     default_uid: StrictInt = 0
     default_gid: StrictInt = 0
+    # Site(위치, 2026-12-22 사용자 요청 「필수적으로 같이 등록」): 필수다 -- 부재·null·빈칸은 422 storage_site_required. 칸을 필수
+    # str 로 선언하지 않는 이유: 부재가 pydantic 원시 목록이 되면 이 칸을 모르는 옛 포탈 탭이 사유 문구를 보이지 못한다. 거부는
+    # create_storage 가 한다.
+    site: str | None = None
 
 
 class StorageUpdate(BaseModel):
@@ -40,6 +44,8 @@ class StorageUpdate(BaseModel):
     # None = 현재 값 유지(같은 이유 -- 목록 화면의 사용 범위 PUT 도 보내지 않는다).
     default_uid: StrictInt | None = None
     default_gid: StrictInt | None = None
+    # None = 현재 값 유지(같은 이유 -- 목록 화면의 사용 범위 PUT 도 보내지 않는다). 빈칸은 유지가 아니라 422 storage_site_required.
+    site: str | None = None
 
 
 def _owner_id_view(value) -> "int | None":
@@ -73,12 +79,14 @@ def _state_roots(request: Request) -> tuple:
 @router.post("/api/admin/storages", status_code=201)
 def create_storage(body: StorageCreate, request: Request,
                    identity: Identity = Depends(require_admin)):
+    if body.site is None:                   # 빈칸·공백만은 저장소의 normalize_site 가 같은 코드로 거부한다
+        raise HTTPException(status_code=422, detail="storage_site_required")
     try:
         return _with_kind(request.app.state.repos.storages.create(
             storage_name=body.storage_name, mount_path=body.mount_path,
             managed_root=body.managed_root, backend_type=body.backend_type,
             enabled=body.enabled, user_enabled=body.user_enabled, kind=body.kind,
-            default_uid=body.default_uid, default_gid=body.default_gid,
+            default_uid=body.default_uid, default_gid=body.default_gid, site=body.site,
             protected_roots=_state_roots(request), actor=audit_actor(identity)))
     except DomainValidationError as e:
         raise HTTPException(
@@ -112,7 +120,7 @@ def update_storage(name: str, body: StorageUpdate, request: Request,
             name, mount_path=body.mount_path, managed_root=body.managed_root,
             backend_type=body.backend_type, enabled=body.enabled,
             user_enabled=body.user_enabled, kind=body.kind, default_uid=body.default_uid,
-            default_gid=body.default_gid,
+            default_gid=body.default_gid, site=body.site,
             # 상태 디렉터리 가드(2026-11-03 ③)는 경로를 바꿀 때만 -- 가드 이전에 등록된 겹치는 행의 비활성화·사용 범위
             # 토글(진행 중 잡의 비상 차단)을 막지 않는다. 그런 행은 경로를 고치는 순간 걸린다.
             protected_roots=_state_roots(request) if path_changed else (),

@@ -119,7 +119,9 @@ function Metric({ title, values, label, fmt, domain, capLabel, xs }: {
 // 코어 수를 정당하게 넘었다. 실제 사용률(/proc/stat 차분, 에이전트 계산)을 첫 칸에 두고 load 칸은 이름부터
 // "부하"로 바꿔 사용률이 아님을 밝힌다. 5칸이라 md 이상은 5열(한 행 유지), 모바일은 2열로 쌓인다.
 export function NodeMetricsSection() {
-  const [windowH, setWindowH] = useState(24);
+  // 기본 창 1시간(2026-12-22 사용자 요청 -- 24h 에서 바꿈): 이 카드는 「지금 노드가 어떤가」를 보는 자리다. 잡 통계(JobStatsSection)와
+  // KPI 타일의 24h 는 그대로다.
+  const [windowH, setWindowH] = useState(1);
   const metricsQ = useNodeMetrics(windowH);
   const nodesQ = useNodes();
   const series = asArray<NodeMetricSeries>(metricsQ.data?.nodes);

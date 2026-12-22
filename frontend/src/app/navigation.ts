@@ -124,6 +124,12 @@ export const DETAIL_ROUTES = [
   // 사용량 분석의 하위 화면(탭, 2026-10-29) -- 라벨은 탭(UsageTabs)·h1 과 같은 문자열. 「경로별」은 사이드바 항목 자체(/admin/usage)다.
   { pattern: "/admin/usage/storages", label: "스토리지별", parent: "/admin/usage" },
   { pattern: "/admin/usage/breakdown", label: "소속별", parent: "/admin/usage" },
+  // 정책의 하위 화면(탭, 2026-12-22) -- 라벨은 탭(PolicyTabs)과 같은 문자열. /admin/policies 자체는 dsync 로 옮긴다(router.tsx).
+  { pattern: "/admin/policies/dsync", label: "dsync", parent: "/admin/policies" },
+  { pattern: "/admin/policies/nsync", label: "nsync", parent: "/admin/policies" },
+  { pattern: "/admin/policies/scan", label: "scan", parent: "/admin/policies" },
+  { pattern: "/admin/policies/rm", label: "rm", parent: "/admin/policies" },
+  { pattern: "/admin/policies/sync-pairs", label: "사용자 Sync 허용 쌍", parent: "/admin/policies" },
 ] as const;
 
 // 사이드바 활성 항목: **최장 접두 일치 하나만**. NavLink 기본 판정(접두 일치)은

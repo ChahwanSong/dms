@@ -94,7 +94,7 @@ def _apply_migrations(db: Database) -> None:
             priority TEXT,
             node_count INTEGER,
             -- 노드당 프로세스 수 override: node_count 와 같은 규칙의 미러 —
-            -- NULL = 미지정(정책 기본값), planner 가 정책 배치 지정 상한으로 캡.
+            -- NULL = 미지정(정책 기본값), planner 가 정책 배치 지정 상한(nsync 는 Site 쌍 한도까지)으로 캡.
             procs_per_node INTEGER,
             -- 배치 특권 실행: 단건 제출의 owner_username 경로 이식. NULL = 비특권
             -- 현행(자식 payload 에 키 자체가 실리지 않는다 — null≠0).
@@ -376,7 +376,10 @@ def _apply_migrations(db: Database) -> None:
             -- ALTER 직후)은 migrate 의 _backfill_storage_default_owner 가 0 으로 채우고, 코드도 0 으로 읽는다
             -- (repositories.k8s.storage_default_owner 하나로만 읽는다).
             default_uid BIGINT NOT NULL DEFAULT 0,
-            default_gid BIGINT NOT NULL DEFAULT 0)""",
+            default_gid BIGINT NOT NULL DEFAULT 0,
+            -- Site(위치, 2026-12-22): 등록 라우트가 필수로 받는다. NULL = 이 칸 이전에 등록된 행 = 미지정(그 스토리지가 낀
+            -- nsync 에는 Site 쌍별 추가 한도가 걸리지 않는다 -- repositories/nsync_site_limits.py).
+            site TEXT)""",
         """CREATE TABLE IF NOT EXISTS policies (
             tool TEXT PRIMARY KEY,
             max_nodes INTEGER NOT NULL,
@@ -464,6 +467,21 @@ def _apply_migrations(db: Database) -> None:
             created_at TEXT NOT NULL,
             created_by TEXT NOT NULL,
             PRIMARY KEY (source_storage, destination_storage))""",
+        # nsync Site 쌍별 추가 한도(2026-12-22, repositories/nsync_site_limits.py): (소스 Site -> 목적지 Site)에 걸리는 절대
+        # 상한. 숫자 칸 NULL = 그 칸은 한도 없음(max_nodes 는 면당). 행이 없으면 정책 한도만 걸린다(sync_pairs 의 "빈 표 = 전부
+        # 거부"와 반대 방향 -- 업그레이드 무해). 새 테이블이라 _ensure_columns 보강은 불필요 -- CREATE IF NOT EXISTS 가 기배포
+        # DB 에도 그대로 생성한다. PK 가 조회 경로라 별도 인덱스는 없다. Site 이름이 키다 -- 스토리지를 지우거나 Site 를 바꿔도
+        # 행은 남는다.
+        """CREATE TABLE IF NOT EXISTS nsync_site_limits (
+            source_site TEXT NOT NULL,
+            destination_site TEXT NOT NULL,
+            max_nodes INTEGER,
+            procs_per_node INTEGER,
+            created_at TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL,
+            PRIMARY KEY (source_site, destination_site))""",
         # 포탈 메일 설정(2026-10-01, repositories/mail_settings.py): 단일 행(id=1). NULL 칸은 env 기본값
         # (Settings.mailer_backend·mail_relay_*·mail_service_name)을 쓴다(mail_config.resolve_mail_config).
         # 릴레이 토큰은 평문이 아니라 secret_box 봉인(v1:...)으로만 둔다. 새 테이블이라 _ensure_columns 불필요.
@@ -1119,6 +1137,9 @@ def _ensure_columns(db):
         # 백필하지 않는다.
         ("policies", "override_max_nodes", "INTEGER"),
         ("policies", "override_max_procs_per_node", "INTEGER"),
+        # 스토리지 Site(위치, 2026-12-22) -- 이중 경로 규약. 기배포 행은 NULL = 미지정. 백필하지 않는다(위치를 지어내지 않는다 --
+        # 화면이 「미지정」으로 드러내고 관리자가 채운다. 그 전까지 Site 쌍 한도는 그 스토리지에 걸리지 않는다).
+        ("storages", "site", "TEXT"),
     ):
         if not _column_exists(db, table, column):
             db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")

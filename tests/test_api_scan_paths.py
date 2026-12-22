@@ -35,7 +35,7 @@ def test_restricted_users_cannot_register_or_read_stats(client):
 def _make_storage(client, name="ceph-a"):
     return client.post("/api/admin/storages", json={
         "storage_name": name, "mount_path": f"/mnt/{name}",
-        "managed_root": f"/mnt/{name}/dms", "backend_type": "cephfs"},
+        "managed_root": f"/mnt/{name}/dms", "backend_type": "cephfs", "site": "DC1"},
         headers=ADMIN)
 
 

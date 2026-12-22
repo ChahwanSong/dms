@@ -230,3 +230,104 @@ describe("kind 어휘 -- 공용 사례(fanoutLimitCases.json kinds)의 kind 마�
     }
   });
 });
+
+// ---- nsync Site 쌍별 추가 한도(2026-12-22): 정책 단계 다음의 「Site 쌍 한도 N(소스→목적지)」 -----------------------------------------
+// 서버 순서는 정책 → Site 쌍 → CPU 모름 접기 → 노드 CPU 상한이다(placement.resolve_fanout) -- procs_per_node_requested 는 Site 쌍까지 거친 값.
+const PAIR = (max_nodes: unknown, procs_per_node: unknown, source_site: unknown = "본사", destination_site: unknown = "DC2") =>
+  ({ site_pair: { source_site, destination_site, max_nodes, procs_per_node } });
+const nsync = (applied: number, requested: number, src = 2, dst = 2): WorkerPool => ({
+  source_count: src, destination_count: dst, node_count: src + dst,
+  procs_per_node: applied, procs_per_node_requested: requested });
+
+describe("nsync Site 쌍 한도 단계", () => {
+  test("프로세스(지정 있음): 지정 → 정책 상한 → Site 쌍 한도 → 노드 CPU 상한, 줄인 단계만", () => {
+    expect(fanoutNotes(wp(nsync(2, 4), { ...P(32, 16, "batch"), ...PAIR(null, 4) })))
+      .toEqual(["프로세스: 지정 32 → 정책 상한 16 → Site 쌍 한도 4(본사→DC2) → 노드 CPU 상한 2"]);
+    expect(fanoutNotes(wp(nsync(4, 4), { ...P(32, 16, "batch"), ...PAIR(null, 4) })))
+      .toEqual(["프로세스: 지정 32 → 정책 상한 16 → Site 쌍 한도 4(본사→DC2)"]);
+    // 쌍 한도만 줄였다 — requested(4) < 지정(12) 지만 정책은 자르지 않았다. 「정책 상한 16」을 그리면 거짓이다.
+    expect(fanoutNotes(wp(nsync(4, 4), { ...P(12, 16, "batch"), ...PAIR(null, 4) })))
+      .toEqual(["프로세스: 지정 12 → Site 쌍 한도 4(본사→DC2)"]);
+    expect(fanoutNotes(wp(nsync(3, 4), { ...P(4, 16, "batch"), ...PAIR(null, 8) })))
+      .toEqual(["프로세스: 지정 4 → 노드 CPU 상한 3"]);
+  });
+
+  test("프로세스(지정 없음): 정책 기본값 → Site 쌍 한도(→ 노드 CPU 상한)", () => {
+    expect(fanoutNotes(wp(nsync(4, 4), { ...P(null, 8, "default"), ...PAIR(null, 4) })))
+      .toEqual(["프로세스: 정책 기본값 8 → Site 쌍 한도 4(본사→DC2)"]);
+    expect(fanoutNotes(wp(nsync(2, 4), { ...P(null, 8, "default"), ...PAIR(null, 4) })))
+      .toEqual(["프로세스: 정책 기본값 8 → Site 쌍 한도 4(본사→DC2) → 노드 CPU 상한 2"]);
+    // 쌍 한도가 줄이지 않고 CPU 만 줄였다
+    expect(fanoutNotes(wp(nsync(2, 8), { ...P(null, 8, "default"), ...PAIR(null, 16) })))
+      .toEqual(["프로세스: 정책 기본값 8 → 노드 CPU 상한 2"]);
+  });
+
+  test("노드 CPU 상한 모름으로 기본값까지 접혔으면 쌍 단계는 없다(접은 값이 쌍 한도보다 작다)", () => {
+    expect(fanoutNotes(wp(nsync(8, 8), { ...P(32, 8, "cpu_unknown"), ...PAIR(null, 12) })))
+      .toEqual(["프로세스: 지정 32 → 정책 기본값 8(노드 CPU 상한 모름)"]);
+  });
+
+  test("노드(면당): 지정 있음 · 지정 없음 · 그 뒤 후보 부족", () => {
+    expect(fanoutNotes(wp(nsync(8, 8), { ...N(8, 4, "batch", true), ...PAIR(2, null) })))
+      .toEqual(["노드(소스·목적지 각각): 지정 8 → 정책 상한 4 → Site 쌍 한도 2(본사→DC2)"]);
+    expect(fanoutNotes(wp(nsync(8, 8), { ...N(3, 4, "batch", true), ...PAIR(2, null) })))
+      .toEqual(["노드(소스·목적지 각각): 지정 3 → Site 쌍 한도 2(본사→DC2)"]);
+    // 지정 없음 — 쌍 한도가 정책 기본값보다 작을 때만 줄이 생긴다
+    expect(fanoutNotes(wp(nsync(8, 8), { ...N(null, 8, "default", true), ...PAIR(2, null) })))
+      .toEqual(["노드(소스·목적지 각각): 정책 기본값 8 → Site 쌍 한도 2(본사→DC2)"]);
+    // 후보가 쌍 한도에도 못 미치면 「쓸 수 있는 노드」는 쌍 한도와 견준다(정책 수가 아니라)
+    expect(fanoutNotes(wp(nsync(8, 8, 1, 4), { ...N(null, 8, "default", true), ...PAIR(4, null) })))
+      .toEqual(["노드(소스·목적지 각각): 정책 기본값 8 → Site 쌍 한도 4(본사→DC2) → 쓸 수 있는 노드 소스 1 · 목적지 4"]);
+    expect(fanoutNotes(wp(nsync(8, 8, 2, 2), { ...N(8, 8, "batch", true), ...PAIR(2, null) })))
+      .toEqual(["노드(소스·목적지 각각): 지정 8 → Site 쌍 한도 2(본사→DC2)"]);
+    // 후보가 모자라도 쌍 한도가 줄이지 않았고 지정이 없으면 종전대로 줄이 없다
+    expect(fanoutNotes(wp(nsync(8, 8, 1, 2), { ...N(null, 8, "default", true), ...PAIR(8, null) }))).toEqual([]);
+  });
+
+  test("한도와 같거나 크면(줄이지 않음) 아무 단계도 없다 · 칸 null = 그 칸은 한도 없음", () => {
+    for (const limit of [8, 9, 1024, null]) {
+      expect(fanoutNotes(wp(nsync(8, 8), { ...P(null, 8, "default"), ...N(null, 8, "default", true),
+        ...PAIR(limit, limit) }))).toEqual([]);
+      expect(fanoutNotes(wp(nsync(8, 8, 8, 8), { ...P(8, 16, "batch"), ...N(8, 16, "batch", true),
+        ...PAIR(limit, limit) }))).toEqual([]);
+    }
+  });
+
+  test("노드·프로세스 둘 다 걸리면 노드 줄이 먼저", () => {
+    expect(fanoutNotes(wp(nsync(4, 4), { ...P(null, 8, "default"), ...N(null, 8, "default", true), ...PAIR(2, 4) })))
+      .toEqual(["노드(소스·목적지 각각): 정책 기본값 8 → Site 쌍 한도 2(본사→DC2)",
+                "프로세스: 정책 기본값 8 → Site 쌍 한도 4(본사→DC2)"]);
+  });
+
+  test("모양이 깨진 칸은 그 단계만 생략한다 · Site 이름을 모르면 괄호를 생략한다", () => {
+    const base = { ...P(32, 16, "batch"), ...N(8, 4, "batch", true) };
+    for (const site_pair of [null, [], "x", { source_site: "본사", destination_site: "DC2" },
+                             { source_site: "본사", destination_site: "DC2", max_nodes: "2", procs_per_node: true }]) {
+      expect(fanoutNotes(wp(nsync(16, 16, 4, 4), { ...base, site_pair })))
+        .toEqual(["노드(소스·목적지 각각): 지정 8 → 정책 상한 4", "프로세스: 지정 32 → 정책 상한 16"]);
+    }
+    // 지정이 숫자도 null 도 아니면 「지정 없음(정책 기본값)」으로 읽지 않는다
+    expect(fanoutNotes(wp(nsync(4, 4), { nodes: { asked: "8", limit: 4, kind: "batch", per_side: true },
+      procs_per_node: { asked: "32", limit: 8, kind: "batch" }, ...PAIR(2, 4) }))).toEqual([]);
+    for (const [src, dst] of [[null, "DC2"], ["본사", 3], ["", "DC2"]]) {
+      expect(fanoutNotes(wp(nsync(4, 4), { ...P(null, 8, "default"), ...PAIR(null, 4, src, dst) })))
+        .toEqual(["프로세스: 정책 기본값 8 → Site 쌍 한도 4"]);
+    }
+  });
+
+  test("양면 배치가 아니면 쌍 한도를 그리지 않는다(서버는 nsync 에만 건다)", () => {
+    expect(fanoutNotes(wp({ node_count: 8, procs_per_node: 8, procs_per_node_requested: 8 },
+      { ...P(null, 8, "default"), ...N(null, 8, "default"), ...PAIR(2, 4) }))).toEqual([]);
+  });
+
+  // 계약: 서버가 싣는 키 이름은 공용 사례 fanoutLimitCases.json 의 site_pair.keys 와 정확히 같다(tests/test_fanout_limit_contract.py).
+  // 여기서는 **그 목록의 키로만** 행을 만들어 두 줄이 다 그려지는지 본다 -- 어느 쪽이든 이름을 바꾸면 단계가 조용히 사라지는 대신 빨개진다.
+  test("공용 사례 site_pair.keys 로 만든 행이 노드·프로세스 단계와 쌍 이름을 그린다", () => {
+    const value: Record<string, unknown> = { source_site: "본사", destination_site: "DC2", max_nodes: 2, procs_per_node: 4 };
+    expect([...SHARED.site_pair.keys].sort()).toEqual(Object.keys(value).sort());
+    const site_pair = Object.fromEntries(SHARED.site_pair.keys.map((k) => [k, value[k]]));
+    expect(fanoutNotes(wp(nsync(4, 4), { ...P(null, 8, "default"), ...N(null, 8, "default", true), site_pair })))
+      .toEqual(["노드(소스·목적지 각각): 정책 기본값 8 → Site 쌍 한도 2(본사→DC2)",
+                "프로세스: 정책 기본값 8 → Site 쌍 한도 4(본사→DC2)"]);
+  });
+});

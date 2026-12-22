@@ -54,6 +54,7 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 
 | 날짜 | 태그·실증 | 제목 |
 |---|---|---|
+| 12-22 | d68(예정) | 스토리지 Site(위치) 필수 · 정책 화면 탭 분리 · nsync Site 쌍별 추가 한도 · 대시보드 노드/리소스 기본 1h |
 | 12-15 | d67 | 겹치는 nsync 에도 집합 동점 규칙 — 조합 넷의 잡 전체 값 비교 |
 | 12-15 | d66 | 정책 기본값·배치 지정 상한 후속 — dms-ssc 이식 검토의 넷(노드 동점·kind 계약·nsync 접근 이름·빠진 시험) |
 | 12-15 | d65 | 정책 기본값·배치 지정 상한 분리 + 줄어든 단계 표시(지정 → 정책 상한 → 노드 CPU 상한) |
@@ -127,6 +128,46 @@ dms-k8s 라인의 **완료 기록**이다. 각 항목에는 무엇을 만들었�
 ---
 
 ## 상세 기록 (최신순)
+
+### ✨ 스토리지 Site(위치) 필수 · 정책 화면 탭 분리 · nsync Site 쌍별 추가 한도 · 대시보드 노드/리소스 기본 1h — 구현(2026-12-22, d68 예정)
+
+사용자(2026-12-22):
+
+> 1. 스토리지를 등록할 때, Site (위치) 를 필수적으로 같이 등록하게 할것.
+> 2. 관리 -> 정책 에서 각 도구별 실행 한도를 개별적인 탭이나 페이지로 만들고, 사용자 sync 허용 쌍도 개별로 만들어줘. 지금은 한 페이지에 다 표시되있는데 별로야. 보기좋고 예쁘게 만들어줘.
+> 3. 관리 -> 정책에서 nsync 의 경우, source 와 destination 스토리지의 Site 가 특정 pair 인 경우 실행 한도를 추가적으로 거는 것도 추가해 줘.
+> 4. 대시보드에서 노드/리소스 의 보기가 기본 24h 인데 기본 1h 로 바꿔줘.
+
+출하: (d68 예정)
+
+- **① 스토리지 Site**: `storages.site`(TEXT, CREATE + `_ensure_columns`). 등록 API 는 없음·null·빈칸이면 422 `storage_site_required`, 못 쓰는 값이면 `invalid_storage_site`. 수정 API 는
+  빼거나 null 이면 저장값 유지, 빈칸이면 422 다. 정규화·검증은 `repositories.storages.normalize_site` 하나(NFC · 앞뒤 공백 제거 · 연속 공백 한 칸 · 64자 · 제어 문자와 폭 없는 문자
+  거부 · 대소문자 구별). 포탈 등록·수정 창에 「Site (위치)」 칸(기존 Site 고르기, 대소문자·공백만 다른 이름 안내), 목록에 Site 열과 「미지정」 안내.
+- **② 정책 화면**: `/admin/policies/{dsync,nsync,scan,rm,sync-pairs}` 다섯 탭. 옛 주소와 모르는 하위 주소는 dsync 로 옮긴다. 도구 화면은 한 장이다 — 병렬 자원은 「노드 × 노드당
+  프로세스 = 최대 프로세스」 식(nsync 는 × 면 2)으로 기본값과 배치 지정 상한을 나란히, 그 아래 스케줄링·타임아웃·마지막 수정. 꺼진 도구는 탭에 「비활성」이 붙는다.
+  `PoliciesList` 는 지웠다. 탭 줄 공용 조각은 `components/ui/tabNav`(k8s 연동 탭도 이것을 쓴다).
+- **③ nsync Site 쌍별 추가 한도**: 테이블 `nsync_site_limits`(소스 Site, 목적지 Site → 노드·노드당 프로세스), API `/api/admin/nsync-site-limits`, nsync 탭의 「Site 쌍별 추가 한도」.
+  걸리는 순서는 정책 단계 → **Site 쌍 한도** → CPU 상한 모름 접기 → 노드 CPU 상한이다(`placement.resolve_fanout`). 줄어든 사실은 worker_pool `fanout_limits.site_pair`, 이벤트
+  `fanout_clamped_to_site_pair`, 실행 도구 줄 아래의 「Site 쌍 한도 4(본사→DC2)」 단계로 보인다. `procs_per_node_requested` 는 이제 쌍 한도까지 거친 값이라, 정책 이벤트의
+  `applied` 는 정책 단계 값(min(지정, 한도))으로 따로 계산한다.
+- **④ 대시보드**: 노드/리소스 카드의 기본 기간 24h → 1h(`NodeMetricsSection`). 잡 통계와 KPI 의 24h 는 그대로다.
+- **결정과 이유**:
+  - 기존 스토리지는 NULL(「미지정」)로 두고 채우지 않는다 — 위치를 지어내지 않는다. 미지정이 낀 nsync 에는 쌍 한도를 걸지 않는다(모름 = 한도 없음, 거부하지 않는다).
+  - 쌍 한도는 단건·배치·지정 여부와 무관한 **절대 상한**이고 배치 지정 상한보다 우선한다. 줄이기만 한다. 방향이 있고 같은 Site 끼리도 한 쌍이다. 노드는 면당(nsync 정책과 같은 뜻).
+  - 새 쌍은 등록된 스토리지가 쓰는 Site 로만 만든다(422 `unknown_site`) — 오타 난 한도가 저장만 되고 조용히 안 걸리지 않게. 이미 있는 쌍은 스토리지가 사라져도 고치고 지울 수 있다.
+    Site 이름을 바꿔도 쌍은 따라가지 않으므로 화면이 「이 Site 를 쓰는 스토리지가 없어 지금은 걸리는 작업이 없음」이라고 말한다.
+  - 쌍 한도의 저장·삭제는 세션 관리자만이다(한도를 푸는 손잡이라 모든 노드 에이전트가 가진 공유 토큰에 주지 않는다). 완전한 경계는 아니다 — 토큰은 스토리지 PUT 으로 Site 를 바꿔
+    쌍을 벗어날 수 있다(ARCHITECTURE §7).
+  - 사용자용 스토리지 목록(`/api/user/storages`)에는 Site 를 싣지 않는다(요청 밖). 그래서 제출 화면은 어느 쌍에 걸리는지 말하지 않고 확인할 곳만 가리킨다.
+- **검토에서 고친 것**: deploy/README 의 스토리지 등록 예시가 `site` 없이 남아 422 로 실패했다 → 예시를 고치고, 그 예시를 그대로 API 에 넣는 시험(`test_runbook_examples.py`)을 뒀다.
+  Site 쌍 표가 좁은 폭에서 버튼을 가렸다 → 1280 미만은 쌍마다 한 칸으로 그린다. 탭 줄 끝에 세로 스크롤바가 떴다 → `overflow-y-hidden`. 한도 목록을 못 읽은 동안에는 「쌍 추가」를
+  숨긴다(이미 있는 쌍을 모른 채 덮어쓰지 않게). 정책 rm 설명의 「미리보기 확인 뒤에만 실행됩니다」는 배치의 자동 실행·미리보기 생략과 맞지 않아 고쳤다.
+- **롤아웃·롤백**(deploy/README §6-4 「nsync Site 쌍별 추가 한도」): dms 이미지만 바뀐다. 새 칸·새 표는 옛 이미지에 무해하다. 쌍 한도는 dms-api·dms-controller 가 **둘 다** 새 이미지여야
+  걸리고, 기존 스토리지의 Site 를 먼저 채워야 한다. ≤ d67 로 내리면 쌍 한도는 걸리지 않지만 표와 Site 는 남고, 다시 올리면 그대로 걸린다(d67 코드로 확인, SQLite).
+- **시험**: pytest 7472 passed·32 skipped, PG 17(스토리지·쌍 한도·마이그레이션 관련 12파일) 317 passed(실패 7 = 기존 sqlite 전용 `test_migrations`), vitest 2847(154 파일), e2e 57/57. 새 파일 `test_storage_site.py`(정규화·API·잠근 행 유지)·`test_nsync_site_limits.py`(저장소·라우트·`resolve_fanout` 순서·planner 적용과
+  이벤트)·`test_runbook_examples.py`, 공용 사례 `fanoutLimitCases.json` 의 `site_pair.keys` 를 pytest(`test_fanout_limit_contract.py`)와 vitest(`jobTool.test.ts`)가 함께 본다. vitest 새
+  파일 여섯(`PolicyPage`·`PolicyTabs`·`policyText`·`SiteLimitsSection`·`siteLimits`·`storageSite`)과 `tabNav`. e2e 24(탭과 옛 주소 이동 · 쌍 한도 추가·수정·토큰 403·삭제 · 긴 이름
+  1280·768·375). 하네스는 노드가 하나라 nsync 계획에 한도가 걸리는 것은 e2e 가 보지 못한다(pytest 몫).
 
 ### 🔧 겹치는 nsync 에도 집합 동점 규칙 — 조합 넷의 잡 전체 값 비교 — **완료·실증**(2026-12-15, d67)
 

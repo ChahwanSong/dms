@@ -200,7 +200,7 @@ test("c-F 배치 자식 계획 전: 배지 없음 + 배치 문구 + 노드 지�
   expect(cell(region, "실행 신원").textContent).toBe("mason (요청자 본인) · uid/gid 는 계획 단계에서 정해집니다");
   // 계획 전이라 도구(dsync/nsync)를 모른다 -- nsync 면 면당 상한이라는 사실을 조건문으로
   expect(cell(region, "노드 지정").textContent)
-    .toBe("노드 4(nsync 로 돌면 소스·목적지 각각) · 노드당 프로세스 8 — 정책 상한·노드 CPU 상한 안에서 적용");
+    .toBe("노드 4(nsync 로 돌면 소스·목적지 각각) · 노드당 프로세스 8 — 정책 상한·노드 CPU 상한 안에서 적용(nsync 로 돌면 Site 쌍 한도까지)");
 });
 
 test("c-H 배치 자식 강등(token 배치): 실행 신원 권한 + 배치·토큰 보조 줄", async () => {

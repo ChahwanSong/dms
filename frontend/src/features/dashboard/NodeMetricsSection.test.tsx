@@ -71,9 +71,11 @@ test("기간 버튼이 window 파라미터로 재조회한다", async () => {
   const calls: (string | null)[] = [];
   renderSection(calls);
   await screen.findByText("w1");
-  expect(calls[0]).toBe("24");           // 기본 24h
-  await userEvent.click(screen.getByRole("button", { name: "1h" }));
-  await waitFor(() => expect(calls).toContain("1"));
+  expect(calls).toEqual(["1"]);          // 기본 1h(2026-12-22 -- 24h 에서 바꿈)
+  expect(screen.getByRole("button", { name: "1h" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", { name: "24h" })).toHaveAttribute("aria-pressed", "false");
+  await userEvent.click(screen.getByRole("button", { name: "24h" }));
+  await waitFor(() => expect(calls).toEqual(["1", "24"]));
 });
 
 test("노드당 한 줄: CPU 사용률·부하(load 1분)·메모리·수신·송신만, 펼침 없음(2026-10-01, CPU 칸 2026-10-16)", async () => {
@@ -264,7 +266,7 @@ test("가로 위치는 창(start~end) 안의 시각 비율이다 -- 창 끝 2분
   expect(xs).toHaveLength(3);
   expect(Math.min(...xs)).toBeGreaterThan(119);                    // 23:58~23:59:30 / 24h 창 → 120 폭의 끝
   expect(xs[2]).toBeGreaterThan(xs[1]);
-  expect(screen.queryByText(/보존 기간/)).toBeNull();             // 창이 접히지 않았으면(24 = 24) 알림 없음
+  expect(screen.queryByText(/보존 기간/)).toBeNull();             // 창이 접히지 않았으면(고른 1h ≤ 응답 24) 알림 없음
 });
 
 test("timeFractions: 창 경계·시각을 모르면 undefined(순번 배치로 돌아간다)", () => {
@@ -276,9 +278,12 @@ test("timeFractions: 창 경계·시각을 모르면 undefined(순번 배치로 
 });
 
 test("서버가 창을 보존 기간으로 접었으면 한 줄로 알린다", async () => {
-  // 기본 24h 를 골랐는데 서버가 3h 로 접었다(DMS_AGENT_REPORT_RETENTION_DAYS 를 아주 줄인 사이트의 모양).
+  // 24h 를 골랐는데 서버가 3h 로 접었다(DMS_AGENT_REPORT_RETENTION_DAYS 를 아주 줄인 사이트의 모양). 기본 1h 는 접힌 창보다
+  // 짧아 알림이 없다(2026-12-22 기본 창 1h).
   renderWith({ ...METRICS, window_hours: 3 });
   await screen.findByText("w1");
+  expect(screen.queryByText(/보존 기간/)).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "24h" }));
   expect(await screen.findByText(/최근 3시간만 보여 줍니다/)).toBeInTheDocument();
 });
 
@@ -308,6 +313,6 @@ test("새로고침 버튼이 노드 메트릭(같은 기간)과 노드 목록을
   const before = calls.length, nodesBefore = nodeCalls;
   await userEvent.click(screen.getByRole("button", { name: "노드/리소스 새로고침" }));
   await waitFor(() => expect(calls.length).toBe(before + 1));
-  expect(calls[calls.length - 1]).toBe("24");                 // 지금 고른 기간 그대로
+  expect(calls[calls.length - 1]).toBe("1");                  // 지금 고른 기간 그대로
   await waitFor(() => expect(nodeCalls).toBeGreaterThan(nodesBefore));
 });

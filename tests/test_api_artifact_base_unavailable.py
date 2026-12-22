@@ -175,7 +175,7 @@ _PRIV = {"privileged_requesters": frozenset({"root", "admin", "alice"})}
 
 def _register_scan_path(client, storage="ceph-a", path="team"):
     client.post("/api/admin/storages", json={"storage_name": storage, "mount_path": f"/mnt/{storage}",
-                                             "managed_root": f"/mnt/{storage}/dms", "backend_type": "cephfs"},
+                                             "managed_root": f"/mnt/{storage}/dms", "backend_type": "cephfs", "site": "DC1"},
                 headers=ADMIN)
     r = client.post("/api/user/scan-paths", json={"storage_name": storage, "path": path})
     assert r.status_code == 201, r.text

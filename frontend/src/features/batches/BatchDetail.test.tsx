@@ -1507,7 +1507,7 @@ test("실행 설정: 미지정(null)은 '정책 기본값' — 0·빈값으로 �
   // priority/node_count/procs_per_node 세 항목 모두 "정책 기본값"(2026-12-15 -- 같은 dl 안 일관)
   expect(screen.getAllByText("정책 기본값")).toHaveLength(3);
   // 각주: 노드·프로세스는 계획 때 정책 상한·노드 CPU 상한 안에서 적용된다는 것까지
-  expect(screen.getByText(/노드·프로세스는 계획 때 정책 상한과 노드 CPU 상한 안에서 적용되고/)).toBeInTheDocument();
+  expect(screen.getByText(/노드·프로세스는 계획 때 정책 상한과 노드 CPU 상한 안에서 적용되고, 항목별 실제 값은/)).toBeInTheDocument();
   expect((screen.getByText("옵션").nextElementSibling as HTMLElement).textContent)
     .toBe("없음");
   // 실행 신원은 있을 때만 — 없으면 행 자체가 없다
@@ -2093,6 +2093,9 @@ test("실행 설정: 저장값이 지금 정책 상한을 넘으면 값 아래 �
   expect(within(procs).getByText("32")).toBeInTheDocument();     // 값은 저장값(실제 값처럼 보이는 「→ 16」을 만들지 않는다)
   // 노드 2 는 어느 상한도 넘지 않아 줄이 없다
   expect((screen.getByText("노드 수").nextElementSibling as HTMLElement).textContent).toBe("2");
+  // sync 는 nsync 로 돌면 Site 쌍 한도까지 걸린다(2026-12-22) -- scan·rm 의 각주에는 없다(위 「미지정」 시험)
+  expect(screen.getByText(
+    /정책 상한과 노드 CPU 상한 안에서 적용되고\(nsync 로 돌면 Site 쌍 한도까지\), 항목별 실제 값은/)).toBeInTheDocument();
 });
 
 test("실행 설정: 정책을 못 읽으면 줄이 없다(모르면 말하지 않는다)", async () => {
@@ -2120,6 +2123,20 @@ test("실행 설정 변경: 늘 참인 폴백 문장 · 정책을 읽으면 칸 
   expect(q.getByText("5 는 정책 상한 4 까지만 적용됩니다")).toBeInTheDocument();
   expect(q.getByRole("button", { name: "저장" })).toBeEnabled();          // 경고는 게이트가 아니다
   expect(policyCalls).toBeGreaterThan(0);
+});
+
+test("실행 설정 변경: sync 는 nsync 의 Site 쌍 한도까지 말한다(2026-12-22) -- scan 에는 붙이지 않는다", async () => {
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json(POLICY_ROWS)));
+  const note = /nsync 로 돌 때 소스·목적지 스토리지의 Site 쌍에 추가 한도가 걸려 있으면 .*\(관리 → 정책 → nsync 에서 확인\)/;
+  const open = async () => {
+    await userEvent.click(await screen.findByRole("button", { name: "실행 설정 변경" }));
+    return within(await screen.findByRole("dialog", { name: "실행 설정 변경" }));
+  };
+  const view = renderExec(scanExec);
+  expect((await open()).queryByText(note)).toBeNull();
+  view.unmount();
+  renderExec({ ...scanExec, operation: "sync", options: {} });
+  expect((await open()).getByText(note)).toHaveClass("break-keep");
 });
 
 test("실행 설정 변경: 정책 조회 실패면 숫자 경고 없이 폴백 문장만", async () => {

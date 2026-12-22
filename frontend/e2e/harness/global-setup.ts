@@ -182,6 +182,7 @@ export default async function globalSetup(): Promise<void> {
       body: JSON.stringify({
         storage_name: STORAGE_NAME, mount_path: storageDir,
         managed_root: storageDir, backend_type: "cephfs",
+        site: "e2e",   // Site(위치)는 등록 필수다(2026-12-22 -- 없으면 422 storage_site_required)
       }),
     }, 201);
 

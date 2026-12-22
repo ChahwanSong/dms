@@ -336,6 +336,8 @@ CACERT=$HOME/dms-dev/testbed/files/tls/ca.crt sh deploy/install.sh --context dms
   backend 값(nfs·gpfs·onefs)은 PV 경로 프리셋 키다(`pv_paths.PRESETS`) — 이 테스트베드의 셋은 실제로는 모두 NFS 다.
 - 데이터 root 는 `/dms_shared` 와 겹치지 않아 등록 가드(422 `storage_overlaps_dms_state`)에 걸리지 않는다.
 - 스토리지 기본 소유는 전부 0:0 이다(사용자 관리 — §1 의 5).
+- Site(위치)는 새로 등록할 때 필수다(2026-12-22, 없으면 422 `storage_site_required`). 위 여섯은 그 전에 등록돼 「미지정」으로 시작했다 — 값은 사용자가
+  포탈 「수정」에서 채운다(§1 의 5 — 실증으로 넣은 값은 되돌린다).
 
 ### 5-2. 정책·허용 쌍
 

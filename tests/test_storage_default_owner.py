@@ -22,7 +22,7 @@ MAX = 4294967294
 
 def _body(name="pvs", **kw):
     return {"storage_name": name, "mount_path": f"/k8s_pv/{name}", "managed_root": f"/k8s_pv/{name}",
-            "backend_type": "nfs", "kind": "pv", **kw}
+            "backend_type": "nfs", "kind": "pv", "site": "DC1", **kw}
 
 
 def _put(client, name="pvs", **kw):
@@ -166,7 +166,7 @@ def test_api_list_normalizes_legacy_null_and_flags_tampered_rows(client, db):
         managed_root TEXT NOT NULL, backend_type TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
         user_enabled INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'Unknown', status_detail TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL, kind TEXT,
-        default_uid BIGINT, default_gid BIGINT)""")
+        default_uid BIGINT, default_gid BIGINT, site TEXT)""")
     for name, uid, gid in (("legacy", None, None), ("bad", -1, 1500), ("big", 0, MAX + 1)):
         db.execute("""INSERT INTO storages (storage_name, mount_path, managed_root, backend_type, created_at,
             updated_at, updated_by, kind, default_uid, default_gid)

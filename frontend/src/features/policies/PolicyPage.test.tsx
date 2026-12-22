@@ -3,14 +3,18 @@ import userEvent from "@testing-library/user-event";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
 import { setupServer } from "msw/node";
 import { http, HttpResponse } from "msw";
+import { MemoryRouter } from "react-router-dom";
 import { beforeAll, afterAll, afterEach, test, expect } from "vitest";
-import { PoliciesList } from "./PoliciesList";
+import { PolicyPage } from "./PolicyPage";
+import { policyToolPath } from "./PolicyTabs";
+import { POLICY_TOOLS, type PolicyTool } from "./policyText";
 
-// 허용 쌍 편집기(SyncPairsPanel, 2026-09-30)가 같은 화면에 있다 -- 이 파일은 도구 정책이 관심사라
-// 빈 목록만 준다(편집기 자체는 SyncPairsPanel.test 가 고정).
+// 도구 정책 화면(2026-12-22 -- 도구 넷이 한 페이지에 있던 PoliciesList.test 를 옮겼다: 값·검증·문구 단언은 그대로 새 자리에서).
+// nsync 화면에는 「Site 쌍별 추가 한도」가 함께 있다 -- 이 파일은 도구 정책이 관심사라 빈 목록만 준다(그 카드는
+// SiteLimitsSection.test, 허용 쌍 편집기는 SyncPairsPanel.test 가 고정).
 const server = setupServer(
   http.get("/api/admin/storages", () => HttpResponse.json([])),
-  http.get("/api/admin/sync-pairs", () => HttpResponse.json([])),
+  http.get("/api/admin/nsync-site-limits", () => HttpResponse.json([])),
 );
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
 
@@ -33,18 +37,36 @@ const POLICIES = [
     enabled: 1, updated_at: "2026-08-05T00:00:00Z", updated_by: "admin" },
 ];
 
-function wrap() {
+function wrap(tool: PolicyTool) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={qc}><PoliciesList /></QueryClientProvider>);
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[policyToolPath(tool)]}><PolicyPage tool={tool} /></MemoryRouter>
+    </QueryClientProvider>,
+  );
 }
 
-test("lists the four tool policies with human-readable timeouts", async () => {
+const sheet = (tool: PolicyTool) => screen.findByRole("article", { name: `${tool} 정책` });
+
+/** dl 한 묶음의 [라벨, 값] -- 값은 dd 의 첫 글자 노드(보조 줄은 따로 단언한다). */
+const terms = (dl: Element) => Array.from(dl.children).map((c) => [c.querySelector("dt")!.textContent,
+                                                                   c.querySelector("dd")!.firstChild!.textContent]);
+/** 병렬 자원 곱셈식 한 줄(「기본값」 또는 「배치 지정 상한」). */
+const equation = (card: HTMLElement, row: "기본값" | "배치 지정 상한") =>
+  terms(within(card).getByRole("group", { name: row }).querySelector("dl")!);
+const total = (card: HTMLElement, row: "기본값" | "배치 지정 상한") => equation(card, row).pop();
+/** 시트의 구획(제목으로 찾는다). */
+const block = (card: HTMLElement, title: string) =>
+  within(card).getByRole("heading", { name: title, level: 3 }).closest("section")!;
+const facts = (card: HTMLElement, title: string) => terms(block(card, title).querySelector("dl")!);
+
+test("타임아웃은 사람 단위가 큰 글자, 초는 보조 줄이다", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)));
-  wrap();
-  expect(await screen.findByText("scan")).toBeInTheDocument();
-  expect(screen.getByText("dsync")).toBeInTheDocument();
-  expect(screen.getAllByText("3600s (1h)").length).toBeGreaterThan(0);
-  expect(screen.getAllByText("259200s (3d)").length).toBeGreaterThan(0);
+  wrap("dsync");
+  const dsync = await sheet("dsync");
+  expect(facts(dsync, "타임아웃")).toEqual([["미리보기", "1시간"], ["실행", "3일"]]);
+  expect(within(dsync).getByText("3,600초")).toBeInTheDocument();
+  expect(within(dsync).getByText("259,200초")).toBeInTheDocument();
 });
 
 test("editing a policy sends the correct PUT body, including null preview timeout when cleared", async () => {
@@ -56,8 +78,8 @@ test("editing a policy sends the correct PUT body, including null preview timeou
       return HttpResponse.json({ ...POLICIES[1], max_nodes: 16, preview_timeout_seconds: null,
                                  override_max_nodes: null, override_max_procs_per_node: null });
     }));
-  wrap();
-  const row = (await screen.findByText("dsync")).closest("article")!;
+  wrap("dsync");
+  const row = await sheet("dsync");
   await userEvent.click(within(row).getByRole("button", { name: "수정" }));
 
   const maxNodes = await screen.findByRole("spinbutton", { name: "최대 노드" });
@@ -83,8 +105,8 @@ test("editing a policy sends the correct PUT body, including null preview timeou
 
 test("숫자 필드를 지우면 빈 칸(0 이 아님) + 인라인 오류 + 저장 비활성", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)));
-  wrap();
-  const row = (await screen.findByText("scan")).closest("article")!;
+  wrap("scan");
+  const row = await sheet("scan");
   await userEvent.click(within(row).getByRole("button", { name: "수정" }));
   const maxNodes = await screen.findByRole("spinbutton", { name: "최대 노드" });
   await userEvent.clear(maxNodes);
@@ -105,8 +127,8 @@ test("0·음수는 서버까지 가기 전에 인라인 오류로 막는다(pyda
   server.use(
     http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)),
     http.put("/api/admin/policies/:tool", () => { calls.push("put"); return HttpResponse.json(POLICIES[0]); }));
-  wrap();
-  const row = (await screen.findByText("scan")).closest("article")!;
+  wrap("scan");
+  const row = await sheet("scan");
   await userEvent.click(within(row).getByRole("button", { name: "수정" }));
   const et = await screen.findByRole("spinbutton", { name: "실행 타임아웃(초)" });
   await userEvent.clear(et);
@@ -123,8 +145,8 @@ test("노드당 프로세스 1024 초과는 인라인 오류로 막는다(서버
   server.use(
     http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)),
     http.put("/api/admin/policies/:tool", () => { calls.push("put"); return HttpResponse.json(POLICIES[0]); }));
-  wrap();
-  const row = (await screen.findByText("scan")).closest("article")!;
+  wrap("scan");
+  const row = await sheet("scan");
   await userEvent.click(within(row).getByRole("button", { name: "수정" }));
   const ppn = await screen.findByRole("spinbutton", { name: "노드당 프로세스" });
   expect(ppn).toHaveAttribute("max", "1024");
@@ -144,8 +166,8 @@ test("shows an inline message when the PUT returns 422 invalid_priority", async 
   server.use(
     http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)),
     http.put("/api/admin/policies/:tool", () => HttpResponse.json({ detail: "invalid_priority" }, { status: 422 })));
-  wrap();
-  const row = (await screen.findByText("scan")).closest("article")!;
+  wrap("scan");
+  const row = await sheet("scan");
   await userEvent.click(within(row).getByRole("button", { name: "수정" }));
   await userEvent.click(screen.getByRole("button", { name: "저장" }));
   expect(await screen.findByText("우선순위 값이 올바르지 않습니다")).toBeInTheDocument();
@@ -153,46 +175,50 @@ test("shows an inline message when the PUT returns 422 invalid_priority", async 
 
 // ---- 2026-09-30 정책 UI 개선: 도구별 카드 + 값의 뜻 ------------------------------------
 
-test("도구별 카드: 용도 설명·병렬도(노드×프로세스=최대)·타임아웃 없음을 사람이 읽게 보인다", async () => {
+test("시트: 용도 설명·병렬도(노드 × 노드당 프로세스 = 최대)·타임아웃 없음을 사람이 읽게 보인다", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)));
-  wrap();
-  const scan = await screen.findByRole("article", { name: "scan 정책" });
-  // 제목은 정책 키(사용자 결정 2026-10-01: 한국어 이름 대신 dsync·nsync 등) -- 도구명이 다른 scan 만 옆에 dscan
-  expect(within(scan).getByText("scan")).toBeInTheDocument();
+  const view = wrap("scan");
+  const scan = await sheet("scan");
+  // 제목은 정책 키(사용자 결정 2026-10-01: 한국어 이름 대신 dsync·nsync 등) -- 도구명이 다른 scan·rm 만 옆에 dscan·drm
+  expect(within(scan).getByRole("heading", { name: "scan", level: 2 })).toBeInTheDocument();
   expect(within(scan).getByText("dscan")).toBeInTheDocument();
   expect(within(scan).queryByText("스캔")).not.toBeInTheDocument();
   expect(within(scan).getByText(/파일 수·용량·데이터 온도/)).toBeInTheDocument();
-  // 노드·노드당 프로세스는 「기본 / 배치 지정 상한」(2026-12-15) -- 상한을 정하지 않은 행(옛 응답의 키 부재 포함)도 생략하지 않는다
-  expect(within(scan).getByText("4 / 4")).toBeInTheDocument();
-  expect(within(scan).getByText("8 / 8")).toBeInTheDocument();
-  expect(within(scan).getByText("기본 최대 32개 프로세스")).toBeInTheDocument();
+  expect(within(scan).getByText("활성")).toBeInTheDocument();
+  // 노드·노드당 프로세스는 「기본값」과 「배치 지정 상한」 두 줄(2026-12-15) -- 상한을 정하지 않은 행(옛 응답의 키 부재 포함)도 생략하지
+  // 않는다
+  expect(equation(scan, "기본값")).toEqual([["노드", "4"], ["노드당 프로세스", "8"], ["최대 프로세스", "32"]]);
+  expect(equation(scan, "배치 지정 상한")).toEqual([["노드", "4"], ["노드당 프로세스", "8"], ["최대 프로세스", "32"]]);
   // 미리보기 타임아웃: scan 은 미리보기가 없어 값이 쓰이지 않는다(2026-11-11 -- 옛 단언 「없음」(null)은 preview 값이 사전 점검
   // 시한으로도 쓰이던 11-04 이전 의미였다). null 의 「없음」은 미리보기가 있는 도구의 것이다.
-  expect(within(scan).getByText("쓰지 않음")).toBeInTheDocument();
+  expect(facts(scan, "타임아웃")).toEqual([["미리보기", "쓰지 않음"], ["실행", "1시간"]]);
   expect(within(scan).getByText("scan 은 미리보기가 없습니다")).toBeInTheDocument();
-  // 노드당 프로세스 = 워커 CPU 요청 코어, 노드 CPU 상한에서 줄어든다(2026-10-16) -- 머리 설명 한 번
-  expect(screen.getByText(/워커는 노드당 프로세스 수만큼 CPU 코어를 요청합니다/)).toBeInTheDocument();
+  // 노드당 프로세스 = 워커 CPU 요청 코어, 노드 CPU 상한에서 줄어든다(2026-10-16) -- 시트의 설명 칸
+  expect(within(scan).getByText(/워커는 노드당 프로세스 수만큼 CPU 코어를 요청합니다/)).toBeInTheDocument();
+  view.unmount();
   // dsync 와 nsync 의 차이가 화면에 있다(같은 노드 공존 vs 노드 간).
-  const nsync = screen.getByRole("article", { name: "nsync 정책" });
+  wrap("nsync");
+  const nsync = await sheet("nsync");
   expect(within(nsync).getByText(/함께 마운트한 노드가 없을 때/)).toBeInTheDocument();
-  // nsync 의 최대 노드는 면당(소스·목적지 각각) -- 합계는 2배(placement.resolve_fanout).
-  expect(within(nsync).getByText("소스·목적지 각각 · 배치 지정 상한을 따로 정하지 않음 — 기본값과 같음")).toBeInTheDocument();
-  expect(within(nsync).getByText("기본 최대 양쪽 합계 16노드 · 128개 프로세스")).toBeInTheDocument();
+  // nsync 의 최대 노드는 면당(소스·목적지 각각) -- 합계는 2배(placement.resolve_fanout). 그 2 가 식에 드러난다.
+  expect(equation(nsync, "기본값")).toEqual(
+    [["노드(면당)", "8"], ["노드당 프로세스", "8"], ["면(소스·목적지)", "2"], ["최대 프로세스", "128"]]);
+  expect(within(nsync).getByText(/^상한을 따로 정하지 않음 — 기본값과 같습니다/)).toBeInTheDocument();
 });
 
-test("비활성 정책은 카드에 거부 결과를 경고한다", async () => {
+test("비활성 정책은 시트에 거부 결과를 경고한다", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(
     [{ ...POLICIES[3], enabled: 0 }])));
-  wrap();
-  const rm = await screen.findByRole("article", { name: "rm 정책" });
+  wrap("rm");
+  const rm = await sheet("rm");
   expect(within(rm).getByText("비활성")).toBeInTheDocument();
   expect(within(rm).getByText(/계획 단계에서 거부됩니다\(policy_disabled\)/)).toBeInTheDocument();
 });
 
 test("수정 다이얼로그는 병렬 자원·스케줄링·타임아웃·상태로 묶이고, 초를 사람 단위로 보조 표기한다", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)));
-  wrap();
-  const card = (await screen.findByText("dsync")).closest("article")!;
+  wrap("dsync");
+  const card = await sheet("dsync");
   await userEvent.click(within(card).getByRole("button", { name: "수정" }));
   for (const g of ["병렬 자원", "스케줄링", "타임아웃", "상태"])
     expect(await screen.findByRole("group", { name: g })).toBeInTheDocument();
@@ -201,34 +227,39 @@ test("수정 다이얼로그는 병렬 자원·스케줄링·타임아웃·상�
   expect(screen.getByText("= 1시간")).toBeInTheDocument();             // 3600s
 });
 
-test("카드는 한 줄에 하나씩, 제목은 정책 키(dsync·nsync 등) -- 한국어 이름 없음(사용자 결정 2026-10-01)", async () => {
+test("한 화면에 도구 하나 · 제목은 정책 키(dsync·nsync 등) -- 한국어 이름 없음(사용자 결정 2026-10-01)", async () => {
+  // 옛 화면은 카드 넷이 세로로 쌓였다(2026-10-01 「한 줄에 하나」). 2026-12-22 부터 도구마다 주소가 따로다.
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)));
-  wrap();
-  const cards = await screen.findAllByRole("article");
-  expect(cards).toHaveLength(4);
-  // 한 열: 카드들의 부모가 격자(2열)가 아니라 세로 스택
-  const list = cards[0].parentElement!;
-  expect(list.className).toContain("space-y-4");
-  expect(list.className).not.toMatch(/grid-cols/);
-  for (const ko of ["동기화", "노드 간 동기화", "삭제", "스캔"])
-    expect(screen.queryByText(ko)).not.toBeInTheDocument();
-  const dsync = screen.getByRole("article", { name: "dsync 정책" });
-  expect(within(dsync).getByText("dsync")).toBeInTheDocument();
-  expect(within(dsync).queryByText(/^도구/)).not.toBeInTheDocument();    // 키 = 도구명이면 덧붙이지 않는다
-  const rm = screen.getByRole("article", { name: "rm 정책" });
-  expect(within(rm).getByText("drm")).toBeInTheDocument();
+  for (const tool of POLICY_TOOLS) {
+    const view = wrap(tool);
+    const card = await sheet(tool);
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("정책");
+    expect(within(card).getByRole("heading", { level: 2 })).toHaveTextContent(tool);
+    for (const ko of ["동기화", "노드 간 동기화", "삭제", "스캔"])
+      expect(screen.queryByText(ko)).not.toBeInTheDocument();
+    // 키 = 도구명이면 덧붙이지 않는다
+    const binary = { dsync: null, nsync: null, scan: "dscan", rm: "drm" }[tool];
+    if (binary === null) expect(within(card).queryByText(/실행 도구/)).not.toBeInTheDocument();
+    else expect(within(card).getByText(binary)).toBeInTheDocument();
+    view.unmount();
+  }
 });
 
 // ---- 2026-11-11 전수조사 수정 -----------------------------------------------------------------------------------------
-test("scan 카드의 미리보기 타임아웃은 값이 있어도 「쓰지 않음」, null 인 dsync 는 「없음」", async () => {
+test("scan 의 미리보기 타임아웃은 값이 있어도 「쓰지 않음」, null 인 dsync 는 「없음」", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json([
     { ...POLICIES[0], preview_timeout_seconds: 43200 }, { ...POLICIES[1], preview_timeout_seconds: null }])));
-  wrap();
-  const scan = await screen.findByRole("article", { name: "scan 정책" });
-  expect(within(scan).getByText("쓰지 않음")).toBeInTheDocument();
-  expect(within(scan).queryByText("43200s (12h)")).toBeNull();
-  const dsync = screen.getByRole("article", { name: "dsync 정책" });
-  expect(within(dsync).getByText("없음")).toBeInTheDocument();
+  const view = wrap("scan");
+  const scan = await sheet("scan");
+  expect(facts(scan, "타임아웃")[0]).toEqual(["미리보기", "쓰지 않음"]);
+  expect(within(scan).queryByText("12시간")).toBeNull();
+  expect(within(scan).queryByText("43,200초")).toBeNull();
+  view.unmount();
+  wrap("dsync");
+  const dsync = await sheet("dsync");
+  expect(facts(dsync, "타임아웃")[0]).toEqual(["미리보기", "없음"]);
+  expect(within(dsync).getByText("제한 시간을 두지 않습니다")).toBeInTheDocument();
 });
 
 test("큐를 비우거나 k8s 이름 규칙 밖이면 인라인 오류 + 저장 비활성, 앞뒤 공백은 지워 보낸다", async () => {
@@ -238,8 +269,8 @@ test("큐를 비우거나 k8s 이름 규칙 밖이면 인라인 오류 + 저장 
     http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)),
     http.put("/api/admin/policies/:tool", async ({ request }) => {
       captured = await request.json() as { queue?: string }; return HttpResponse.json(POLICIES[1]); }));
-  wrap();
-  const card = (await screen.findByText("dsync")).closest("article")!;
+  wrap("dsync");
+  const card = await sheet("dsync");
   await userEvent.click(within(card).getByRole("button", { name: "수정" }));
   const queue = await screen.findByRole("textbox", { name: "큐" });
   await userEvent.clear(queue);
@@ -263,8 +294,8 @@ test("최대 노드·타임아웃은 int4 상한(2147483647)을 넘으면 인라
   server.use(
     http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)),
     http.put("/api/admin/policies/:tool", () => { calls.push("put"); return HttpResponse.json(POLICIES[1]); }));
-  wrap();
-  const card = (await screen.findByText("dsync")).closest("article")!;
+  wrap("dsync");
+  const card = await sheet("dsync");
   await userEvent.click(within(card).getByRole("button", { name: "수정" }));
   for (const [name, label] of [["최대 노드", "최대 노드"], ["실행 타임아웃(초)", "실행 타임아웃"],
                                ["미리보기 타임아웃(초)", "미리보기 타임아웃"]]) {
@@ -281,16 +312,18 @@ test("최대 노드·타임아웃은 int4 상한(2147483647)을 넘으면 인라
   expect(calls).toEqual([]);
 });
 
-test("nsync 의 기본 우선순위는 쓰이지 않는다: 카드는 「dsync 따름」, 수정 창은 칸을 잠그고 이유를, dsync 엔 nsync 에도 적용됨을", async () => {
+test("nsync 의 기본 우선순위는 쓰이지 않는다: 시트는 「dsync 따름」, 수정 창은 칸을 잠그고 이유를, dsync 엔 nsync 에도 적용됨을", async () => {
   // domain.resolve_priority 가 sync 를 늘 dsync 정책에 대응시킨다 -- nsync 행의 default_priority 는 죽은 값이다.
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)));
-  wrap();
-  const nsync = await screen.findByRole("article", { name: "nsync 정책" });
-  expect(within(nsync).getByText("dsync 따름 / high")).toBeInTheDocument();
-  expect(within(nsync).getByText(/기본값은 dsync 정책 값을 씁니다/)).toBeInTheDocument();
-  const dsync = screen.getByRole("article", { name: "dsync 정책" });
-  expect(within(dsync).getByText("mid / high")).toBeInTheDocument();
+  const view = wrap("dsync");
+  const dsync = await sheet("dsync");
+  expect(facts(dsync, "스케줄링")).toEqual([["큐(Volcano)", "dms-data"], ["기본 우선순위", "mid"], ["최대 우선순위", "high"]]);
   expect(within(dsync).getByText(/기본값은 nsync 로 실행되는 sync 에도 적용/)).toBeInTheDocument();
+  view.unmount();
+  wrap("nsync");
+  const nsync = await sheet("nsync");
+  expect(facts(nsync, "스케줄링")).toEqual([["큐(Volcano)", "dms-data"], ["기본 우선순위", "dsync 따름"], ["최대 우선순위", "high"]]);
+  expect(within(nsync).getByText(/기본값은 dsync 정책 값을 씁니다/)).toBeInTheDocument();
   await userEvent.click(within(nsync).getByRole("button", { name: "수정" }));
   const dialog = await screen.findByRole("dialog");
   expect(within(dialog).getByRole("combobox", { name: "기본 우선순위" })).toBeDisabled();
@@ -298,15 +331,14 @@ test("nsync 의 기본 우선순위는 쓰이지 않는다: 카드는 「dsync �
   expect(within(dialog).getByText(/sync 의 기본 우선순위는 dsync 정책 값을 씁니다/)).toBeInTheDocument();
 });
 
-test("지표 여섯 칸(노드·노드당 프로세스·우선순위·큐·타임아웃 둘)은 한 격자 -- 넓으면 한 줄, 좁으면 자연 줄바꿈(2026-10-02)", async () => {
+test("값의 순서: 병렬 자원(기본값 → 배치 지정 상한) → 스케줄링 → 타임아웃, 마지막 수정은 시트 끝", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)));
-  wrap();
-  const dsync = await screen.findByRole("article", { name: "dsync 정책" });
-  const grid = within(dsync).getByLabelText("정책 지표");
-  expect(grid.className).toContain("grid-cols-[repeat(auto-fit,minmax(11rem,1fr))]");
-  const labels = Array.from(grid.children).map((c) => c.firstElementChild?.textContent);
-  expect(labels).toEqual(["노드(기본 / 배치 지정 상한)", "노드당 프로세스(기본 / 배치 지정 상한)", "우선순위(기본 / 최대)", "큐",
-                          "미리보기 타임아웃", "실행 타임아웃"]);
+  wrap("dsync");
+  const dsync = await sheet("dsync");
+  expect(within(dsync).getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual(
+    ["병렬 자원", "스케줄링", "타임아웃", "노드 CPU 상한", "바꾼 값이 적용되는 때"]);
+  expect(within(dsync).getAllByRole("group").map((g) => g.getAttribute("aria-label"))).toEqual(["기본값", "배치 지정 상한"]);
+  expect(dsync.lastElementChild).toHaveTextContent("마지막 수정 2026-08-05 09:00:00 KST · admin");
 });
 
 // ---- 2026-12-15 정책 기본값·배치 지정 상한 분리(사용자 결정 「정책을 기본값·상한 둘로」) ---------------------------------------------
@@ -316,31 +348,109 @@ const WITH_OVERRIDE = [
   { ...POLICIES[2], override_max_nodes: null, override_max_procs_per_node: 32 },
 ];
 
-test("지표: 상한이 있으면 「기본 / 상한」과 낮춰짐 안내, 없으면 「기본값과 같음」 · 배치 지정 시 총 프로세스", async () => {
+test("배치 지정 상한: 정했으면 낮춰짐 안내와 총 프로세스, 안 정했으면 「기본값과 같습니다」를 생략하지 않는다", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json([...WITH_OVERRIDE, POLICIES[3]])));
-  wrap();
-  const dsync = await screen.findByRole("article", { name: "dsync 정책" });
-  expect(within(dsync).getByText("8 / 16")).toBeInTheDocument();
-  expect(within(dsync).getByText("8 / 32")).toBeInTheDocument();
-  expect(within(dsync).getAllByText("배치가 더 크게 지정하면 상한으로 낮춰집니다")).toHaveLength(2);
-  expect(within(dsync).getByText("기본 최대 64개 프로세스 · 배치 지정 시 최대 512개 프로세스")).toBeInTheDocument();
+  let view = wrap("dsync");
+  const dsync = await sheet("dsync");
+  expect(equation(dsync, "기본값")).toEqual([["노드", "8"], ["노드당 프로세스", "8"], ["최대 프로세스", "64"]]);
+  expect(equation(dsync, "배치 지정 상한")).toEqual([["노드", "16"], ["노드당 프로세스", "32"], ["최대 프로세스", "512"]]);
+  const cap = within(dsync).getByRole("group", { name: "배치 지정 상한" });
+  expect(cap).toHaveTextContent("배치가 더 크게 지정하면 이 상한으로 낮춰집니다.");
+  expect(cap).not.toHaveTextContent("따로 정하지 않음");
+  view.unmount();
   // nsync: 노드 상한 null(= 기본값과 같음)·프로세스만 32 -- 면당·양쪽 합계
-  const nsync = screen.getByRole("article", { name: "nsync 정책" });
-  expect(within(nsync).getByText("8 / 8")).toBeInTheDocument();
-  expect(within(nsync).getByText("8 / 32")).toBeInTheDocument();
-  expect(within(nsync).getByText("소스·목적지 각각 · 배치 지정 상한을 따로 정하지 않음 — 기본값과 같음")).toBeInTheDocument();
-  expect(within(nsync).getByText("기본 최대 양쪽 합계 16노드 · 128개 프로세스 · 배치 지정 시 최대 양쪽 합계 16노드 · 512개 프로세스"))
-    .toBeInTheDocument();
-  // rm(키 부재 = 옛 응답): 기본값과 같음으로 읽고 생략하지 않는다(이번 사고의 침묵)
-  const rm = screen.getByRole("article", { name: "rm 정책" });
-  expect(within(rm).getByText("4 / 4")).toBeInTheDocument();
-  expect(within(rm).getAllByText("배치 지정 상한을 따로 정하지 않음 — 기본값과 같음")).toHaveLength(2);   // 노드·프로세스 둘
-  // 머리 문장: 적용 시점(진행 중 배치의 아직 시작하지 않은 항목 포함)
-  expect(screen.getByText(/진행 중인 배치의 아직 시작하지 않은 항목\s*포함/)).toBeInTheDocument();
+  view = wrap("nsync");
+  const nsync = await sheet("nsync");
+  expect(total(nsync, "기본값")).toEqual(["최대 프로세스", "128"]);
+  expect(equation(nsync, "배치 지정 상한")).toEqual(
+    [["노드(면당)", "8"], ["노드당 프로세스", "32"], ["면(소스·목적지)", "2"], ["최대 프로세스", "512"]]);
+  expect(within(nsync).getByRole("group", { name: "배치 지정 상한" })).toHaveTextContent(
+    "이 상한으로 낮춰집니다. 노드는 상한을 따로 정하지 않음 — 기본값과 같습니다.");
+  view.unmount();
+  // rm(키 부재 = 옛 응답): 기본값과 같음으로 읽고 생략하지 않는다(2026-12-15 사고의 침묵)
+  wrap("rm");
+  const rm = await sheet("rm");
+  expect(equation(rm, "배치 지정 상한")).toEqual([["노드", "4"], ["노드당 프로세스", "8"], ["최대 프로세스", "32"]]);
+  expect(within(rm).getByRole("group", { name: "배치 지정 상한" })).toHaveTextContent(
+    "상한을 따로 정하지 않음 — 기본값과 같습니다. 배치가 더 크게 지정해도 기본값까지입니다.");
+  // 적용 시점(진행 중 배치의 아직 시작하지 않은 항목 포함)
+  expect(within(rm).getByText(/진행 중인 배치의 아직 시작하지 않은 항목도 포함하고, 이미 계획된 항목은 그대로입니다/)).toBeInTheDocument();
 });
 
-async function openPolicy(tool: string) {
-  const card = await screen.findByRole("article", { name: `${tool} 정책` });
+test("변조된 배치 지정 상한은 지어내지 않고 「?」와 거부 경고로 보인다(null ≠ 0)", async () => {
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json([
+    { ...POLICIES[1], override_max_nodes: 16, override_max_procs_per_node: 0 }])));
+  wrap("dsync");
+  const dsync = await sheet("dsync");
+  expect(equation(dsync, "배치 지정 상한")).toEqual([["노드", "16"], ["노드당 프로세스", "?"], ["최대 프로세스", "?"]]);
+  expect(within(dsync).getByText("배치 지정 상한 값이 올바르지 않습니다(노드당 프로세스) — 지정한 배치는 계획 때 거부됩니다")).toBeInTheDocument();
+  expect(total(dsync, "기본값")).toEqual(["최대 프로세스", "64"]);      // 기본값 줄은 그대로다
+});
+
+test("정책을 못 읽으면 사유를, 그 도구의 행이 없으면 거부된다는 사실을 말한다", async () => {
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json({ detail: "boom" }, { status: 500 })));
+  const view = wrap("scan");
+  expect(await screen.findByRole("alert")).toHaveTextContent(/^정책을 불러오지 못했습니다: /);
+  expect(screen.queryByRole("article")).toBeNull();
+  view.unmount();
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json([POLICIES[0]])));
+  wrap("rm");
+  expect(await screen.findByText(/^rm 정책이 없습니다 — .*\(missing_policy\)/)).toBeInTheDocument();
+});
+
+test("nsync: Site 쌍 표의 「실제 적용」도 읽기 실패와 행 없음을 갈라 말한다 -- 바로 위 카드와 같은 사실", async () => {
+  server.use(
+    http.get("/api/admin/storages", () => HttpResponse.json([{ storage_name: "a", site: "본사", mount_path: "/a", managed_root: "/a",
+      backend_type: "nfs", enabled: 1, user_enabled: 1, status: "Ready", status_detail: null }])),
+    http.get("/api/admin/nsync-site-limits", () => HttpResponse.json([
+      { source_site: "본사", destination_site: "본사", max_nodes: 2, procs_per_node: null }])),
+    http.get("/api/admin/policies", () => HttpResponse.json([POLICIES[1]])));
+  const view = wrap("nsync");
+  expect(await screen.findByText("nsync 정책이 없어 견줄 수 없음")).toBeInTheDocument();
+  expect(screen.getByText(/^nsync 정책이 없습니다 — /)).toBeInTheDocument();
+  view.unmount();
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json({ detail: "boom" }, { status: 500 })));
+  wrap("nsync");
+  expect(await screen.findByText("정책을 읽지 못해 견줄 수 없음")).toBeInTheDocument();
+  expect(screen.queryByText(/정책이 없어 견줄 수 없음/)).toBeNull();
+});
+
+test("병렬 자원 숫자는 좁은 폭에서도 아래 값(text-lg)보다 작아지지 않는다 -- 합계 1,024 까지는 더 크다", async () => {
+  // 375 에서 합계가 다섯 글자면 모두 text-base(16px)로 줄어 스케줄링·타임아웃 값(18px)보다 작았다(2026-12-22 리뷰)
+  const figures = (card: HTMLElement) => Array.from(card.querySelectorAll("[role=group] dd"));
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json([
+    { ...POLICIES[2], override_max_nodes: 16, override_max_procs_per_node: 32 }])));
+  const view = wrap("nsync");
+  const nsync = await sheet("nsync");
+  expect(total(nsync, "배치 지정 상한")).toEqual(["최대 프로세스", "1,024"]);
+  for (const dd of figures(nsync)) expect(dd).toHaveClass("text-xl");                  // 두 식의 모든 숫자가 같은 크기
+  view.unmount();
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json([
+    { ...POLICIES[2], override_max_nodes: 64, override_max_procs_per_node: 1024 }])));
+  wrap("nsync");
+  const big = await sheet("nsync");
+  expect(total(big, "배치 지정 상한")).toEqual(["최대 프로세스", "131,072"]);
+  for (const dd of figures(big)) expect(dd).toHaveClass("text-lg");
+});
+
+test("받아 둔 정책은 재조회가 실패해도 남고 경고만 얹는다", async () => {
+  let fail = false;
+  server.use(
+    http.get("/api/admin/policies", () => fail ? HttpResponse.json({ detail: "boom" }, { status: 500 })
+      : HttpResponse.json(POLICIES)),
+    http.put("/api/admin/policies/:tool", () => {
+      fail = true;
+      return HttpResponse.json({ ...POLICIES[0], override_max_nodes: null, override_max_procs_per_node: null });
+    }));
+  wrap("scan");
+  await openPolicy("scan");
+  await userEvent.click(screen.getByRole("button", { name: "저장" }));
+  expect(await screen.findByText(/^최신 정책을 다시 읽지 못했습니다\(표시는 직전 값\)/)).toBeInTheDocument();
+  expect(total(await sheet("scan"), "기본값")).toEqual(["최대 프로세스", "32"]);
+});
+
+async function openPolicy(tool: PolicyTool) {
+  const card = await sheet(tool);
   await userEvent.click(within(card).getByRole("button", { name: "수정" }));
   return screen.findByRole("dialog");
 }
@@ -348,7 +458,7 @@ const openDsync = () => openPolicy("dsync");
 
 test("수정 창: 병렬 자원이 기본값·배치 지정 상한 두 묶음 · 상한 칸은 저장값(없으면 빈칸)에서 시작 · 적용 시점 문장", async () => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)));
-  wrap();
+  wrap("dsync");
   const dlg = await openDsync();
   expect(within(dlg).getByText("기본값 — 단건 작업과 노드·프로세스를 비운 배치")).toBeInTheDocument();
   expect(within(dlg).getByText("배치 지정 상한 — 배치가 노드·프로세스를 지정할 때")).toBeInTheDocument();
@@ -361,6 +471,14 @@ test("수정 창: 병렬 자원이 기본값·배치 지정 상한 두 묶음 ·
   expect(within(dlg).queryByText(/줄 수 있습니다/)).toBeNull();
   expect(within(dlg).getByText(/이미 계획된 항목\(미리보기 확인 대기 포함\)은 그대로입니다/)).toBeInTheDocument();
   expect(within(dlg).getByText("최대 64개 프로세스로 실행됩니다 · 배치 지정 시 최대 512개")).toBeInTheDocument();
+  expect(within(dlg).queryByText(/Site 쌍/)).toBeNull();                     // dsync 에는 걸리지 않는 한도다
+});
+
+test("수정 창(nsync): 배치 지정 상한보다 우선하는 Site 쌍별 추가 한도를 말한다", async () => {
+  server.use(http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)));
+  wrap("nsync");
+  const dlg = await openPolicy("nsync");
+  expect(within(dlg).getByText(/Site 쌍에 추가 한도가 있으면 기본값도 지정한 값도 그 한도까지 줄어듭니다\(배치 지정 상한보다 우선\)/)).toBeInTheDocument();
 });
 
 // 접근 이름 = 「배치 지정 상한: 」 + 보이는 라벨(2026-12-15 dms-ssc 이식 검토 -- WCAG 2.5.3 Label in Name). 예전 「…: 최대 노드」는
@@ -370,7 +488,7 @@ test.each([
   ["nsync", "노드(면당)", null],
 ] as const)("수정 창(%s): 배치 지정 상한 노드 칸의 접근 이름은 보이는 라벨 「%s」를 담는다 · 「최대」 없음", async (tool, label, value) => {
   server.use(http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)));
-  wrap();
+  wrap(tool);
   const dlg = await openPolicy(tool);
   const field = within(dlg).getByRole("spinbutton", { name: `배치 지정 상한: ${label}` });
   expect(field).toHaveValue(value);
@@ -388,7 +506,7 @@ test("수정 창: 상한을 지우고 저장하면 body 에 null 이 명시로 �
       bodies.push(b);
       return HttpResponse.json({ ...WITH_OVERRIDE[0], ...b, enabled: 1 });
     }));
-  wrap();
+  wrap("dsync");
   let dlg = await openDsync();
   await userEvent.clear(within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드" }));
   const procs = within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" });
@@ -414,7 +532,7 @@ test("수정 창: 상한이 기본값보다 작거나 위생 상한을 넘으면
   server.use(
     http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)),
     http.put("/api/admin/policies/:tool", () => { calls.push("put"); return HttpResponse.json(WITH_OVERRIDE[0]); }));
-  wrap();
+  wrap("dsync");
   const dlg = await openDsync();
   const procs = within(dlg).getByRole("spinbutton", { name: "배치 지정 상한: 노드당 프로세스" });
   await userEvent.clear(procs);
@@ -451,7 +569,7 @@ test.each([
   server.use(
     http.get("/api/admin/policies", () => HttpResponse.json(POLICIES)),
     http.put("/api/admin/policies/:tool", () => HttpResponse.json(reply())));
-  wrap();
+  wrap("dsync");
   const dlg = await openDsync();
   const field = within(dlg).getByRole("spinbutton", { name });
   await userEvent.type(field, typed);
@@ -467,7 +585,7 @@ test("서버 422 policy_override_below_default 는 한국어 문장으로(REASON
     http.get("/api/admin/policies", () => HttpResponse.json(WITH_OVERRIDE)),
     http.put("/api/admin/policies/:tool", () =>
       HttpResponse.json({ detail: "policy_override_below_default" }, { status: 422 })));
-  wrap();
+  wrap("dsync");
   const dlg = await openDsync();
   await userEvent.click(within(dlg).getByRole("button", { name: "저장" }));
   expect(await within(dlg).findByText("배치 지정 상한은 기본값보다 작을 수 없습니다 — 비우면 기본값과 같습니다"))

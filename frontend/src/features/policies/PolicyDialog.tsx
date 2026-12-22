@@ -5,6 +5,7 @@ import { ApiError } from "../../lib/api";
 import { useUpsertPolicy } from "./usePolicies";
 import type { Policy } from "../../lib/types";
 import { NODE_LIMIT_HI, PROCS_LIMIT_HI } from "../../lib/fanoutLimits";
+import { secondsText } from "./policyText";
 const field = "mt-1 w-full rounded-lg border border-line px-3 py-2";
 
 /** 노드당 프로세스 상한 — 서버 PolicyBody(le=execution_manifests.MAX_PROCESSES_PER_WORKER)의 미러(2026-10-16 리뷰). 워커
@@ -65,19 +66,18 @@ function overrideValue(raw: string, def: string): number | null {
 export function secondsHint(raw: string): string | null {
   const n = Number(raw.trim());
   if (raw.trim() === "" || !Number.isInteger(n) || n < 1) return null;
-  const d = Math.floor(n / 86400), h = Math.floor((n % 86400) / 3600), m = Math.floor((n % 3600) / 60);
-  const parts = [d ? `${d}일` : "", h ? `${h}시간` : "", m ? `${m}분` : "", n % 60 ? `${n % 60}초` : ""];
-  return `= ${parts.filter(Boolean).join(" ")}`;
+  return `= ${secondsText(n)}`;
 }
 
 // 병렬 자원 설명(2026-12-15). 「줄 수 있습니다」는 「주다」로도 읽혀 「줄어들 수 있습니다」로 쓴다(NODE_CPU_CAP_NOTE 의 「줄어듭니다」와
 // 같은 동사). 상한을 모르는 노드에서 기본값보다 늘리지 않는 이유: 큰 gang 이 담기지 못하는 노드에 놓이면 Volcano 에서 영원히
 // Pending 이다(placement.resolve_fanout 의 CPU 상한 모름 규칙). 큐 용량 문장: 배치 지정 상한만큼 gang 이 커지는데 Volcano 큐 한도는
 // DMS 가 보지 않는다(운영자 몫). nsync 는 노드 한도가 면당이고 gang 하나가 양면을 다 쥐므로 2배다(재검토 지적 -- 「노드 × 프로세스」만
-// 적으면 그 값에 맞춘 capability 큐에서 nsync gang 이 영원히 enqueue 되지 않는다).
+// 적으면 그 값에 맞춘 capability 큐에서 nsync gang 이 영원히 enqueue 되지 않는다). Site 쌍 한도(2026-12-22)는 nsync 에만 걸린다.
 const fanoutHelp = (nsync: boolean) => "단건 작업과 노드·프로세스를 비운 배치는 기본값을 씁니다. 배치가 지정한 값은 배치 지정 상한까지만 "
   + "적용되고, 노드당 프로세스는 그 뒤 노드 CPU 상한으로 더 줄어들 수 있습니다(상한을 모르는 노드에서는 기본값보다 늘리지 않습니다). "
-  + (nsync ? "배치 지정 상한 노드 × 2(소스·목적지) × 프로세스만큼의 코어를 이 정책의 큐가 받을 수 있어야 합니다."
+  + (nsync ? "소스·목적지의 Site 쌍에 추가 한도가 있으면 기본값도 지정한 값도 그 한도까지 줄어듭니다(배치 지정 상한보다 우선). "
+             + "배치 지정 상한 노드 × 2(소스·목적지) × 프로세스만큼의 코어를 이 정책의 큐가 받을 수 있어야 합니다."
            : "배치 지정 상한 노드 × 프로세스만큼의 코어를 이 정책의 큐가 받을 수 있어야 합니다.");
 // 적용 시점(2026-12-15): 오케스트레이터는 아직 시작하지 않은 항목의 자식을 슬롯이 날 때 만들고(그때 계획) 미리보기 확인 대기 항목은
 // 실행 때도 미리보기 계획(worker_pool)을 그대로 쓴다 -- 「다시 실행해야 한다」고만 하면 앞쪽을 틀리게 말하고 뒤쪽 예외를 빠뜨린다.

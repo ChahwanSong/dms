@@ -18,7 +18,7 @@ ADMIN = {"Authorization": "Bearer tok-shared"}
 
 def _storage(client, name, **extra):
     body = {"storage_name": name, "mount_path": f"/mnt/{name}", "managed_root": f"/mnt/{name}/dms",
-            "backend_type": "cephfs", **extra}
+            "backend_type": "cephfs", "site": "DC1", **extra}
     assert client.post("/api/admin/storages", json=body, headers=ADMIN).status_code == 201
 
 

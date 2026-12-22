@@ -55,7 +55,7 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
   auth=token)으로 계정을 다시 만들거나 릴리스로 옛 이미지에 롤백하면 특권 게이트가 통째로 무효가 된다 — 계정 변경(관리자 비밀번호
   재설정·인증 잠금 해제 포함, 2026-11-03)은 `accounts_session_required`, 빌드·릴리스·컨트롤 상태·레지스트리 삭제·artifact base 변경·작업(요청) 삭제·배치 기록 삭제(2026-10-26)·배치 스케줄 삭제(2026-11-16)·
   k8s 연동 변경(호출 노드·주기, 클러스터 등록·주소·토큰·TLS·삭제, StorageClass 매핑 — 2026-10-25, `routes_k8s`)·노드 기록 삭제(
-  `DELETE /api/admin/nodes/{name}` — 2026-11-25, `node_forget`)은
+  `DELETE /api/admin/nodes/{name}` — 2026-11-25, `node_forget`)·nsync Site 쌍 한도 저장·삭제(2026-12-22, `routes_nsync_site_limits`)은
   `auth.require_session_admin`(`admin_session_required`). 그런 새 변경 라우트를 만들면 `require_admin` 이 아니라
   이 의존성을 쓴다. 특권 목록(env `DMS_PRIVILEGED_REQUESTERS` ∪ 계정 화면 부여, 2026-10-12 — 자격 판정은 `privileged.privileged_names`,
   계정 보호는 `privileged.protected_names`(비활성 부여 계정 포함)를 거친다) 이름 계정은 특권 세션 관리자만
@@ -212,9 +212,9 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 
 ## 테스트·검증
 
-- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~11분, 7202+ passed · 31 skipped — 2026-12-13 배치 일시중단·같은 태그 재배포(d63) 기준)
-- 프론트: `cd frontend && npx vitest run` (2587+ passed, 143 파일 — 2026-12-13 d63 기준) · `npx tsc -b`
-- e2e(실 브라우저): `cd frontend && npm run test:e2e` (48 passed, 21 spec — 빌드 포함, 2026-12-12 d61 기준 — SQLite 하네스 흔들림은 BACKLOG) — **CI 없음, 수기 게이트**(이미지 빌드 전 게이트는
+- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~11분, 7472+ passed · 32 skipped — 2026-12-22 스토리지 Site·nsync Site 쌍 한도(d68) 기준)
+- 프론트: `cd frontend && npx vitest run` (2847+ passed, 154 파일 — 2026-12-22 d68 기준) · `npx tsc -b`
+- e2e(실 브라우저): `cd frontend && npm run test:e2e` (57 passed, 24 spec — 빌드 포함, 2026-12-22 d68 기준 — SQLite 하네스 흔들림은 BACKLOG) — **CI 없음, 수기 게이트**(이미지 빌드 전 게이트는
   `deploy/README.md` §8 「이미지 빌드 전 게이트」)
 - 배포 문서·스크립트 계약: 절 번호·출력 문구를 바꾸면 `tests/test_ingress_contract.py`·`test_install_stages.py`·`test_addons_render.py` 등이
   본다 — 번호를 옮기면 가리키는 곳(설치기 출력·주석·다른 문서)을 같은 커밋에서 고치고 `deploy/README.md` 부록 Z 에 대응을 남긴다.

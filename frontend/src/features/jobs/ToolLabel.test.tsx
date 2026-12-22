@@ -27,3 +27,14 @@ test("줄어든 단계가 없으면 머리 한 줄뿐 · 계획 전(도구 없�
   rerender(<ToolLabel job={{ ...job(null), tool: null } as unknown as DataJob} />);
   expect(container.textContent).toBe("");
 });
+
+test("nsync Site 쌍 한도 단계(2026-12-22)도 같은 줄에 -- 띄어쓰기 없는 긴 Site 이름은 칸 안에서 접힌다", () => {
+  const src = "a".repeat(64);
+  render(<ToolLabel job={job({ source_count: 2, destination_count: 2, node_count: 4, procs_per_node: 4,
+    procs_per_node_requested: 4, fanout_limits: { policy: "nsync", nodes: { asked: null, limit: 8, kind: "default", per_side: true },
+                                                  procs_per_node: { asked: 32, limit: 16, kind: "batch" },
+                                                  site_pair: { source_site: src, destination_site: "DC2", max_nodes: 2, procs_per_node: 4 } } })} />);
+  for (const text of [`노드(소스·목적지 각각): 정책 기본값 8 → Site 쌍 한도 2(${src}→DC2)`,
+                      `프로세스: 지정 32 → 정책 상한 16 → Site 쌍 한도 4(${src}→DC2)`])
+    expect(screen.getByText(text)).toHaveClass("block", "break-keep", "[overflow-wrap:anywhere]");
+});

@@ -12,7 +12,7 @@ const server = setupServer(
 );
 beforeAll(() => server.listen()); afterEach(() => server.resetHandlers()); afterAll(() => server.close());
 const S = { storage_name:"cephfs", mount_path:"/cephfs", managed_root:"/cephfs/dms",
-  backend_type:"ceph", enabled:1, status:"Healthy", status_detail:null };
+  backend_type:"ceph", enabled:1, status:"Healthy", status_detail:null, site:"본사" };
 function wrap() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(<QueryClientProvider client={qc}><StoragesList /></QueryClientProvider>);
@@ -235,4 +235,75 @@ test("PV·둘 다 행은 종류 배지 아래 「기본 소유 uid:gid」(0:0 �
   await userEvent.selectOptions(screen.getByLabelText("k8s-pv-nfs 사용 범위"), "관리자 전용");
   await waitFor(() => expect(bodies).toEqual([{ mount_path: S.mount_path, managed_root: S.managed_root,
     backend_type: S.backend_type, enabled: true, user_enabled: false, kind: "pv" }]));
+});
+
+
+// ---- Site(위치) 열(2026-12-22) ---------------------------------------------------------------------------------------
+test("Site 열은 이름 다음이고, null·빈칸은 주의색 「미지정」 — 몇 개인지와 채우는 법을 표 위에서 말한다", async () => {
+  server.use(http.get("/api/admin/storages", () => HttpResponse.json([
+    S, { ...S, storage_name: "old-null", site: null }, { ...S, storage_name: "old-blank", site: " " },
+    { ...S, storage_name: "dr", site: "DC2" }])));
+  wrap();
+  const heads = (await screen.findAllByRole("columnheader")).map((h) => h.textContent);
+  expect(heads.indexOf("Site")).toBe(heads.indexOf("이름") + 1);
+  const siteCell = (name: string) => screen.getByText(name).closest("tr")!.querySelectorAll("td")[heads.indexOf("Site")] as HTMLElement;
+  expect(siteCell("cephfs")).toHaveTextContent(/^본사$/);
+  expect(siteCell("dr")).toHaveTextContent(/^DC2$/);
+  for (const name of ["old-null", "old-blank"])
+    expect(within(siteCell(name)).getByText("미지정").className).toContain("text-attn");
+  const note = screen.getByRole("note", { name: "Site 미지정 안내" });
+  expect(note).toHaveTextContent("Site 미지정 2개");
+  expect(note).toHaveTextContent(/「수정」에서 Site\(위치\)를 채우세요/);
+  expect(note).toHaveTextContent(/Site 쌍별 추가 한도가 걸리지 않습니다/);
+});
+
+test("모두 Site 가 있으면 미지정 안내가 없다 · 빈 목록·조회 실패에도 없다(없는 것을 미지정이라 하지 않는다)", async () => {
+  server.use(http.get("/api/admin/storages", () => HttpResponse.json([S])));
+  const first = wrap();
+  await screen.findByText("cephfs");
+  expect(screen.queryByRole("note", { name: "Site 미지정 안내" })).toBeNull();
+  expect(screen.queryByText("미지정")).toBeNull();
+  first.unmount();
+  server.use(http.get("/api/admin/storages", () => HttpResponse.json([])));
+  wrap();
+  await screen.findByText(/등록된 스토리지가 없습니다/);
+  expect(screen.queryByRole("note", { name: "Site 미지정 안내" })).toBeNull();
+});
+
+test("범위만 바꾸는 PUT 은 site 를 싣지 않는다(생략 = 저장값 유지 — 미지정 행도 범위를 바꿀 수 있다)", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  server.use(
+    http.get("/api/admin/storages", () => HttpResponse.json([S, { ...S, storage_name: "old", site: null }])),
+    http.put("/api/admin/storages/:name", async ({ request }) => {
+      bodies.push(await request.json() as Record<string, unknown>); return HttpResponse.json(S); }));
+  wrap();
+  await userEvent.selectOptions(await screen.findByLabelText("cephfs 사용 범위"), "관리자 전용");
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  await waitFor(() => expect(screen.getByLabelText("old 사용 범위")).toBeEnabled());
+  await userEvent.selectOptions(screen.getByLabelText("old 사용 범위"), "관리자 전용");
+  await waitFor(() => expect(bodies).toHaveLength(2));
+  for (const b of bodies) expect(b).not.toHaveProperty("site");
+});
+
+test("등록·수정 창은 목록의 Site 를 고르게 한다(수정은 자기 것을 뺀 나머지)", async () => {
+  server.use(http.get("/api/admin/storages", () => HttpResponse.json([
+    S, { ...S, storage_name: "dr", site: "DC2" }, { ...S, storage_name: "old", site: null }])));
+  wrap();
+  await screen.findByText("cephfs");
+  await userEvent.click(screen.getByRole("button", { name: "스토리지 등록" }));
+  const names = () => within(screen.getByRole("group", { name: "등록된 Site" })).getAllByRole("button").map((b) => b.textContent);
+  expect(names()).toEqual(["본사", "DC2"]);
+  await userEvent.click(screen.getByRole("button", { name: "취소" }));
+  await userEvent.click(within(screen.getByText("dr").closest("tr")!).getByRole("button", { name: "수정" }));
+  expect(names()).toEqual(["본사"]);
+});
+
+test("경로 칸은 「/」 뒤에서 접히고(<wbr>) 글자는 그대로다(찾기·복사)", async () => {
+  server.use(http.get("/api/admin/storages", () => HttpResponse.json([
+    { ...S, mount_path: "/mgmt_storage/fb01", managed_root: "/mgmt_storage/fb01/managed" }])));
+  wrap();
+  const cell = await screen.findByText("/mgmt_storage/fb01/managed");
+  expect(cell).toHaveTextContent(/^\/mgmt_storage\/fb01\/managed$/);
+  expect(cell.querySelectorAll("wbr")).toHaveLength(3);
+  expect(screen.getByText("/mgmt_storage/fb01")).toBeInTheDocument();
 });

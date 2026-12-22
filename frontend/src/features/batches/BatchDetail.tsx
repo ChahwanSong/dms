@@ -263,10 +263,11 @@ function BatchSettings({ b }: { b: BatchHeader }) {
       </dl>
       {/* 2026-10-02 부터 종단 배치는 실행 설정을 바꿀 수 있어(실행 설정 변경) 이 값이 이미 끝난 항목이 실제로 돈 값과
           다를 수 있다(적대적 리뷰) — 항목별 실제 값은 자식 잡의 worker_pool 에 남는다. 언제나 참인 문장으로 말한다. 2026-12-15:
-          노드·프로세스는 계획 때 정책 상한·노드 CPU 상한 안에서 적용된다는 것까지(지정한 값이 그대로 쓰인다고 읽히지 않게). */}
+          노드·프로세스는 계획 때 정책 상한·노드 CPU 상한 안에서 적용된다는 것까지(지정한 값이 그대로 쓰인다고 읽히지 않게). nsync 의 Site 쌍 한도
+          (2026-12-22)는 sync 에서만 말한다. */}
       <p className="mt-1 text-xs text-muted break-keep">
-        다음 재실행에 쓰이는 값입니다 — 노드·프로세스는 계획 때 정책 상한과 노드 CPU 상한 안에서 적용되고, 항목별 실제 값은 각
-        항목의 실행 도구 줄에 남습니다.
+        다음 재실행에 쓰이는 값입니다 — 노드·프로세스는 계획 때 정책 상한과 노드 CPU 상한 안에서
+        적용되고{b.operation === "sync" ? "(nsync 로 돌면 Site 쌍 한도까지)" : ""}, 항목별 실제 값은 각 항목의 실행 도구 줄에 남습니다.
       </p>
     </details>
   );
@@ -292,7 +293,7 @@ function ItemTool({ requestId }: { requestId: string | null }) {
     <dt className="text-muted">도구</dt>
     <dd className="min-w-0">
       {text}
-      {notes.map((n) => <span key={n} className="block text-xs text-ink/70 break-keep">{n}</span>)}
+      {notes.map((n) => <span key={n} className="block text-xs text-ink/70 break-keep [overflow-wrap:anywhere]">{n}</span>)}
     </dd>
   </>);
 }

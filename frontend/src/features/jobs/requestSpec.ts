@@ -389,10 +389,15 @@ export function deriveRequestSpec(req: RequestDetail, jobs: DataJob[] | null, ro
   const perSide = op === "sync"
     && (toolName === "nsync" || int(wp?.source_count) !== null || int(wp?.destination_count) !== null);
   const ncNote = perSide ? "(소스·목적지 각각)" : op === "sync" && toolName === null ? "(nsync 로 돌면 소스·목적지 각각)" : "";
-  // 노드 CPU 상한은 노드당 프로세스에만 걸린다 -- 노드만 지정했으면 말하지 않는다.
+  // 노드 CPU 상한은 노드당 프로세스에만 걸린다 -- 노드만 지정했으면 말하지 않는다. Site 쌍 한도(2026-12-22)는 nsync 에만, 그 쌍에 행이
+  // 있을 때만 걸린다: 계획된 작업은 스냅숏(fanout_limits.site_pair)이 답이고, 도구를 모르면 조건문으로 말한다.
+  const pair = perSide ? obj(obj(wp?.fanout_limits)?.site_pair) : null;
+  const sitePair = (nc !== null && posInt(pair?.max_nodes) !== null) || (ppn !== null && posInt(pair?.procs_per_node) !== null);
+  const limits = ["정책 상한", sitePair ? "Site 쌍 한도" : null, ppn !== null ? "노드 CPU 상한" : null].filter((x) => x !== null).join("·");
+  const pairNote = op === "sync" && !perSide && toolName === null ? "(nsync 로 돌면 Site 쌍 한도까지)" : "";
   const nodeRequest = nc === null && ppn === null ? null
     : `${[nc !== null ? `노드 ${nc}${ncNote}` : null, ppn !== null ? `노드당 프로세스 ${ppn}` : null]
-      .filter((x) => x !== null).join(" · ")} — ${ppn !== null ? "정책 상한·노드 CPU 상한" : "정책 상한"} 안에서 적용`;
+      .filter((x) => x !== null).join(" · ")} — ${limits} 안에서 적용${pairNote}`;
 
   // 보조 그룹 행은 없다(2026-10-26 LDAP 정리 -- 이 라인은 LDAP 보조 그룹을 싣지 않는다; 옛 스냅숏의 supplementary 키는 읽지 않는다).
 

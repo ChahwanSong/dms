@@ -777,7 +777,7 @@ CHANGELOG 「정책 기본값·배치 지정 상한 분리 + 줄어든 단계 �
   올리기를 막는 동작 변경이라 사용자 결정 필요(에이전트는 정책 경로를 부르지 않는다).
 - 🔧 **배치 자식 이벤트 양** — `fanout_clamped_to_policy` 는 계획마다 1건이라 같은 지정으로 잘리는 배치는 자식 수만큼 같은 info 이벤트가 쌓인다(5만 항목 배치면 5만 건 —
   30일 보존, 요청 삭제가 함께 지워 고아는 없다). 같은 사실이 자식마다 worker_pool `fanout_limits` 에 이미 있다. 처방 후보: 배치 자식은 배치·회차당 한 번만, 또는 배치
-  상세에 묶어 보이고 이벤트는 생략.
+  상세에 묶어 보이고 이벤트는 생략. 2026-12-22 의 `fanout_clamped_to_site_pair` 도 같은 성질이고 더 자주 남는다 — 노드·프로세스를 비운 배치와 단건도 정책 기본값이 줄면 남긴다.
 - 💡 **dms-ssc 이식** — 사용자 증상(sr5_500)은 프로덕션 dms-ssc 에서 났고 그쪽 `placement.resolve_fanout` 도 같은 min 이라 이 라인 출하만으로는 풀리지 않는다.
   이식은 dms-ssc 세션 몫 — 이 라인 실증 뒤 프롬프트를 쓴다(관례 `~/dms-dev/handoff/<토픽>-ssc/PROMPT.md`). 서버·포탈·공용 사례 모두 공용 파일이 아니라 손 이식 대상이다.
   d66 의 ②(집합 동점 규칙)를 옮길 때 nsync 는 d66 CHANGELOG 「dms-ssc 에 넘길 것」의 겹침 가드가 아니라 그 뒤의 조합 비교(`placement._pick_nsync`·`_fit_chosen`
@@ -816,6 +816,19 @@ dms-ssc 가 d65 를 이식하며(607a32f2, ssc d214) 「dms-k8s 도 같다」고
 - ~~🔧 **ssc 가 더한 시험이 k8s 에 없다**(PG 두 연결 경합·행 없는 올리기 게이트·strict 경계·지정 == 한도면 이벤트 없음·계획 뒤 이벤트 차례·포탈 옛 서버 null 키)~~ —
   **해소**(2026-12-15, d66 — CHANGELOG 「정책 기본값·배치 지정 상한 후속」 항목 ④): `test_repo_control.py`(PG 경합은 PG 갈래 전용)·`test_node_cpu_cap.py`·`test_planner.py`·
   `PoliciesList.test.tsx`(옛 서버 세 경우 — 키 없음 / null·노드당 프로세스 칸 / null·노드 칸)에 옮겼고, 변이마다 빨강을 확인했다.
+
+### 스토리지 Site · nsync Site 쌍 한도 · 정책 탭 후속 — 2026-12-22
+
+CHANGELOG 「스토리지 Site(위치) 필수 · 정책 화면 탭 분리 · nsync Site 쌍별 추가 한도 · 대시보드 노드/리소스 기본 1h」. 지금 동작은
+`repositories/nsync_site_limits.py` 모듈 docstring 과 `placement.resolve_fanout` docstring, 운영은 deploy/README §6-4.
+
+- 🔧 **쌍 한도 추가 창이 그 사이 다른 관리자가 더한 쌍을 덮을 수 있다** — `PUT /api/admin/nsync-site-limits` 는 추가와 수정을 가르지 않는다(전체 치환). 창은 이미 있는 쌍이면 저장을 막지만
+  자기가 읽은 목록으로 판단하므로, 목록을 읽은 뒤 생긴 쌍은 말없이 바뀐다(감사 행 before 에는 남는다). 처방: 「새로 만들기 전용」 조건(예: 본문 플래그)을 두고 행이 있으면 409.
+- 🔒 **공유 토큰이 스토리지 PUT 으로 Site 를 바꿔 쌍 한도를 벗어날 수 있다** — 쌍 한도의 저장·삭제는 세션 전용이지만 스토리지 수정은 토큰도 된다(기존 능력, 감사에 남는다). 완전한 경계로
+  하려면 Site 변경도 세션 전용으로 해야 한다 — 토큰으로 스토리지를 관리하는 스크립트가 막히는 동작 변경이라 사용자 결정 필요(위 「정책 기본값 올리기도 세션 전용?」 과 같은 물음).
+- 🧹 **하위 탭 줄의 사본** — `features/usage/UsageHeader.tsx`·`features/builds/BuildTabs.tsx` 가 `components/ui/tabNav` 의 `tabLinkCls` 와 같은 모양을 따로 갖고 있다. 사용량 분석 탭 줄은 `overflow-x-auto`
+  만 있어 `tabNav` 주석이 적은 세로 스크롤바가 뜰 수 있다(재 보지 않았다) — 합치면 함께 풀린다.
+- 💡 **dms-ssc 이식** — 사용자가 요청하면 프롬프트를 쓴다(서버·포탈·공용 사례 모두 손 이식 대상이다).
 
 ### ③ 공용 디렉터리(SHARED_DIR) 후속 — 2026-11-03
 

@@ -97,7 +97,24 @@ test("관리자 전용·비활성이 낀 칸은 사용자에게 적용되지 않
   expect(await cell("ceph-a", "ceph-b")).not.toHaveAccessibleDescription();
   expect(screen.getByText(/사용자에게 적용 중 0개/)).toBeInTheDocument();
   expect(screen.queryByText(/지금은 사용자가 sync 를 제출할 수 없습니다/)).toBeNull();
-  expect(screen.getByText("ceph-a → adm (사용자 미적용)")).toBeInTheDocument();
+  const chip = within(screen.getByRole("list", { name: "허용된 쌍 목록" })).getByRole("listitem");
+  expect(chip).toHaveTextContent("ceph-a → adm (사용자 미적용)");
+  // 꼬리말은 낱말 가운데서 끊기지 않는다(375 의 긴 이름 -- 「(사용/자 미적용)」)
+  expect(chip).toHaveClass("break-keep");
+  expect(within(chip).getByText("(사용자 미적용)")).toHaveClass("whitespace-nowrap");
+});
+
+test("못 읽은 목록이 무엇인지 말한다 -- 이 화면의 본문은 그 한 줄이 전부다", async () => {
+  server.use(http.get("/api/admin/sync-pairs", () => HttpResponse.json({ detail: "internal_error" }, { status: 500 })));
+  const view = wrap();
+  expect(await screen.findByRole("alert")).toHaveTextContent(/^허용 쌍을 불러오지 못했습니다: .+/);
+  expect(screen.queryByRole("table")).toBeNull();
+  view.unmount();
+  server.use(http.get("/api/admin/storages", () => HttpResponse.json({ detail: "internal_error" }, { status: 500 })));
+  wrap();
+  // 둘 다 실패하면 둘 다 말한다
+  await waitFor(() => expect(screen.getAllByRole("alert").map((a) => a.textContent!.split(":")[0])).toEqual(
+    ["스토리지 목록을 불러오지 못했습니다", "허용 쌍을 불러오지 못했습니다"]));
 });
 
 test("토글 뒤 재조회가 실패해도 매트릭스는 직전 값으로 남고 경고만 얹는다", async () => {
@@ -124,4 +141,17 @@ test("「PV 주소는 PV 권한으로 판정」을 늘 표기하고, 허용 쌍 
   expect(await screen.findByText(/PV 주소는 PV 권한으로 판정/)).toBeInTheDocument();
   await cell("ceph-a", "ceph-b");
   expect(screen.queryByText(/지금은 사용자가 sync 를 제출할 수 없습니다/)).toBeNull();
+});
+
+test("행·열 머리에 Site 를 작게 보이고, 적히지 않은 스토리지는 생략한다(2026-12-22)", async () => {
+  server.use(http.get("/api/admin/storages", () => HttpResponse.json([
+    st("ceph-a", { site: "본사" }), st("ceph-b", { site: "DC2" }), st("old", { site: null })])));
+  wrap();
+  await cell("ceph-a", "ceph-b");
+  expect(screen.getByRole("rowheader", { name: /^ceph-a/ })).toHaveTextContent("ceph-a본사");
+  expect(screen.getByRole("columnheader", { name: /^ceph-b/ })).toHaveTextContent("ceph-bDC2");
+  expect(screen.getByRole("rowheader", { name: /^old/ }).textContent).toBe("old");
+  expect(screen.getByRole("columnheader", { name: /^old/ }).textContent).toBe("old");
+  // 체크 상자의 접근 이름은 스토리지 이름만이다(즉시 저장이 가리키는 쌍)
+  expect(screen.getByRole("checkbox", { name: "ceph-a → ceph-b 허용" })).toBeInTheDocument();
 });

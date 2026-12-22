@@ -729,6 +729,7 @@ def test_migrate_creates_exactly_the_expected_tables(tmp_path):
     # batch_rounds(2026-11-16): 배치 회차 경계(회차 보존 정리 -- _rescan_locked 가 남긴다, batches 류처럼 명시 추가).
     # batch_deletions(2026-11-19): 배치 단위 백그라운드 삭제의 묘비·진행 장부(batches 류처럼 명시 추가).
     # api_base_checks(2026-11-23): API 파드별 artifact base 점검 기록(시작 게이트에 걸린 새 파드도 보이게 -- 명시 추가).
+    # nsync_site_limits(2026-12-22): nsync Site 쌍별 추가 한도(소스 Site → 목적지 Site) -- sync_pairs 류의 정책 보조 표.
     assert actual == set(ALL_TABLES) | {"batches", "batch_items",
                                         "schema_migrations",
                                         "verification_codes", "sync_pairs",
@@ -739,7 +740,8 @@ def test_migrate_creates_exactly_the_expected_tables(tmp_path):
                                         "k8s_storage_classes", "k8s_pvs", "k8s_pvcs",
                                         "k8s_role_bindings", "k8s_storage_class_maps",
                                         "batch_schedules", "batch_schedule_runs", "batch_rounds",
-                                        "batch_deletions", "api_base_checks"}
+                                        "batch_deletions", "api_base_checks",
+                                        "nsync_site_limits"}
 
 
 def test_migrate_creates_exactly_the_expected_indexes(tmp_path):
@@ -937,7 +939,7 @@ def test_every_post_v1_column_rides_both_migration_paths(tmp_path):
     db = Database.connect(f"sqlite:///{tmp_path}/t.db")
     migrate(db)
     pairs = _ensure_pairs()
-    assert len(pairs) == 63      # 추출 자기 검증 -- 0 매치면 등식이 공허해진다(프록시 3 + 호스트 네트워크 1 + CA 1 + storages.user_enabled 1 + portal_subtitle 1 + batches.preview_round 1 + batches.auto_confirm_by 1 + accounts.root_granted 1 + data_jobs.pods_gc_at 1 + storages.kind 1 + requests.target_label 1 + storages.default_uid·default_gid 2 + builds.pods_gc_at 1 + data_jobs.artifacts_expired_at·request_purges.kind 2 + k8s_clusters.check_requested_at 1 + accounts.session_epoch 1 + batch_schedules.pruned_at·pruned_total 2 + request_purges.purge_group 1 + control_state.artifact_base_check_node 1 + data_jobs.skip_preview_grant·batches.skip_preview_by 2 + batch_items.failure_evidence 1 + releases.redeploy 1 + policies.override_max_nodes·override_max_procs_per_node 2)
+    assert len(pairs) == 64      # 추출 자기 검증 -- 0 매치면 등식이 공허해진다(프록시 3 + 호스트 네트워크 1 + CA 1 + storages.user_enabled 1 + portal_subtitle 1 + batches.preview_round 1 + batches.auto_confirm_by 1 + accounts.root_granted 1 + data_jobs.pods_gc_at 1 + storages.kind 1 + requests.target_label 1 + storages.default_uid·default_gid 2 + builds.pods_gc_at 1 + data_jobs.artifacts_expired_at·request_purges.kind 2 + k8s_clusters.check_requested_at 1 + accounts.session_epoch 1 + batch_schedules.pruned_at·pruned_total 2 + request_purges.purge_group 1 + control_state.artifact_base_check_node 1 + data_jobs.skip_preview_grant·batches.skip_preview_by 2 + batch_items.failure_evidence 1 + releases.redeploy 1 + policies.override_max_nodes·override_max_procs_per_node 2 + storages.site 1)
     for table, v1 in _V1_COLUMNS.items():
         cols = {r["name"] for r in db.query(f"PRAGMA table_info({table})")}
         ensured = {c for t, c, _ in pairs if t == table}
@@ -954,7 +956,7 @@ def test_ensure_columns_types_match_create_declarations(tmp_path):
     pairs = _ensure_pairs()
     # 추출 자기 검증을 이 테스트에도 둔다 -- 위 등식 테스트가 지워지거나 홀로
     # 실행될 때 정규식이 0 매치면 아래 루프가 공허하게 통과하기 때문이다.
-    assert len(pairs) == 63      # + releases.redeploy(2026-12-12) + policies 배치 지정 상한 둘(2026-12-15)
+    assert len(pairs) == 64      # + releases.redeploy(2026-12-12) + policies 배치 지정 상한 둘(2026-12-15) + storages.site(2026-12-22)
     for table, column, coltype in pairs:
         assert _declared_type(db, table, column) == coltype, (table, column)
 
@@ -1091,7 +1093,8 @@ def test_k8s_columns_are_declared_in_the_create_table_blocks():
     from dms import migrations
     src = inspect.getsource(migrations._apply_migrations)
     # storages.kind 뒤에는 2026-10-26 기본 소유 칸이 이어진다 -- 마지막 칸(「)」)이든 중간 칸(「,」)이든 선언만 고정한다.
-    for table, column in (("storages", "kind"), ("requests", "target_label")):
+    # storages.site(2026-12-22)도 같은 그물에 -- 두 경로 중 CREATE 만 빠지면 신규 DB 시험이 전부 초록이다.
+    for table, column in (("storages", "kind"), ("storages", "site"), ("requests", "target_label")):
         block = re.search(rf'CREATE TABLE IF NOT EXISTS {table} \(.*?"""', src, re.S)
         assert block is not None, table
         sql = re.sub(r"--[^\n]*", "", block.group(0))
@@ -1146,6 +1149,37 @@ def test_migrate_adds_and_backfills_storage_default_owner_on_an_existing_db(db):
     migrate(db)                                     # 멱등 -- 정한 값(0 포함)은 그대로, NULL 칸만 채운다
     rows = {r["storage_name"]: (r["default_uid"], r["default_gid"]) for r in db.query("SELECT * FROM storages")}
     assert rows == {"old-a": (4294967294, 0), "old-b": (2000, 0)}
+
+
+def test_migrate_adds_the_site_column_to_an_existing_storages_table_as_unassigned(db):
+    # 2026-12-22 스토리지 Site: 기배포 DB(기본 소유 칸까지 있는 모양)는 CREATE 를 다시 안 탄다 -- _ensure_columns 가 보태고, 기존 행은
+    # NULL(= 미지정)로 남는다. 백필하지 않는다(위치를 지어내지 않는다 -- 화면이 「미지정」으로 드러내고 관리자가 채운다). 두 번째 migrate
+    # 도 관리자가 채운 값·미지정을 건드리지 않는다. 새 표 nsync_site_limits 는 CREATE IF NOT EXISTS 가 기배포 DB 에도 만든다.
+    db.execute("DROP TABLE storages")
+    db.execute("DROP TABLE nsync_site_limits")
+    db.execute("""CREATE TABLE storages (storage_name TEXT PRIMARY KEY, mount_path TEXT NOT NULL,
+        managed_root TEXT NOT NULL, backend_type TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+        user_enabled INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'Unknown', status_detail TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL, kind TEXT,
+        default_uid BIGINT NOT NULL DEFAULT 0, default_gid BIGINT NOT NULL DEFAULT 0)""")
+    for name in ("old-a", "old-b"):
+        db.execute("""INSERT INTO storages (storage_name, mount_path, managed_root, backend_type, created_at,
+            updated_at, updated_by) VALUES (:n, '/m', '/m/d', 'nfs', 't', 't', 'x')""", {"n": name})
+    from dms.migrations import _column_exists, migrate
+    from dms.repositories import Repositories
+    migrate(db)
+    assert _column_exists(db, "storages", "site")
+    if db.dialect != "postgresql":                 # PG 갈래에는 PRAGMA 가 없다
+        assert _declared_type(db, "storages", "site") == "TEXT"
+    repos = Repositories(db)
+    assert [r["site"] for r in repos.storages.list()] == [None, None]
+    # 업그레이드한 DB 에서도 수정·한도 저장이 된다(슬라이스 14 의 실 500 교훈 -- 없는 칸을 쓰는 UPDATE)
+    repos.storages.update("old-a", mount_path="/m", managed_root="/m/d", backend_type="nfs", enabled=True, actor="ops",
+                          site="DC1")
+    repos.nsync_site_limits.upsert("DC1", "DC1", max_nodes=1, procs_per_node=None, actor="ops")
+    migrate(db)                                     # 멱등
+    assert {r["storage_name"]: r["site"] for r in repos.storages.list()} == {"old-a": "DC1", "old-b": None}
+    assert len(repos.nsync_site_limits.list()) == 1
 
 
 def test_migrate_adds_check_requested_at_to_existing_k8s_clusters(db):

@@ -12,7 +12,7 @@ from dms.repositories.storages import storage_open_to_users
 
 ADMIN = {"Authorization": "Bearer tok-shared"}
 BODY = {"storage_name": "ceph-a", "mount_path": "/mnt/ceph",
-        "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs"}
+        "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs", "site": "DC1"}
 PUT = {"mount_path": "/mnt/ceph", "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs"}
 
 

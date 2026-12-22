@@ -8,6 +8,7 @@ import {
 } from "../jobs/optionRules";
 import { usePolicies } from "../policies/usePolicies";
 import { ApiError } from "../../lib/api";
+import { NSYNC_SITE_PAIR_NOTE } from "../../lib/jobTool";
 import type { Batch } from "../../lib/types";
 import { autoConfirmable, skipPreviewable, skipPreviewLive, useUpdateBatchExecution, type BatchExecutionBody } from "./useBatches";
 import { isDestructiveBatch, scheduleEnabled } from "./batchSchedule";
@@ -77,6 +78,8 @@ function initialForm(b: Batch): Form {
 // 노드·프로세스 칸의 늘 참인 규칙(정책을 못 읽어도) -- 숫자 경고는 정책을 읽었을 때만 칸 아래에 붙는다.
 export const EXEC_FANOUT_NOTE = "비우면 정책 기본값, 지정한 값은 정책의 배치 지정 상한까지만 적용됩니다 — 노드당 프로세스는 계획 때 "
   + "노드 CPU 상한으로 더 줄어들 수 있습니다.";
+// sync 만: 배치 지정 상한보다 우선하는 Site 쌍 한도(2026-12-22) -- 생성 화면(NSYNC_PER_SIDE_NOTE)과 같은 문장이다.
+const EXEC_SITE_PAIR_NOTE = `nsync 로 돌 때 ${NSYNC_SITE_PAIR_NOTE}`;
 
 // 서버가 거부하는 옛 옵션 키(저장하면 빠진다)
 const droppedKeys = (b: Batch): string[] =>
@@ -251,6 +254,7 @@ export function BatchExecutionSettingsDialog({ b }: { b: Batch }) {
         </div>
         {/* 정책 조회와 무관하게 늘 참인 문장(2026-12-15 -- 예전 「정책보다 줄이기만 가능」은 배치 지정 상한 뒤로 거짓이다). */}
         <p className="text-muted text-xs break-keep">{EXEC_FANOUT_NOTE}</p>
+        {op === "sync" && <p className="text-muted text-xs break-keep">{EXEC_SITE_PAIR_NOTE}</p>}
 
         {autoConfirmable(op) && (
           <div className="space-y-1">

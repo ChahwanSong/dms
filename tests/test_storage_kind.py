@@ -11,7 +11,7 @@ ADMIN = {"Authorization": "Bearer tok-shared"}
 
 def _body(name="pvs", **kw):
     return {"storage_name": name, "mount_path": f"/k8s_pv/{name}", "managed_root": f"/k8s_pv/{name}",
-            "backend_type": "nfs", **kw}
+            "backend_type": "nfs", "site": "DC1", **kw}
 
 
 def _put(client, name="pvs", **kw):

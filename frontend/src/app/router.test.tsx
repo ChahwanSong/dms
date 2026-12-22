@@ -143,13 +143,57 @@ test("user visiting /admin/storages/mounts is redirected to /jobs", async () => 
   expect(await screen.findByRole("heading", { name: "전체 작업" })).toBeInTheDocument();
 });
 
-test("admin can open policies list", async () => {
-  server.use(
-    http.get("/api/auth/me", () => HttpResponse.json({ actor: "admin", role: "admin" })),
-    http.get("/api/admin/policies", () => HttpResponse.json([])),
-  );
+// 정책(2026-12-22): 도구마다 한 화면 + 허용 쌍 화면. 「정책」 자체는 화면이 없고 첫 도구로 옮긴다.
+const policyHandlers = () => server.use(
+  http.get("/api/auth/me", () => HttpResponse.json({ actor: "admin", role: "admin" })),
+  http.get("/api/admin/policies", () => HttpResponse.json(["dsync", "nsync", "scan", "rm"].map((tool) => ({
+    tool, max_nodes: 8, procs_per_node: 8, queue: "dms-data", default_priority: "mid", max_priority: "high",
+    preview_timeout_seconds: 3600, execution_timeout_seconds: 3600, enabled: 1, updated_at: null, updated_by: null })))),
+  http.get("/api/admin/storages", () => HttpResponse.json([])),
+  http.get("/api/admin/sync-pairs", () => HttpResponse.json([])),
+  http.get("/api/admin/nsync-site-limits", () => HttpResponse.json([])),
+);
+const policyTabs = () => screen.getByRole("navigation", { name: "정책 하위 메뉴" });
+
+test.each([
+  ["/admin/policies/dsync", "dsync"], ["/admin/policies/nsync", "nsync"], ["/admin/policies/scan", "scan"],
+  ["/admin/policies/rm", "rm"],
+])("admin can open %s -- 그 도구 하나만, 탭·크럼·사이드바가 같은 자리를 가리킨다", async (path, tool) => {
+  policyHandlers();
+  renderAt(path);
+  expect(await screen.findByRole("article", { name: `${tool} 정책` })).toBeInTheDocument();
+  expect(screen.getAllByRole("article")).toHaveLength(1);
+  expect(screen.getByRole("heading", { name: "정책", level: 1 })).toBeInTheDocument();
+  expect(within(policyTabs()).getByRole("link", { name: tool })).toHaveAttribute("aria-current", "page");
+  expect(screen.getByRole("navigation", { name: "breadcrumb" })).toHaveTextContent(`HOME>DMS>관리>정책>${tool}`);
+  // Site 쌍 한도는 nsync 화면에만 있다
+  expect(screen.queryByRole("region", { name: "Site 쌍별 추가 한도" }) !== null).toBe(tool === "nsync");
+});
+
+test("admin can open /admin/policies/sync-pairs -- 허용 쌍 편집기만 있고 도구 정책은 없다", async () => {
+  policyHandlers();
+  renderAt("/admin/policies/sync-pairs");
+  expect(await screen.findByRole("heading", { name: "사용자 Sync 허용 스토리지 쌍" })).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "정책", level: 1 })).toBeInTheDocument();
+  expect(within(policyTabs()).getByRole("link", { name: "사용자 Sync 허용 쌍" })).toHaveAttribute("aria-current", "page");
+  expect(screen.queryByRole("article")).toBeNull();
+});
+
+test.each(["/admin/policies", "/admin/policies/", "/admin/policies/no-such-tool", "/admin/policies/dsync/extra"])(
+  "%s 는 dsync 화면으로 옮긴다(옛 링크·모르는 하위 주소)", async (path) => {
+    policyHandlers();
+    renderAt(path);
+    expect(await screen.findByRole("article", { name: "dsync 정책" })).toBeInTheDocument();
+    expect(within(policyTabs()).getByRole("link", { name: "dsync" })).toHaveAttribute("aria-current", "page");
+  });
+
+test("정책 탭을 누르면 그 화면으로 바뀐다", async () => {
+  policyHandlers();
   renderAt("/admin/policies");
-  expect(await screen.findByRole("heading", { name: "정책" })).toBeInTheDocument();
+  await screen.findByRole("article", { name: "dsync 정책" });
+  await userEvent.click(within(policyTabs()).getByRole("link", { name: "nsync" }));
+  expect(await screen.findByRole("article", { name: "nsync 정책" })).toBeInTheDocument();
+  expect(screen.queryByRole("article", { name: "dsync 정책" })).toBeNull();
 });
 
 test("admin can open denylist", async () => {
@@ -590,14 +634,15 @@ test("숨은 탭에서 me 5xx 재시도가 일시정지돼도 / 는 기다렸다
   }
 });
 
-test("user visiting /admin/policies is redirected to /jobs", async () => {
-  server.use(
-    http.get("/api/auth/me", () => HttpResponse.json({ actor: "alice", role: "user" })),
-    http.get("/api/user/requests", () => HttpResponse.json([])),
-  );
-  renderAt("/admin/policies");
-  expect(await screen.findByRole("heading", { name: "전체 작업" })).toBeInTheDocument();
-});
+test.each(["/admin/policies", "/admin/policies/nsync", "/admin/policies/sync-pairs"])(
+  "user visiting %s is redirected to /jobs", async (path) => {
+    server.use(
+      http.get("/api/auth/me", () => HttpResponse.json({ actor: "alice", role: "user" })),
+      http.get("/api/user/requests", () => HttpResponse.json([])),
+    );
+    renderAt(path);
+    expect(await screen.findByRole("heading", { name: "전체 작업" })).toBeInTheDocument();
+  });
 
 // 이 두 테스트는 router.innerBoundary.test.tsx로 옮겼다 -- RequestDetail의
 // `transitions[transitions.length - 1]` 무방어 접근을 크래시 재료로 썼는데, M5에서

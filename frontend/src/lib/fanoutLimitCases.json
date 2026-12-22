@@ -5,6 +5,10 @@
     "procs_per_node": ["default", "batch", "cpu_unknown"],
     "nodes": ["default", "batch"]
   },
+  "site_pair": {
+    "_comment": "worker_pool.fanout_limits.site_pair 의 모양(2026-12-22 nsync Site 쌍별 추가 한도). 소스·목적지 스토리지의 Site 쌍에 한도 행이 있을 때만 실린다(없으면 키 자체가 없다). 서버 placement.resolve_fanout 이 싣는 키가 이 목록과 정확히 같아야 하고(tests/test_fanout_limit_contract.py), 포탈 jobTool.fanoutNotes 는 이 키로 「Site 쌍 한도」 단계를 그린다(src/lib/jobTool.test.ts). max_nodes 는 면당, 칸 null = 그 칸은 한도 없음.",
+    "keys": ["source_site", "destination_site", "max_nodes", "procs_per_node"]
+  },
   "cases": [
     {"name": "override 없음(null) = 기본값", "default": 8, "override": null, "hi": 1024, "expect": 8},
     {"name": "override 가 기본보다 큼 = override", "default": 8, "override": 32, "hi": 1024, "expect": 32},

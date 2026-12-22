@@ -8,7 +8,7 @@ def _admin(client):
 
 def _seed_storage(client):
     client.post("/api/admin/storages", json={"storage_name": "s1", "mount_path": "/s1",
-        "managed_root": "/s1/dms", "backend_type": "cephfs"})
+        "managed_root": "/s1/dms", "backend_type": "cephfs", "site": "DC1"})
 
 
 def test_delete_blocked_when_referenced(client):
@@ -24,7 +24,7 @@ def test_delete_blocked_when_referenced(client):
 def test_delete_allowed_when_not_referenced(client):
     _admin(client)
     client.post("/api/admin/storages", json={"storage_name": "s2", "mount_path": "/s2",
-        "managed_root": "/s2/dms", "backend_type": "cephfs"})
+        "managed_root": "/s2/dms", "backend_type": "cephfs", "site": "DC1"})
     r = client.delete("/api/admin/storages/s2")
     assert r.status_code == 200
 
@@ -49,7 +49,7 @@ def test_create_root_filesystem_storage_is_rejected(client):
     _admin(client)
     r = client.post("/api/admin/storages", json={
         "storage_name": "rootfs", "mount_path": "/", "managed_root": "/",
-        "backend_type": "cephfs"})
+        "backend_type": "cephfs", "site": "DC1"})
     assert r.status_code == 422 and r.json()["detail"] == "invalid_storage"
 
 

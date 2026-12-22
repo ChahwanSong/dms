@@ -8,7 +8,11 @@
 **정책 기본값**이다 -- 단건 작업과 노드·프로세스를 비운 배치가 쓴다. override_max_nodes·override_max_procs_per_node 는
 **배치 지정 상한**이다 -- 배치 자식(batch_id 가 있는 요청)이 노드·프로세스를 지정했을 때 그 값이 올라갈 수 있는 끝(NULL =
 기본값과 같음, 실효값 = batch_limit). 예전엔 지정값이 늘 min(정책, 지정)으로 잘렸고(프로덕션 배치 sr5_500: 지정 32 → 계획 8)
-그 사실이 화면 어디에도 없었다 -- 이제 어느 단계에서 줄었는지를 worker_pool.fanout_limits 에 남긴다(resolve_fanout docstring)."""
+그 사실이 화면 어디에도 없었다 -- 이제 어느 단계에서 줄었는지를 worker_pool.fanout_limits 에 남긴다(resolve_fanout docstring).
+
+nsync Site 쌍별 추가 한도(2026-12-22, repositories/nsync_site_limits 모듈 docstring): 소스·목적지 스토리지의 Site 쌍에 한도 행이 있으면
+nsync 의 노드 수(면당)·노드당 프로세스에 정책 단계 **뒤** min 으로 한 번 더 걸린다 -- 단건·배치·비지정 모두에 걸리는 절대 상한이고 배치
+지정 상한보다 우선한다. 순서와 기록은 resolve_fanout docstring."""
 
 import itertools
 
@@ -299,9 +303,20 @@ def _fanout_step(default, asked, override, hi, *, allow_batch_limit):
     return default, "default", min(asked, default)
 
 
+def _site_cap(value, hi):
+    """Site 쌍 한도 행의 숫자 칸 하나 -> 상한 | None(그 칸은 한도 없음). int 가 아니거나(bool 포함) 1 미만·위생 상한(hi) 초과 = 변조
+    (PUT 이 StrictInt·범위로 막는다) -> PlacementError("invalid_policy") -- batch_limit 관례: 한도 행의 변조를 조용히 「한도 없음」으로
+    풀지 않는다."""
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= hi:
+        raise PlacementError("invalid_policy", "site pair limit out of range")
+    return value
+
+
 def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
                    requested_procs_per_node=None, node_cpu_caps=None, node_load=None,
-                   allow_batch_limit=False):
+                   allow_batch_limit=False, site_pair=None):
     """정책·지정 -> 큐·우선순위·노드 수·프로세스 수 + **실제로 쓸 노드**(candidates).
 
     정책 단계(2026-12-15 -- 정책 기본값·배치 지정 상한, 모듈 docstring). 노드·프로세스 각각:
@@ -313,7 +328,13 @@ def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
     노드 한도는 nsync 면 **면당**(소스·목적지 각각)이다. 노드 수는 언제나 min(len(후보), 한도)라 후보 수를 넘지 않는다(반친화
     required 의 전제 -- execution_manifests._worker_affinity).
 
-    CPU 상한 모름 규칙(2026-12-15, 프로세스만): 정책 단계 뒤 per_node 가 기본값보다 크면 (a) _pick_nodes 가 상한 모름 노드를
+    Site 쌍 한도(2026-12-22, site_pair = nsync_site_limits 행 | None): **정책 단계 → Site 쌍 한도 → CPU 상한 모름 접기 → 노드 CPU
+    상한 클램프** 순서로 min 만 건다. nsync(양면 후보)에서만 쓴다 -- 한 면 후보에 넘어와도 무시한다(읽지도 않는다). 노드 한도는 면당이다.
+    위 세 갈래 모두에 걸리는 절대 상한이라 배치 지정 상한으로 올린 값도 여기서 잘린다. 늘리는 일은 없다(정책 단계 뒤 값보다 크거나 같으면
+    효과 없음). 칸 None = 그 칸은 한도 없음, 변조 = invalid_policy(_site_cap). 접기·고르기·클램프는 쌍 한도 **뒤** 값을 본다 -- 그래서
+    쌍 한도 뒤 값이 기본값 이하면 접기가 일어나지 않는다(아래 규칙 그대로).
+
+    CPU 상한 모름 규칙(2026-12-15, 프로세스만): 정책 단계·Site 쌍 한도 뒤 per_node 가 기본값보다 크면 (a) _pick_nodes 가 상한 모름 노드를
     「못 담음」으로 쳐서 뒤로 미루고(잡 전체 값이 같은 집합 동점에서는 상한을 아는 노드가 이긴다 -- _pick_nodes docstring 「집합
     동점 규칙」, nsync 는 면마다 규칙을 쓴·안 쓴 선택의 조합을 잡 전체 값으로 비교한다 -- 면마다라 남는 한계와 함께 _pick_nsync),
     (b) 고른 노드 중 하나라도 상한이 None 이면 per_node 를 기본값으로 접는다(kind "cpu_unknown"). 집합은 다시 고르지 않는다 --
@@ -331,12 +352,16 @@ def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
     worker_pool 에 cpu_cap_known=False 로 남는다. node_load: {노드: DMS 예약 코어}(dms_node_load) -- None·키 부재 = 0.
 
     반환은 worker_pool 에 그대로 실린다(화면 jobTool.toolSummary·fanoutNotes): procs_per_node(실제), procs_per_node_requested
-    (정책 단계·CPU 모름 접기 뒤, CPU 클램프 전 -- stepper._clamp_to_node_cpu 가 이 뜻으로 다시 쓴다), node_cpu_caps(고른 노드만),
+    (정책 단계·Site 쌍 한도·CPU 모름 접기 뒤, CPU 클램프 전 -- stepper._clamp_to_node_cpu 가 이 뜻으로 다시 쓴다), node_cpu_caps(고른 노드만),
     cpu_cap_known, 그리고 fanout_limits(2026-12-15 -- 줄어든 단계의 기록, 키 하나로 묶는다: 기존 procs_per_node_requested 와
     한 글자 차이 키를 만들지 않으려고):
       {"policy": 정책 행 tool(TOOL_TO_POLICY 이름),
        "procs_per_node": {"asked": 지정 | None, "limit": 그 단계에서 쓴 정책 수, "kind": "default"|"batch"|"cpu_unknown"},
-       "nodes": {"asked": 지정 | None, "limit": 정책 수, "kind": "default"|"batch", "per_side": nsync 여부}}
+       "nodes": {"asked": 지정 | None, "limit": 정책 수, "kind": "default"|"batch", "per_side": nsync 여부},
+       "site_pair": {"source_site", "destination_site", "max_nodes", "procs_per_node"}}
+    site_pair(2026-12-22)는 nsync 에 한도 행이 있을 때만 실린다(없으면 키 자체가 없다) -- 행의 네 칸 그대로고 실제로 줄였는지는 담지
+    않는다(읽는 쪽이 정책 단계 뒤 값과 견준다). 두 칸의 asked·limit·kind 는 정책 단계의 기록 그대로다: 쌍 한도가 더 줄여도 바뀌지 않는다.
+    키 목록은 kind 와 같은 이유로 공용 사례의 "site_pair.keys" 다.
     cpu_unknown 의 limit 은 접은 값 = 정책 기본값이다. dms_node_load·stepper 는 이 키를 보지 않는다(stepper 재클램프는
     {**wp} 로 보존). kind 어휘는 포탈 jobTool 이 단계 줄을 그리는 열쇠라 공용 사례 frontend/src/lib/fanoutLimitCases.json 의
     "kinds" 에 면별로 있다 -- 이 함수가 실제로 내는 kind 가 그 목록과 정확히 같은지 tests/test_fanout_limit_contract.py 가 본다
@@ -357,6 +382,16 @@ def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
         default_per_node, requested_procs_per_node, policy.get("override_max_procs_per_node"),
         MAX_PROCESSES_PER_WORKER, allow_batch_limit=allow_batch_limit)
     per_node = ppn_limit if ppn_after is None else ppn_after
+    # Site 쌍 한도(docstring) -- 양면 후보(nsync)에서만, 정책 단계 바로 뒤에.
+    site_limits = {}
+    if site_pair is not None and "primary" not in candidates:
+        site_nodes = _site_cap(site_pair["max_nodes"], INT4_MAX)
+        site_ppn = _site_cap(site_pair["procs_per_node"], MAX_PROCESSES_PER_WORKER)
+        max_nodes = max_nodes if site_nodes is None else min(max_nodes, site_nodes)
+        per_node = per_node if site_ppn is None else min(per_node, site_ppn)
+        site_limits = {"site_pair": {"source_site": site_pair["source_site"],
+                                     "destination_site": site_pair["destination_site"],
+                                     "max_nodes": site_nodes, "procs_per_node": site_ppn}}
     clamped = _clamp_priority(priority, policy["max_priority"])
     common = {"queue": policy["queue"], "priority_class": PRIORITY_CLASS[clamped]}
     all_caps = node_cpu_caps or {}
@@ -382,6 +417,7 @@ def resolve_fanout(policy, candidates, *, priority, requested_node_count=None,
                            "kind": cpu["ppn_kind"]},
         "nodes": {"asked": requested_node_count, "limit": node_limit, "kind": node_kind,
                   "per_side": "primary" not in candidates},
+        **site_limits,
     }
     return {**common, **counts, "candidates": chosen,
             "process_count": counts["node_count"] * cpu["procs_per_node"],

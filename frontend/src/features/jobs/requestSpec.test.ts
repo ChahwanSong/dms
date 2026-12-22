@@ -458,10 +458,28 @@ test("노드 지정: nsync 는 소스·목적지 각각(총 최대 2배), 도구
     .toBe("노드 4(소스·목적지 각각) — 정책 상한 안에서 적용");
   for (const jobs of [[], null, [JOB({ tool: null, state: "Pending", worker_pool: null })]]) {
     expect(spec({ batch_id: "b1", state: "Pending", payload: { ...pl, procs_per_node: 8 } }, jobs).nodeRequest)
-      .toBe("노드 4(nsync 로 돌면 소스·목적지 각각) · 노드당 프로세스 8 — 정책 상한·노드 CPU 상한 안에서 적용");
+      .toBe("노드 4(nsync 로 돌면 소스·목적지 각각) · 노드당 프로세스 8 — 정책 상한·노드 CPU 상한 안에서 적용(nsync 로 돌면 Site 쌍 한도까지)");
   }
   expect(spec({ batch_id: "b1", operation: "scan", payload: { storage: "s", target: "t", node_count: 4 } }, []).nodeRequest)
     .toBe("노드 4 — 정책 상한 안에서 적용");
+});
+
+test("노드 지정: nsync 로 계획된 작업은 걸린 Site 쌍 한도까지 말한다 -- 걸린 쌍이 없거나 dsync 면 말하지 않는다(2026-12-22)", () => {
+  const pl = { ...SYNC_PAYLOAD, node_count: 12, procs_per_node: 32 };
+  const site_pair = { source_site: "본사", destination_site: "DC2", max_nodes: 2, procs_per_node: 4 };
+  const at = (tool: string, fanout_limits: Record<string, unknown>, payload: Record<string, unknown> = pl) =>
+    spec({ batch_id: "b1", payload }, [JOB({ tool, worker_pool: { tool, identity: ROOT_IDENT, fanout_limits,
+      ...(tool === "nsync" && { source_count: 2, destination_count: 2 }) } })]).nodeRequest;
+  expect(at("nsync", { site_pair }))
+    .toBe("노드 12(소스·목적지 각각) · 노드당 프로세스 32 — 정책 상한·Site 쌍 한도·노드 CPU 상한 안에서 적용");
+  expect(at("nsync", { site_pair }, { ...SYNC_PAYLOAD, node_count: 12 }))
+    .toBe("노드 12(소스·목적지 각각) — 정책 상한·Site 쌍 한도 안에서 적용");
+  expect(at("nsync", {})).toBe("노드 12(소스·목적지 각각) · 노드당 프로세스 32 — 정책 상한·노드 CPU 상한 안에서 적용");
+  expect(at("nsync", { site_pair: null })).not.toContain("Site");
+  // 지정한 칸에 걸린 한도만 -- 노드만 지정했는데 쌍에는 프로세스 한도뿐이면 말하지 않는다
+  expect(at("nsync", { site_pair: { ...site_pair, max_nodes: null } }, { ...SYNC_PAYLOAD, node_count: 12 }))
+    .toBe("노드 12(소스·목적지 각각) — 정책 상한 안에서 적용");
+  expect(at("dsync", { site_pair })).toBe("노드 12 · 노드당 프로세스 32 — 정책 상한·노드 CPU 상한 안에서 적용");
 });
 
 // ---- 경로 조각 ----------------------------------------------------------------------------------------------------

@@ -12,6 +12,7 @@ from .domain import (DomainValidationError, Operation, RequestState, destructive
 from .identity import IdentityRejected, owner_override_allowed, privilege_policy, resolve_job_identity
 from .repositories.storages import storage_open_to_users
 from .privileged import privileged_names
+from .repositories.nsync_site_limits import site_limit_for
 from .repositories.sync_pairs import sync_pair_allowed
 from .execution_manifests import MAX_PROCESSES_PER_WORKER
 from .node_cpu import DEFAULT_NODE_CPU_RESERVE_MILLICORES
@@ -33,6 +34,12 @@ def _payload_sides(operation, payload) -> tuple:
                          source_storage=payload.get("source_storage"), source=payload.get("source"),
                          destination_storage=payload.get("destination_storage"),
                          destination=payload.get("destination"))
+
+
+def _policy_applied(step) -> int:
+    """worker_pool.fanout_limits 의 한 칸(노드·프로세스) -> 정책 단계 뒤 값(지정 없음 = 한도 그대로). 프로세스 칸이 CPU 상한 모름으로
+    접혔으면(kind cpu_unknown) limit 이 접은 값이라 접기까지 거친 값이다."""
+    return step["limit"] if step["asked"] is None else min(step["asked"], step["limit"])
 
 
 class Planner:
@@ -296,6 +303,13 @@ class Planner:
                 not isinstance(requested_ppn, int) or isinstance(requested_ppn, bool)
                 or not 1 <= requested_ppn <= MAX_PROCESSES_PER_WORKER):
             return self._reject(rid, "invalid_procs_per_node")
+        # nsync Site 쌍별 추가 한도(2026-12-22, repositories/nsync_site_limits 모듈 docstring) -- 도구가 nsync 로 정해진 뒤, 3 에서 읽은
+        # 두 스토리지 행의 Site 로 찾는다(PV 주소도 source_storage·destination_storage 가 이미 확정돼 있어 같은 길이다). 미지정이면
+        # None = 한도 없음(거부하지 않는다).
+        site_pair = None
+        if req["operation"] == Operation.SYNC.value and placement["tool"] == "nsync":
+            site_pair = site_limit_for(self._repos, storage_rows.get(payload.get("source_storage")),
+                                       storage_rows.get(payload.get("destination_storage")))
         try:
             fanout = resolve_fanout(policy, placement["candidates"],
                                     priority=req["priority"],
@@ -306,7 +320,8 @@ class Planner:
                                     node_load=self._node_load(),
                                     # 배치 지정 상한은 배치 자식에만(2026-12-15, placement 모듈 docstring) -- 단건은 지정이
                                     # 있어도(변조·시험 경로) 정책 기본값까지다.
-                                    allow_batch_limit=bool(req.get("batch_id")))
+                                    allow_batch_limit=bool(req.get("batch_id")),
+                                    site_pair=site_pair)
         except PlacementError as exc:
             return self._reject(rid, exc.reason_code)
         # 7. emit -- 신원 스냅숏은 다섯 키(username·uid·gid·groups·privileged -- stepper.identity_problem 이 이 모양을 다시
@@ -315,7 +330,7 @@ class Planner:
                          "groups": list(identity.groups), "privileged": identity.privileged}
         # candidates 는 fanout 이 고른 노드다(상한 충족 → DMS 예약 적은 순 → 이름) -- CPU 상한을 본 노드 집합과 굳히는 노드
         # 집합이 같은 한 곳(placement.resolve_fanout docstring). procs_per_node·procs_per_node_requested·node_cpu_caps·
-        # cpu_cap_known·fanout_limits(줄어든 정책 단계의 기록, 2026-12-15)도 함께.
+        # cpu_cap_known·fanout_limits(줄어든 정책 단계의 기록, 2026-12-15 · Site 쌍 한도 2026-12-22)도 함께.
         worker_pool = {"tool": placement["tool"], "identity": identity_dict,
                        "rejections": placement["rejections"], **fanout}
         precondition = {"requester_id": req["requester_id"],
@@ -334,7 +349,9 @@ class Planner:
         if job_id is None:
             return "gone"
         self._account_load(fanout)
+        # 이벤트 차례 = 줄어든 차례(정책 → Site 쌍 한도 → 노드 CPU 상한) -- 타임라인이 화면의 단계 줄과 같은 순서로 읽힌다.
         self._record_policy_clamp_event(rid, fanout, placement["candidates"])
+        self._record_site_pair_clamp_event(rid, fanout, placement["candidates"])
         self._record_cpu_clamp_event(rid, fanout)
         return "planned"
 
@@ -342,17 +359,18 @@ class Planner:
         """정책 한도가 지정값을 **실제로 결정**했으면 계획 성공 뒤 1회 남긴다(2026-12-15 -- 조용히 줄이지 않는다; 화면은
         worker_pool.fanout_limits 로 같은 사실을 그린다). 판정: 프로세스 = 지정이 있고 한도 < 지정. 노드 = 지정이 있고 한도 <
         지정이고 그 면의 후보 수 > 한도(후보가 모자라서 준 것은 정책 탓이 아니다 -- nsync 는 면마다). 메시지 모양은 기존
-        CPU 이벤트(「A → B (원인)」)와 같다. payload = fanout_limits 모양 + applied(정책 단계 뒤 값: 프로세스 =
-        procs_per_node_requested, 노드 = 면당 min(지정, 한도) -- 그 뒤의 CPU 클램프는 procs_clamped_to_node_cpu 가 따로
-        말한다). record_event 는 예외를 삼키므로 계획 결과를 바꾸지 않는다."""
+        CPU 이벤트(「A → B (원인)」)와 같다. payload = fanout_limits 모양 + applied(정책 단계 뒤 값 = min(지정, 한도), 노드는
+        면당(_policy_applied) -- procs_per_node_requested 를 쓰지 않는다: 2026-12-22 부터 그 값은 Site 쌍 한도까지 거친 것이라 정책이
+        줄이지 않은 만큼을 정책이 줄였다고 말하게 된다. 그 뒤의 쌍 한도·CPU 클램프는 fanout_clamped_to_site_pair·
+        procs_clamped_to_node_cpu 가 따로 말한다). record_event 는 예외를 삼키므로 계획 결과를 바꾸지 않는다."""
         limits = fanout.get("fanout_limits")
         if not isinstance(limits, dict):
             return
         name = limits.get("policy")
         procs = dict(limits["procs_per_node"])
         nodes = dict(limits["nodes"])
-        procs["applied"] = fanout["procs_per_node_requested"]
-        nodes["applied"] = nodes["limit"] if nodes["asked"] is None else min(nodes["asked"], nodes["limit"])
+        procs["applied"] = _policy_applied(procs)
+        nodes["applied"] = _policy_applied(nodes)
         parts = []
         if procs["asked"] is not None and procs["limit"] < procs["asked"]:
             cause = {"batch": "정책 배치 지정 상한", "default": "정책 기본값",
@@ -369,6 +387,35 @@ class Planner:
             component="planner", severity="info", event_type="fanout_clamped_to_policy",
             message=" · ".join(parts),
             payload={"policy": name, "procs_per_node": procs, "nodes": nodes},
+            request_id=rid)
+
+    def _record_site_pair_clamp_event(self, rid, fanout, candidates):
+        """nsync Site 쌍 한도(2026-12-22)가 정책 단계 뒤 값을 **실제로 줄였으면** 계획 성공 뒤 1회 남긴다 -- 지정이 없어 정책 기본값이
+        줄어든 경우도(조용히 줄이지 않는다; 화면은 worker_pool.fanout_limits.site_pair 로 같은 사실을 그린다). 판정: 프로세스 = 쌍 한도 <
+        정책 단계 뒤 값. CPU 상한 모름 접기가 더 낮게 접었으면(kind cpu_unknown) 말하지 않는다 -- 접은 값(정책 기본값)은 늘 쌍 한도보다
+        작아서 이 비교로 자연히 빠진다(쌍 한도가 기본값 이하였으면 접기가 일어나지 않는다). 노드 = 쌍 한도 < 정책 단계 뒤 값이고 어느 한
+        면의 후보 수 > 쌍 한도(후보가 모자라서 준 것은 쌍 한도 탓이 아니다). payload 의 before = 정책 단계 뒤 값, limit = 쌍 한도(None =
+        그 칸은 한도 없음), applied = 쌍 한도 뒤 값."""
+        limits = fanout.get("fanout_limits")
+        pair = limits.get("site_pair") if isinstance(limits, dict) else None
+        if pair is None:
+            return
+        procs = {"before": _policy_applied(limits["procs_per_node"]), "limit": pair["procs_per_node"]}
+        nodes = {"before": _policy_applied(limits["nodes"]), "limit": pair["max_nodes"], "per_side": True}
+        for step in (procs, nodes):
+            step["applied"] = step["before"] if step["limit"] is None else min(step["before"], step["limit"])
+        parts = []
+        if procs["applied"] < procs["before"]:
+            parts.append(f"노드당 프로세스 {procs['before']} → {procs['applied']}")
+        if nodes["applied"] < nodes["before"] and any(len(side) > nodes["applied"] for side in candidates.values()):
+            parts.append(f"노드 수(소스·목적지 각각) {nodes['before']} → {nodes['applied']}")
+        if not parts:
+            return
+        self._repos.observability.record_event(
+            component="planner", severity="info", event_type="fanout_clamped_to_site_pair",
+            message=(" · ".join(parts)
+                     + f" (nsync Site 쌍 한도 — {pair['source_site']} → {pair['destination_site']})"),
+            payload={"site_pair": pair, "procs_per_node": procs, "nodes": nodes},
             request_id=rid)
 
     def _record_cpu_clamp_event(self, rid, fanout):

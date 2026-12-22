@@ -154,7 +154,7 @@ def test_scan_path_stats_reads_under_db_base(client, db, tmp_path):
     admin = ADMIN
     client.post("/api/admin/storages", json={
         "storage_name": "ceph-a", "mount_path": "/mnt/ceph",
-        "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs"}, headers=admin)
+        "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs", "site": "DC1"}, headers=admin)
     # 스캔 경로는 면제자(관리자 + 특권 목록 + 세션) 전용 -- 기본 특권 목록의 admin 계정으로 본다.
     repos.accounts.create("admin", "p", "admin")
     client.post("/api/auth/login", json={"username": "admin", "password": "p"})

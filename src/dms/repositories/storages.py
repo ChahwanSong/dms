@@ -1,5 +1,6 @@
 import posixpath
 import re
+import unicodedata
 from ..artifact_base import ARTIFACT_MOUNT, overlaps_dms_state
 from ..db import Database, dump_json, load_json, utc_now_iso
 from ..domain import DomainValidationError
@@ -30,6 +31,30 @@ def _validate_owner_id(value, field) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= OWNER_ID_MAX:
         raise DomainValidationError("invalid_storage_owner", f"bad {field} {value!r}")
     return value
+
+
+# Site(위치, 2026-12-22 사용자 요청) 이름의 최대 길이(정규화한 뒤의 글자 수). 프런트 features/storages/storageSite.ts 가 미러다.
+SITE_MAX = 64
+# 유니코드 공백 문자(분류 Zs) 전부 -- 탭·줄바꿈(Cc)은 넣지 않는다(안쪽에 있으면 아래에서 거부한다).
+_SITE_SPACES = re.compile("[ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]+")
+
+
+def normalize_site(raw) -> str:
+    """Site(위치) 이름의 정규형 -- 스토리지 행(storages.site)과 nsync Site 쌍 한도(nsync_site_limits)가 같은 함수를 거친다.
+    한도는 이름이 **정확히 같을 때** 걸리므로(계획 조회가 = 비교) 두 쪽의 표기가 갈라지면 화면엔 같은 이름인데 조용히 안 걸린다.
+    순서: 문자열 아님 → invalid_storage_site · NFC(macOS 의 자모 분리 붙여넣기) · 앞뒤 공백 제거 · 안쪽 연속 공백(줄바꿈 없는 공백·전각
+    공백 포함)을 보통 공백 한 칸으로 · 빈 문자열 → storage_site_required · SITE_MAX 초과·제어 문자(유니코드 분류 C* -- 폭 없는 문자·
+    방향 문자·짝 없는 서로게이트 포함)·줄·문단 구분자 → invalid_storage_site(같아 보이는 다른 이름을 만들지 못하게). 한글·공백·
+    슬래시·괄호는 된다. 대소문자는 구별한다 -- 조용히 바꾸지 않고, 화면이 「대소문자만 다른 Site 가 이미 있다」고 알린다."""
+    if not isinstance(raw, str):
+        raise DomainValidationError("invalid_storage_site", f"bad site {raw!r}")
+    site = _SITE_SPACES.sub(" ", unicodedata.normalize("NFC", raw).strip())
+    if site == "":
+        raise DomainValidationError("storage_site_required", "blank site")
+    if len(site) > SITE_MAX or any(unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp")
+                                   for c in site):
+        raise DomainValidationError("invalid_storage_site", f"bad site {raw!r}")
+    return site
 
 
 def _validate(storage_name, mount_path, managed_root, backend_type):
@@ -106,14 +131,18 @@ class StoragesRepository:
 
     def create(self, *, storage_name, mount_path, managed_root, backend_type, actor,
                enabled: bool = True, user_enabled: bool = True, kind: str = "filesystem",
-               default_uid: int = 0, default_gid: int = 0, protected_roots: tuple = ()):
+               default_uid: int = 0, default_gid: int = 0, site: str | None = None, protected_roots: tuple = ()):
         """default_uid·default_gid = PV 목적지 sync 결과의 기본 소유자(2026-10-26, 생략 = 0:0 = root:root). 늘 명시 정수로
-        쓴다(NULL 은 기배포 ALTER 직후 행만의 모양이다). protected_roots = 겹치면 안 되는 DMS 상태 디렉터리(_check_dms_state)."""
+        쓴다(NULL 은 기배포 ALTER 직후 행만의 모양이다). protected_roots = 겹치면 안 되는 DMS 상태 디렉터리(_check_dms_state).
+        site = 위치(2026-12-22, normalize_site). **등록할 때 필수라는 규칙은 라우트(routes_storages.create_storage)가 강제한다** --
+        여기서 None 은 NULL(미지정)로 쓴다(사람의 등록이 아닌 내부 호출·시험). 준 값은 늘 정규화·검증한다."""
         _validate(storage_name, mount_path, managed_root, backend_type)
         _check_dms_state(mount_path, managed_root, protected_roots)
         _validate_kind(kind)
         _validate_owner_id(default_uid, "default_uid")
         _validate_owner_id(default_gid, "default_gid")
+        if site is not None:
+            site = normalize_site(site)
         mount_path = posixpath.normpath(mount_path)
         managed_root = posixpath.normpath(managed_root)
         now = utc_now_iso()
@@ -123,24 +152,27 @@ class StoragesRepository:
             self._db.execute(
                 """INSERT INTO storages (storage_name, mount_path, managed_root,
                        backend_type, enabled, user_enabled, status, created_at,
-                       updated_at, updated_by, kind, default_uid, default_gid)
-                   VALUES (:n, :m, :r, :b, :e, :u, 'Unknown', :now, :now, :actor, :k, :du, :dg)""",
+                       updated_at, updated_by, kind, default_uid, default_gid, site)
+                   VALUES (:n, :m, :r, :b, :e, :u, 'Unknown', :now, :now, :actor, :k, :du, :dg, :site)""",
                 {"n": storage_name, "m": mount_path, "r": managed_root,
                  "b": backend_type, "e": 1 if enabled else 0,
                  "u": 1 if user_enabled else 0, "now": now, "actor": actor, "k": kind,
-                 "du": default_uid, "dg": default_gid})
+                 "du": default_uid, "dg": default_gid, "site": site})
             after = self.get(storage_name)
             self._audit("create", storage_name, None, after, actor)
         return after
 
     def update(self, storage_name, *, mount_path, managed_root, backend_type,
                enabled: bool, actor, user_enabled: bool | None = None, kind: str | None = None,
-               default_uid: int | None = None, default_gid: int | None = None, protected_roots: tuple = ()):
+               default_uid: int | None = None, default_gid: int | None = None, site: str | None = None,
+               protected_roots: tuple = ()):
         """user_enabled=None 은 "건드리지 않음"(현재 값 유지) -- 필드를 모르는 옛 클라이언트가
         경로만 고치는 PUT 이 관리자 전용 스토리지를 조용히 사용자에게 다시 열지 않게 한다. kind=None 도 같다(유지).
         default_uid·default_gid=None 도 같다(유지 -- 옛 클라이언트와 목록 화면의 사용 범위 PUT 이 보내지 않는다; 칸마다 따로).
         유지할 때는 저장값을 그대로 다시 쓴다(NULL 이면 NULL -- 정규화는 읽는 쪽 storage_default_owner 의 몫이고, 무효 값을
         여기서 고쳐 쓰지 않는다: 관리자가 새 값을 줄 때까지 제출이 409 로 드러낸다).
+        site=None 도 같다(2026-12-22 -- 유지; 옛 행의 미지정(NULL)도 그대로 둔다. 빈칸은 유지가 아니라 storage_site_required).
+        진행 중 요청이 있어도 바꿀 수 있다 -- 경로가 아니라 계획 입력이라 이미 계획된 잡은 그대로고 이후 계획부터 새 값을 본다.
 
         종류 전환(dms-k8s 설계 D10): StorageClass 매핑이 걸린 스토리지를 PV 를 담지 않는 종류(filesystem)로 바꾸면
         storage_has_sc_mappings -- 매핑이 「PV 를 담지 않는 스토리지」를 가리킨 채 매달리지 않게(해석은 그 매핑을 unmapped 로
@@ -157,6 +189,8 @@ class StoragesRepository:
             _validate_owner_id(default_uid, "default_uid")
         if default_gid is not None:
             _validate_owner_id(default_gid, "default_gid")
+        if site is not None:
+            site = normalize_site(site)
         mount_path = posixpath.normpath(mount_path)
         managed_root = posixpath.normpath(managed_root)
         before = self.get(storage_name)
@@ -179,14 +213,15 @@ class StoragesRepository:
             # 유지(None)는 잠근 행의 현재 값 -- 미리 읽은 before 가 아니라(그 사이 다른 PUT 이 바꾼 소유자를 되돌리지 않게).
             new_uid = default_uid if default_uid is not None else current.get("default_uid")
             new_gid = default_gid if default_gid is not None else current.get("default_gid")
+            new_site = site if site is not None else current.get("site")
             self._db.execute(
                 """UPDATE storages SET mount_path = :m, managed_root = :r,
                        backend_type = :b, enabled = :e, user_enabled = :u, kind = :k,
-                       default_uid = :du, default_gid = :dg,
+                       default_uid = :du, default_gid = :dg, site = :site,
                        updated_at = :now, updated_by = :actor
                    WHERE storage_name = :n""",
                 {"m": mount_path, "r": managed_root, "b": backend_type,
-                 "e": 1 if enabled else 0, "u": user_flag, "k": new_kind, "du": new_uid, "dg": new_gid,
+                 "e": 1 if enabled else 0, "u": user_flag, "k": new_kind, "du": new_uid, "dg": new_gid, "site": new_site,
                  "now": utc_now_iso(), "actor": actor, "n": storage_name})
             after = self.get(storage_name)
             self._audit("update", storage_name, before, after, actor)

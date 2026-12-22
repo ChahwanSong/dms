@@ -24,7 +24,7 @@ def shared_client(db, settings):
 
 
 def _body(name, mount, root=None):
-    return {"storage_name": name, "mount_path": mount, "managed_root": root or mount, "backend_type": "nfs"}
+    return {"storage_name": name, "mount_path": mount, "managed_root": root or mount, "backend_type": "nfs", "site": "DC1"}
 
 
 # --- 순수 함수 -----------------------------------------------------------------------------------------------------------

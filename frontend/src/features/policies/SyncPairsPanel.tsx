@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useStorages } from "../storages/useStorages";
 import { scopeMeta, scopeOf } from "../storages/storageScope";
+import { siteOf } from "../storages/storageSite";
 import { useAddSyncPair, useRemoveSyncPair, useSyncPairs } from "./useSyncPairs";
 import { Card } from "../../components/ui/Card";
 import { ApiError } from "../../lib/api";
@@ -17,6 +18,11 @@ import type { Storage } from "../../lib/types";
 
 const keyOf = (src: string, dst: string) => JSON.stringify([src, dst]);
 const INERT_NOTE_ID = "sync-pairs-inert-note";
+// 격자 칸 공통 테두리: 오른쪽·아래만(바깥 상자가 위·왼쪽을 닫는다). border-collapse 는 쓰지 않는다 -- 고정 첫 열(sticky)이 가로로
+// 밀릴 때 합쳐진 테두리는 칸을 따라오지 않아 선이 사라진다. 끝 열·끝 행은 바깥 상자의 선과 겹치므로 뺀다(GRID) -- 음수 여백으로 겹치면
+// 상자가 1px 모자라, 스크롤바가 자리를 차지하는 브라우저에서 폭이 넉넉해도 가로·세로 막대가 함께 떴다(2026-12-22 리뷰).
+const CELL = "border-b border-r border-line";
+const GRID = "border-separate border-spacing-0 text-sm [&_tr>*:last-child]:border-r-0 [&_tbody_tr:last-child>*]:border-b-0";
 
 function openToUsers(s: Storage): boolean { return scopeOf(s) === "all"; }
 
@@ -25,6 +31,20 @@ function ScopeTag({ s }: { s: Storage }) {
   if (scope === "all") return null;
   const meta = scopeMeta(scope);
   return <span className={`block text-[11px] font-normal ${meta.text}`}>{meta.label}</span>;
+}
+
+/** 행·열 머리: 이름 + (작게) Site + 사용 범위. Site 는 nsync 의 Site 쌍 한도가 보는 값이라 함께 보인다(2026-12-22) -- 적히지 않은
+ *  스토리지는 생략한다(미지정 안내는 스토리지 화면·nsync 화면의 몫). 이름은 길 수 있어 폭을 묶고 아무 데서나 접는다 -- 한 줄로
+ *  두면 긴 이름 하나가 그 열을 화면 밖까지 늘렸다. */
+function HeadLabel({ s, className }: { s: Storage; className: string }) {
+  const site = siteOf(s);
+  return (
+    <span className={`block w-max break-keep [overflow-wrap:anywhere] ${className}`}>
+      {s.storage_name}
+      {site !== null && <span className="block text-[11px] font-normal text-ink/70">{site}</span>}
+      <ScopeTag s={s} />
+    </span>
+  );
 }
 
 export function SyncPairsPanel() {
@@ -68,53 +88,60 @@ export function SyncPairsPanel() {
   const loading = storagesQ.isLoading || pairsQ.isLoading;
   // 데이터가 아예 없을 때의 실패만 매트릭스를 대신한다 -- 토글 뒤 재조회가 잠깐 실패해도 이미 받은
   // 목록은 그대로 두고(react-query 는 실패한 재조회에서도 이전 data 를 유지한다) 경고만 얹는다.
-  const loadError = ((storagesQ.data === undefined ? storagesQ.error : null)
-    ?? (pairsQ.data === undefined ? pairsQ.error : null)) as ApiError | null;
+  // 이 화면은 이 구역이 본문의 전부라, 무엇을 못 읽었는지까지 말한다(둘 다면 둘 다).
+  const loadErrors = [["스토리지 목록을", storagesQ] as const, ["허용 쌍을", pairsQ] as const]
+    .filter(([, q]) => q.data === undefined && q.error !== null)
+    .map(([what, q]) => `${what} 불러오지 못했습니다: ${(q.error as ApiError).message}`);
   const refreshError = (storagesQ.error ?? pairsQ.error) as ApiError | null;
 
   return (
-    <section aria-labelledby="sync-pairs-title" className="space-y-3">
-      <div>
-        <h2 id="sync-pairs-title" className="text-lg font-semibold">사용자 Sync 허용 스토리지 쌍</h2>
-        <p className="mt-1 text-sm text-muted">
-          사용자는 여기서 허용한 <strong>소스 → 목적지</strong> 조합으로만 sync 할 수 있습니다. 기본은 전부
-          불가입니다. 방향이 있어 A → B 와 B → A 는 따로 허용하고, 같은 스토리지 안의 sync(A → A)도 하나의
-          쌍입니다. 관리자와 배치 작업은 이 목록과 관계없이 모든 조합을 쓸 수 있습니다. 체크하면 바로 저장됩니다.
-        </p>
-        <p className="mt-1 text-sm font-medium text-ink">
-          PV 주소는 PV 권한으로 판정 — 양쪽이 PV 주소인 sync 는 이 목록을 보지 않고, 요청자의 namespace 권한(rolebinding
-          &lt;ID&gt;-clusterrole-edit|admin)으로 판정합니다.
-        </p>
-      </div>
+    <section aria-labelledby="sync-pairs-title">
       <Card className="space-y-4">
-        {loading ? <p className="text-muted">불러오는 중…</p> : loadError ? (
-          <p className="text-bad">{loadError.message}</p>
+        <div>
+          <h2 id="sync-pairs-title" className="text-base font-semibold">사용자 Sync 허용 스토리지 쌍</h2>
+          <p className="mt-1 max-w-3xl break-keep text-sm text-ink/70">
+            사용자는 여기서 허용한 <strong className="font-medium text-ink">소스 → 목적지</strong> 조합으로만 sync 할 수 있습니다.
+            기본은 전부 불가입니다. 방향이 있어 A → B 와 B → A 는 따로 허용하고, 같은 스토리지 안의 sync(A → A)도 하나의
+            쌍입니다. 체크하면 바로 저장됩니다.
+          </p>
+        </div>
+        <ul className="list-disc space-y-1 rounded-lg bg-panel py-3 pl-8 pr-4 text-sm text-ink/80">
+          <li className="break-keep">관리자와 배치 작업은 이 목록과 관계없이 모든 조합을 쓸 수 있습니다.</li>
+          <li className="break-keep">
+            PV 주소는 PV 권한으로 판정 — 양쪽이 PV 주소인 sync 는 이 목록을 보지 않고, 요청자의 namespace 권한(rolebinding{" "}
+            <span className="[overflow-wrap:anywhere]">&lt;ID&gt;-clusterrole-edit|admin</span>)으로 판정합니다.
+          </li>
+        </ul>
+        {loading ? <p className="text-sm text-ink/70">불러오는 중…</p> : loadErrors.length > 0 ? (
+          <div className="space-y-1">
+            {loadErrors.map((m) => <p key={m} role="alert" className="break-keep text-sm text-bad">{m}</p>)}
+          </div>
         ) : storages.length === 0 ? (
-          <p className="text-muted">등록된 스토리지가 없습니다.</p>
+          <p className="text-sm text-ink/70">등록된 스토리지가 없습니다.</p>
         ) : (
           <>
             <p className="text-sm" aria-live="polite">
               허용된 쌍 <strong className="tabular-nums">{pairs.length}</strong>개
               {effectiveCount !== pairs.length && (
-                <span className="text-muted"> · 사용자에게 적용 중 {effectiveCount}개</span>
+                <span className="text-ink/70"> · 사용자에게 적용 중 {effectiveCount}개</span>
               )}
             </p>
             {error && <p role="alert" className="text-sm text-bad">{error}</p>}
             {!error && refreshError && (
-              <p className="text-sm text-bad">{`최신 목록을 다시 읽지 못했습니다(표시는 직전 값): ${refreshError.message}`}</p>
+              <p role="alert" className="break-keep text-sm text-bad">{`최신 목록을 다시 읽지 못했습니다(표시는 직전 값): ${refreshError.message}`}</p>
             )}
-            <div className="overflow-x-auto">
-              <table className="border-collapse text-sm">
+            {/* 첫 열(소스)은 가로로 밀려도 남는다 -- 스토리지가 많으면 오른쪽 칸이 어느 소스의 것인지 알 수 없었다 */}
+            <div className="w-fit max-w-full overflow-x-auto rounded-lg border border-line">
+              <table className={GRID}>
                 <caption className="sr-only">행은 소스 스토리지, 열은 목적지 스토리지입니다</caption>
                 <thead>
                   <tr>
-                    <th scope="col" className="border border-line bg-panel px-3 py-2 text-left text-xs font-medium text-muted">
-                      소스 ↓ · 목적지 →
+                    <th scope="col" className={`${CELL} sticky left-0 z-10 bg-panel px-3 py-2 text-left text-xs font-medium text-ink/70`}>
+                      <span className="whitespace-nowrap">소스 ↓ · 목적지 →</span>
                     </th>
                     {storages.map((d) => (
-                      <th key={d.storage_name} scope="col"
-                          className="border border-line bg-panel px-3 py-2 text-center font-medium whitespace-nowrap">
-                        {d.storage_name}<ScopeTag s={d} />
+                      <th key={d.storage_name} scope="col" className={`${CELL} bg-panel px-3 py-2 text-center align-bottom font-medium`}>
+                        <HeadLabel s={d} className="mx-auto min-w-[4rem] max-w-[9rem]" />
                       </th>
                     ))}
                   </tr>
@@ -122,8 +149,8 @@ export function SyncPairsPanel() {
                 <tbody>
                   {storages.map((s) => (
                     <tr key={s.storage_name}>
-                      <th scope="row" className="border border-line bg-panel px-3 py-2 text-left font-medium whitespace-nowrap">
-                        {s.storage_name}<ScopeTag s={s} />
+                      <th scope="row" className={`${CELL} sticky left-0 z-10 bg-panel px-3 py-2 text-left font-medium`}>
+                        <HeadLabel s={s} className="max-w-[8rem] sm:max-w-[18rem]" />
                       </th>
                       {storages.map((d) => {
                         const k = keyOf(s.storage_name, d.storage_name);
@@ -131,14 +158,16 @@ export function SyncPairsPanel() {
                         const checked = busy ? pending[k] : allowed.has(k);
                         const inert = !effective(s.storage_name, d.storage_name);
                         return (
-                          <td key={d.storage_name}
-                              className={`border border-line px-3 py-2 text-center ${
-                                inert ? "bg-panel" : checked ? "bg-okbg" : ""}`}>
-                            <input type="checkbox" className="h-4 w-4 cursor-pointer align-middle accent-accent"
-                                   aria-label={`${s.storage_name} → ${d.storage_name} 허용`}
-                                   aria-describedby={inert ? INERT_NOTE_ID : undefined}
-                                   checked={checked} disabled={busy}
-                                   onChange={(e) => toggle(s.storage_name, d.storage_name, e.target.checked)} />
+                          <td key={d.storage_name} className={`${CELL} p-0 text-center ${
+                            inert ? "bg-panel" : checked ? "bg-okbg" : ""}`}>
+                            {/* 칸 전체가 누르는 자리다(16px 체크 상자만으로는 작다) */}
+                            <label className={`flex min-h-[2.75rem] items-center justify-center px-3 py-2 ${busy ? "" : "cursor-pointer"}`}>
+                              <input type="checkbox" className="h-4 w-4 cursor-pointer accent-accent"
+                                     aria-label={`${s.storage_name} → ${d.storage_name} 허용`}
+                                     aria-describedby={inert ? INERT_NOTE_ID : undefined}
+                                     checked={checked} disabled={busy}
+                                     onChange={(e) => toggle(s.storage_name, d.storage_name, e.target.checked)} />
+                            </label>
                           </td>
                         );
                       })}
@@ -147,21 +176,21 @@ export function SyncPairsPanel() {
                 </tbody>
               </table>
             </div>
-            <p id={INERT_NOTE_ID} className="text-xs text-muted">
+            <p id={INERT_NOTE_ID} className="max-w-3xl break-keep text-xs text-ink/70">
               회색 칸: 관리자 전용·완전 비활성 스토리지가 낀 조합 — 허용해 두어도 사용자에게는 적용되지
               않습니다(스토리지 사용 범위를 「전체 사용」으로 바꾸면 그때부터 적용).
             </p>
             {pairs.length > 0 && (
-              <div>
+              <div className="border-t border-line pt-4">
                 <h3 className="text-sm font-medium">허용된 쌍</h3>
                 <ul aria-label="허용된 쌍 목록" className="mt-2 flex flex-wrap gap-2">
                   {pairs.map((p) => {
                     const on = effective(p.source_storage, p.destination_storage);
                     return (
                       <li key={keyOf(p.source_storage, p.destination_storage)}
-                          className={`rounded-full border px-2.5 py-1 text-xs ${
-                            on ? "border-ok/30 bg-okbg text-ok" : "border-line bg-panel text-muted"}`}>
-                        {p.source_storage} → {p.destination_storage}{on ? "" : " (사용자 미적용)"}
+                          className={`break-keep rounded-lg border px-2.5 py-1 text-xs [overflow-wrap:anywhere] ${
+                            on ? "border-ok/30 bg-okbg text-ok" : "border-line bg-panel text-ink/70"}`}>
+                        {p.source_storage} → {p.destination_storage}{!on && <>{" "}<span className="whitespace-nowrap">(사용자 미적용)</span></>}
                       </li>
                     );
                   })}

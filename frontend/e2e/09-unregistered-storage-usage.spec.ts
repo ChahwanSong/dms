@@ -73,7 +73,7 @@ test.describe("E10 — 사용량 분석 미등록 스토리지", () => {
     // 1) 시드와 같은 마운트로 새 스토리지를 등록하고 Ready 를 기다린다.
     const mount = await seedMount(page);
     const created = await page.request.post("/api/admin/storages", {
-      data: { storage_name: OLD, mount_path: mount, managed_root: mount, backend_type: "gpfs" } });
+      data: { storage_name: OLD, mount_path: mount, managed_root: mount, backend_type: "gpfs", site: "e2e" } });
     expect(created.status(), await created.text()).toBe(201);
     refreshAgent(mount);
     await expect.poll(async () => {

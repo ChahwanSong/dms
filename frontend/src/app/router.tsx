@@ -23,7 +23,10 @@ import { AuditLog } from "../features/audit/AuditLog";
 import { SecurityPage } from "../features/security/SecurityPage";
 import { MailSettingsPage } from "../features/mail/MailSettingsPage";
 import { PortalSettingsPage } from "../features/portal/PortalSettingsPage";
-import { PoliciesList } from "../features/policies/PoliciesList";
+import { PolicyPage } from "../features/policies/PolicyPage";
+import { SyncPairsPage } from "../features/policies/SyncPairsPage";
+import { POLICY_BASE_PATH, SYNC_PAIRS_PATH, policyToolPath } from "../features/policies/PolicyTabs";
+import { POLICY_TOOLS } from "../features/policies/policyText";
 import { DenylistList } from "../features/denylist/DenylistList";
 import { ControlStatePage } from "../features/control/ControlStatePage";
 import { ArtifactBasePage } from "../features/control/ArtifactBasePage";
@@ -106,7 +109,15 @@ export function AppRouter() {
           <Route path="/admin/security" element={<RequireRole role="admin"><AppShell><SecurityPage /></AppShell></RequireRole>} />
           <Route path="/admin/mail" element={<RequireRole role="admin"><AppShell><MailSettingsPage /></AppShell></RequireRole>} />
           <Route path="/admin/portal" element={<RequireRole role="admin"><AppShell><PortalSettingsPage /></AppShell></RequireRole>} />
-          <Route path="/admin/policies" element={<RequireRole role="admin"><AppShell><PoliciesList /></AppShell></RequireRole>} />
+          {/* 정책(2026-12-22): 도구마다 한 화면 + 사용자 Sync 허용 쌍(탭 PolicyTabs). 개요가 없어 /admin/policies(사이드바·옛 링크)와
+              모르는 하위 주소는 첫 도구 dsync 로 옮긴다(replace -- 뒤로 가기가 이동 화면에 걸리지 않게). 역할 판정은 옮긴 뒤 그 화면의
+              RequireRole 이 한다. 정적 경로가 「/*」보다 구체적이라 순서와 무관하게 먼저 잡힌다. */}
+          {POLICY_TOOLS.map((tool) => (
+            <Route key={tool} path={policyToolPath(tool)}
+                   element={<RequireRole role="admin"><AppShell><PolicyPage tool={tool} /></AppShell></RequireRole>} />
+          ))}
+          <Route path={SYNC_PAIRS_PATH} element={<RequireRole role="admin"><AppShell><SyncPairsPage /></AppShell></RequireRole>} />
+          <Route path={`${POLICY_BASE_PATH}/*`} element={<Navigate to={policyToolPath(POLICY_TOOLS[0])} replace />} />
           <Route path="/admin/denylist" element={<RequireRole role="admin"><AppShell><DenylistList /></AppShell></RequireRole>} />
           <Route path="/admin/control" element={<RequireRole role="admin"><AppShell><ControlStatePage /></AppShell></RequireRole>} />
           <Route path="/admin/artifact-base" element={<RequireRole role="admin"><AppShell><ArtifactBasePage /></AppShell></RequireRole>} />

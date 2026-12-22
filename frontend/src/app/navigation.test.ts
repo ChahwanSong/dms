@@ -67,6 +67,17 @@ test("마운트 현황은 스토리지의 하위 경로지만 자기 항목만 �
   expect(activeNavPath("/admin/storages")).toBe("/admin/storages");
 });
 
+// 정책은 사이드바 항목 하나이고 다섯 화면은 화면 안 탭이다(2026-12-22) -- 하위에서도 「정책」이 켜지고 크럼 끝은 탭 라벨이다.
+test.each([
+  ["/admin/policies/dsync", "dsync"], ["/admin/policies/nsync", "nsync"], ["/admin/policies/scan", "scan"],
+  ["/admin/policies/rm", "rm"], ["/admin/policies/sync-pairs", "사용자 Sync 허용 쌍"],
+])("정책 하위 화면 %s 의 크럼 끝은 「%s」이고 「정책」 항목이 켜진다", (path, label) => {
+  const crumbs = breadcrumbFor(path);
+  expect(crumbs.map((c) => c.label)).toEqual(["HOME", "DMS", "관리", "정책", label]);
+  expect(crumbs[3].path).toBe("/admin/policies");
+  expect(activeNavPath(path)).toBe("/admin/policies");
+});
+
 test("adminOnly 표시가 기존 isAdmin 게이트와 일치한다", () => {
   // 비관리자에게는 /jobs·/jobs/new 만 보인다 -- 그룹 또는 항목의 adminOnly 로
   // 같은 게이트가 재현돼야 한다(항목이 새 통로로 새면 안 된다).
