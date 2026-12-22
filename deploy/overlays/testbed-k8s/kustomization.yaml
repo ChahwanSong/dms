@@ -102,6 +102,8 @@
 #   d65 = 정책 기본값·배치 지정 상한 분리(policies 두 칸 — 자동 마이그레이션) · 줄어든 단계 표시 — dms 만(2026-12-15).
 #   d66 = 그 후속(dms-ssc 이식 검토의 넷 — 노드 동점은 상한을 아는 쪽·kind 계약·nsync 접근 이름·시험) — dms 만(2026-12-15).
 #   d67 = 겹치는 nsync 에도 집합 동점 규칙(조합 넷의 잡 전체 값 비교 — 사용자 결정) — dms 만(2026-12-15).
+#   d68 = 스토리지 Site(위치) 등록 필수 · 정책 화면 탭 분리 · nsync Site 쌍별 추가 한도 · 대시보드 노드/리소스 기본 1h — dms 만
+#        (storages.site 칸·nsync_site_limits 표 자동 마이그레이션)(2026-12-22).
 #   태그 bump = 아래 newTag(+ patch-config.yaml 의 DMS_JOB_IMAGE) 커밋 — **dms-k8s 에서만** 한다(2026-10-22 브랜치 분리 뒤
 #   빌드 소스는 /home/mason/dms-dev/dms-k8s 체크아웃 = origin/dms-k8s, main 은 이 클러스터와 무관).
 #   ssc 클러스터의 오버레이(overlays/testbed)는 dms-ssc 브랜치에만 있다(2026-10-26 이 브랜치에서 지웠다 — 체리픽 충돌·엉뚱한 태그 방지).
@@ -132,7 +134,7 @@ resources:
 images:
   - name: set-by-overlay.invalid/dms
     newName: 10.112.0.50:5000/dms
-    newTag: d67
+    newTag: d68
   - name: set-by-overlay.invalid/dms-agent
     newName: 10.112.0.50:5000/dms-agent
     newTag: d61

@@ -337,7 +337,9 @@ CACERT=$HOME/dms-dev/testbed/files/tls/ca.crt sh deploy/install.sh --context dms
 - 데이터 root 는 `/dms_shared` 와 겹치지 않아 등록 가드(422 `storage_overlaps_dms_state`)에 걸리지 않는다.
 - 스토리지 기본 소유는 전부 0:0 이다(사용자 관리 — §1 의 5).
 - Site(위치)는 새로 등록할 때 필수다(2026-12-22, 없으면 422 `storage_site_required`). 위 여섯은 그 전에 등록돼 「미지정」으로 시작했다 — 값은 사용자가
-  포탈 「수정」에서 채운다(§1 의 5 — 실증으로 넣은 값은 되돌린다).
+  포탈 「수정」에서 채운다(§1 의 5 — 실증으로 넣은 값은 되돌린다. API 로는 「미지정」으로 못 돌아가므로 DB 에서 그 행만 NULL 로).
+- 2026-12-22 라이브의 `cephfs-third`·`cephfs-secondary` 는 `managed_root` 가 표와 달리 `mount_path` 그대로다 — 직접 경로를 낼 때 `managed/…` 로 적는다.
+- **nsync 를 cordon 없이 돌리는 조합**: `cephfs-third`(w1 에만) → `cephfs-secondary`(w2 에만), 반대 방향도 된다. 함께 마운트한 노드가 없어 nsync 로 계획된다.
 
 ### 5-2. 정책·허용 쌍
 
