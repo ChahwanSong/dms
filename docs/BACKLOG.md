@@ -999,10 +999,10 @@ testbed 저장소. 2026-11-06 신규 테스트베드 항목(9·10·12·13 워커
 - 📝 (선택) **testbed-k8s `values.env` 에 `PORTAL_VIP=10.10.10.1`** — 설치기 S12·`verify.sh` 의 VIP 경유 readyz 가 edge 경로를 보게(지금은 env 를
   줄 때만 본다). 렌더·설치기 테스트 영향 확인 뒤. (`PORTAL_DOMAIN=dms-k8s.local` 은 2026-11-16 부터 입구 Ingress host 라 고정 오버레이도 필수 — 이미 들어
   있어 S8·S12 의 `ingress-probe.sh` 는 env 없이 돈다.)
-- 🔧 **테스트베드 `/data/k8s_pv` export 의 no_root_squash 노출 완화(보안 리뷰)** — testbed 저장소 `scripts/nfs-pv-export.sh` 가 dmsk8s 세 노드
-  (10.10.10.20-22)에 rw·no_root_squash 로 연다(root 잡이 PV 디렉터리를 만지는 실증 전제). 같은 망의 그 세 IP 에서 root 로 마운트하면 모든 PV
-  데이터를 읽고 쓸 수 있다. 처방 후보: 실증 기간에만 켜는 make 타깃, export 를 워커(.21·.22)로만 좁히기(cp1 제외), 실증 데이터 상한(1GiB) 유지.
-  프로덕션 GPFS·OneFS 는 사이트 스토리지 정책 소관(DMS 노드만 root 마운트).
+- 📝 **테스트베드 `/data/k8s_pv` export 의 no_root_squash 노출 — 남은 것은 그 볼륨 안뿐(2026-12-22)** — VM 의 root 가 NFS 핸들을 위조해 **호스트 루트 파일시스템**에 닿을 여지는 없앴다:
+  testbed 가 export 다섯을 각각 자기 파일시스템(미리 할당한 ext4 이미지)으로 옮겼다(testbed `docs/ARCHITECTURE.md` §5.1 · `docs/nfs-volumes-runbook.md`). 남은 것: dmsk8s 세 노드
+  (10.10.10.20-22)의 root 는 그 export 안의 모든 PV 데이터를 읽고 쓴다(root 잡이 PV 디렉터리를 만지는 실증 전제). 더 좁히려면 클라이언트를 워커(.21·.22)로만(cp1 제외 — csi-nfs
+  controller 가 cp1 에서도 마운트하니 함께 본다). 프로덕션 GPFS·OneFS 는 사이트 스토리지 정책 소관(DMS 노드만 root 마운트).
 - 📝 **동적 PV 의 VOLUME 은 PVC 를 다시 만들면 바뀐다** — 테스트베드 실데이터 픽스처(`tests/fixtures/k8s/testbed-*.json`)는 그 시점
   사본이라 라이브와 달라질 수 있다(테스트는 사본만 본다). 경로 맵 다시 뽑기: testbed `scripts/tbinfo_pv.py pv-node-paths`.
 - 📝 **csi-snapshotter 사이드카의 watch 오류 로그** — VolumeSnapshot CRD 를 일부러 설치하지 않아 csi-nfs-controller 가 로그를 계속 낸다(재시작 0,
