@@ -9,7 +9,7 @@ import pytest
 from dms.db import load_json
 from dms.domain import DomainValidationError
 from dms.repositories import Repositories
-from dms.repositories.storages import SITE_MAX, normalize_site
+from dms.repositories.storages import SITE_MAX, SiteChangeForbidden, normalize_site
 
 ADMIN = {"Authorization": "Bearer tok-shared"}
 PATHS = {"mount_path": "/mnt/ceph", "managed_root": "/mnt/ceph/dms", "backend_type": "cephfs"}
@@ -19,8 +19,13 @@ def _post(client, name="ceph-a", **kw):
     return client.post("/api/admin/storages", json={"storage_name": name, **PATHS, **kw}, headers=ADMIN)
 
 
-def _put(client, name="ceph-a", **kw):
-    return client.put(f"/api/admin/storages/{name}", json={**PATHS, "enabled": True, **kw}, headers=ADMIN)
+def _put(client, name="ceph-a", headers=ADMIN, **kw):
+    return client.put(f"/api/admin/storages/{name}", json={**PATHS, "enabled": True, **kw}, headers=headers)
+
+
+def _login_admin(client, name="ops1"):
+    client.app.state.repos.accounts.create(name, "pw", "admin")
+    assert client.post("/api/auth/login", json={"username": name, "password": "pw"}).status_code == 200
 
 
 # --- 정규화 -----------------------------------------------------------------------------------------
@@ -112,6 +117,24 @@ def test_repo_update_keep_reads_the_locked_row_not_the_earlier_read(db, monkeypa
     assert repos.storages.update("s1", **PATHS, enabled=True, actor="ops")["site"] == "DC2"
 
 
+def test_repo_site_change_gate_judges_the_locked_row(db, monkeypatch):
+    # 미지정으로 읽은 직후 관리자가 Site 를 채웠다 -- 먼저 읽은 값으로 판정하면 「처음 채우기」로 보고 그 값을 덮는다.
+    repos = Repositories(db)
+    repos.storages.create(storage_name="s1", **PATHS, actor="ops")
+    real, raced = repos.storages.get, []
+
+    def get(name):
+        row = real(name)
+        if not raced:
+            raced.append(1)
+            db.execute("UPDATE storages SET site = 'DC1' WHERE storage_name = 's1'")
+        return row
+    monkeypatch.setattr(repos.storages, "get", get)
+    with pytest.raises(SiteChangeForbidden):
+        repos.storages.update("s1", **PATHS, enabled=True, actor="token:shared-token", site="DC2", allow_site_change=False)
+    assert real("s1")["site"] == "DC1"
+
+
 # --- 등록·수정 라우트 ---------------------------------------------------------------------------------
 
 def test_create_requires_a_site_with_the_reason_code(client):
@@ -139,12 +162,12 @@ def test_put_omission_and_null_keep_the_site_and_blank_is_refused(client):
     for kw in ({"user_enabled": False}, {"site": None}):
         r = _put(client, **kw)
         assert r.status_code == 200 and r.json()["site"] == "DC1", kw
-    r = _put(client, site="DC2")
-    assert r.status_code == 200 and r.json()["site"] == "DC2"
+    r = _put(client, site="DC1")                                    # 같은 값을 다시 보내는 것은 바꾸는 것이 아니다
+    assert r.status_code == 200 and r.json()["site"] == "DC1"
     for bad, code in (("", "storage_site_required"), ("   ", "storage_site_required"), ("x\x00", "invalid_storage_site")):
         r = _put(client, site=bad)
         assert (r.status_code, r.json()["detail"]) == (422, code)
-    assert client.app.state.repos.storages.get("ceph-a")["site"] == "DC2"
+    assert client.app.state.repos.storages.get("ceph-a")["site"] == "DC1"
 
 
 def test_unassigned_legacy_row_stays_unassigned_until_a_site_is_given(client):
@@ -162,8 +185,45 @@ def test_site_change_is_allowed_while_a_request_is_active(client):
     repos.requests.create(operation="scan", requester_id="ops", actor="ops", resource_key="k", priority="mid",
                           payload={"storage": "ceph-a", "target": "t"}, auth_method="session")
     assert _put(client, mount_path="/mnt/other", managed_root="/mnt/other").json()["detail"] == "storage_in_use_path_change"
-    r = _put(client, site="DC2")
+    _login_admin(client)
+    r = _put(client, headers={}, site="DC2")
     assert r.status_code == 200 and r.json()["site"] == "DC2"
+
+
+def test_changing_a_recorded_site_needs_a_session(client, db):
+    # nsync Site 쌍 한도는 Site 이름에 걸리고 그 변경은 세션 전용이다 -- 모든 노드 에이전트가 가진 공유 토큰이 스토리지의 Site 를
+    # 바꾸면 한도를 두고 쌍만 벗어난다(2026-12-22 사용자 결정: 이미 적힌 Site 의 변경만 막는다).
+    _post(client, site="DC1")
+    repos = client.app.state.repos
+    before = repos.storages.get("ceph-a")
+    audits = db.query_one("SELECT COUNT(*) AS n FROM audit_log")["n"]
+    for headers in (ADMIN, {**ADMIN, "x-dms-actor": "node:storage-01"}):
+        # 대소문자만 달라도 다른 Site 다. 같은 PUT 의 다른 칸(비활성화)도 함께 거부된다 -- 절반만 저장하지 않는다.
+        for kw in ({"site": "DC2"}, {"site": "dc1"}, {"site": "DC2", "enabled": False}):
+            r = _put(client, headers=headers, **kw)
+            assert (r.status_code, r.json()["detail"]) == (403, "admin_session_required"), kw
+    assert repos.storages.get("ceph-a") == before
+    assert db.query_one("SELECT COUNT(*) AS n FROM audit_log")["n"] == audits
+    # 바꾸는 것이 아니면 토큰도 그대로 된다: 생략·null·같은 값(정규화 뒤), 비상 비활성화.
+    for kw in ({}, {"site": None}, {"site": " DC1 "}, {"enabled": False}):
+        r = _put(client, **kw)
+        assert r.status_code == 200 and r.json()["site"] == "DC1", kw
+    assert repos.storages.get("ceph-a")["enabled"] == 0
+    # 포탈(세션 관리자)은 바꿀 수 있다 -- 특권 목록 밖의 관리자도.
+    _login_admin(client)
+    r = _put(client, headers={}, site="DC2")
+    assert r.status_code == 200 and (r.json()["site"], r.json()["updated_by"]) == ("DC2", "ops1")
+
+
+@pytest.mark.parametrize("unset", [None, "", "  "])
+def test_token_may_fill_an_unassigned_site_once(client, db, unset):
+    # 미지정(NULL -- 변조된 빈칸도 쌍 한도는 미지정으로 읽는다)을 채우면 한도가 걸리기 시작할 뿐 풀리지 않는다. 채운 뒤에는 막힌다.
+    client.app.state.repos.storages.create(storage_name="ceph-a", **PATHS, actor="seed")
+    db.execute("UPDATE storages SET site = :s WHERE storage_name = 'ceph-a'", {"s": unset})
+    r = _put(client, site="본사")
+    assert r.status_code == 200 and r.json()["site"] == "본사"
+    assert _put(client, site="DC2").status_code == 403
+    assert client.app.state.repos.storages.get("ceph-a")["site"] == "본사"
 
 
 def test_user_storage_list_does_not_carry_the_site(client):

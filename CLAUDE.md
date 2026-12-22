@@ -57,7 +57,8 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
   k8s 연동 변경(호출 노드·주기, 클러스터 등록·주소·토큰·TLS·삭제, StorageClass 매핑 — 2026-10-25, `routes_k8s`)·노드 기록 삭제(
   `DELETE /api/admin/nodes/{name}` — 2026-11-25, `node_forget`)·nsync Site 쌍 한도 저장·삭제(2026-12-22, `routes_nsync_site_limits`)은
   `auth.require_session_admin`(`admin_session_required`). 그런 새 변경 라우트를 만들면 `require_admin` 이 아니라
-  이 의존성을 쓴다. 특권 목록(env `DMS_PRIVILEGED_REQUESTERS` ∪ 계정 화면 부여, 2026-10-12 — 자격 판정은 `privileged.privileged_names`,
+  이 의존성을 쓴다. 이미 적힌 스토리지 Site 를 다른 값으로 바꾸는 PUT 도 같은 403 이지만 라우트는 `require_admin` 그대로다(2026-12-22,
+  `SiteChangeForbidden` — 처음 채우기·생략·같은 값과 그 밖의 스토리지 수정은 토큰도 된다). 특권 목록(env `DMS_PRIVILEGED_REQUESTERS` ∪ 계정 화면 부여, 2026-10-12 — 자격 판정은 `privileged.privileged_names`,
   계정 보호는 `privileged.protected_names`(비활성 부여 계정 포함)를 거친다) 이름 계정은 특권 세션 관리자만
   관리(`guard_privileged_account`). admin 역할만으로
   root 자격을 주지 마라 — 자격 부여는 특권 세션 관리자만(`routes_accounts.set_root_grant`). 배치 sync·rm 자식은 배치
@@ -212,9 +213,9 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 
 ## 테스트·검증
 
-- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~11분, 7472+ passed · 32 skipped — 2026-12-22 스토리지 Site·nsync Site 쌍 한도(d68) 기준)
+- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~11분, 7477+ passed · 32 skipped — 2026-12-22 Site 변경 게이트(d69) 기준)
 - 프론트: `cd frontend && npx vitest run` (2847+ passed, 154 파일 — 2026-12-22 d68 기준) · `npx tsc -b`
-- e2e(실 브라우저): `cd frontend && npm run test:e2e` (57 passed, 24 spec — 빌드 포함, 2026-12-22 d68 기준 — SQLite 하네스 흔들림은 BACKLOG) — **CI 없음, 수기 게이트**(이미지 빌드 전 게이트는
+- e2e(실 브라우저): `cd frontend && npm run test:e2e` (58 passed, 24 spec — 빌드 포함, 2026-12-22 d69 기준 — SQLite 하네스 흔들림은 BACKLOG) — **CI 없음, 수기 게이트**(이미지 빌드 전 게이트는
   `deploy/README.md` §8 「이미지 빌드 전 게이트」)
 - 배포 문서·스크립트 계약: 절 번호·출력 문구를 바꾸면 `tests/test_ingress_contract.py`·`test_install_stages.py`·`test_addons_render.py` 등이
   본다 — 번호를 옮기면 가리키는 곳(설치기 출력·주석·다른 문서)을 같은 커밋에서 고치고 `deploy/README.md` 부록 Z 에 대응을 남긴다.

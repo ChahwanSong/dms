@@ -9,6 +9,7 @@ import { assertLayoutSane } from "./helpers/layout";
 //   ② 등록한 스토리지의 Site 가 추가 창의 선택지로 오고, 실 서버가 저장·수정·삭제한 행이 표와 API 에 같은 값으로 남는가 -- Site
 //      이름의 「/」·「&」·한글이 삭제 쿼리를 온전히 지나는가
 //   ③ 공유 토큰(모든 노드 에이전트가 가진 Bearer)으로는 한도를 더하거나 지울 수 없는가(403 admin_session_required)
+//      -- 이미 적힌 스토리지 Site 도 토큰으로는 못 바꾸고(쌍만 벗어나는 길), 포탈 「수정」 창으로는 그대로 바뀌는가
 //   ④ 긴 Site 이름의 행이 있어도 문서가 넘치지 않고(L1), 1280 미만에서는 쌍마다 한 칸이라 이름·수정·삭제가 가로로 밀지 않고 보이며,
 //      두 창이 뷰포트 안에 드는가
 // 한도가 nsync 계획에 걸리는 것 자체는 파이썬 단위 시험의 몫이다(하네스는 노드 1대라 nsync 가 돌지 않는다).
@@ -173,5 +174,26 @@ test.describe.serial("E24 — 정책 탭·Site 쌍별 추가 한도", () => {
         await expect(dlg).toBeHidden();
       }
     }
+  });
+
+  test("이미 적힌 스토리지 Site 는 공유 토큰으로 못 바꾸고, 포탈의 「수정」 창으로는 바뀐다", async ({ page }) => {
+    const siteOf = async () => ((await (await page.request.get("/api/admin/storages")).json()) as { storage_name: string; site: string | null }[])
+      .find((s) => s.storage_name === OTHER)?.site;
+    const body = { mount_path: `/mnt/${OTHER}`, managed_root: `/mnt/${OTHER}`, backend_type: "nfs", enabled: true };
+    const headers = { authorization: `Bearer ${SHARED_TOKEN}` };
+    const denied = await page.request.put(`/api/admin/storages/${OTHER}`, { headers, data: { ...body, site: "DC9" } });
+    expect(denied.status(), await denied.text()).toBe(403);
+    expect(((await denied.json()) as { detail: string }).detail).toBe("admin_session_required");
+    const kept = await page.request.put(`/api/admin/storages/${OTHER}`, { headers, data: body });       // Site 를 안 바꾸는 수정은 토큰도 된다
+    expect(kept.status(), await kept.text()).toBe(200);
+    expect(await siteOf()).toBe(FAR);
+
+    await page.goto("/admin/storages");
+    await page.getByRole("row").filter({ hasText: OTHER }).getByRole("button", { name: "수정", exact: true }).click();
+    const dlg = page.getByRole("dialog", { name: "스토리지 수정" });
+    await dlg.getByRole("textbox", { name: "Site (위치)" }).fill("DC9");
+    await dlg.getByRole("button", { name: "저장", exact: true }).click();
+    await expect(dlg).toBeHidden();
+    expect(await siteOf()).toBe("DC9");
   });
 });

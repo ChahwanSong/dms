@@ -2368,7 +2368,7 @@ GET 한 값에서 바꿀 칸만 고쳐 전 필드를 보낸다(빠진 칸은 NUL
 - 진행 중인 작업이 쓰는 스토리지는 삭제가 409 `storage_in_use` 다(대신 사용 범위를 「비활성」으로). `mount_path`·`managed_root`·`backend_type` 변경도
   409 `storage_in_use_path_change` 로 막힌다(미리보기와 실행 경로가 갈라지지 않게 — 작업이 끝난 뒤 다시, `routes_storages.update_storage`). 일시중단된
   배치가 쓰는 스토리지도 같다 — 저절로 끝나지 않으므로 그 배치를 재시작해 끝내거나 취소한다. 사용 범위·
-  종류·기본 소유·Site 는 진행 중에도 바꿀 수 있다(Site 는 이후 계획되는 작업부터 적용된다. PUT 에서 `site` 를 빼거나 `null` 이면 지금 값 유지. 비상 차단 = 비활성화. 기본 소유를 바꾸면 아직 실행되지 않은 그 PV 목적지 sync 는 `storage_owner_changed` — 6-5).
+  종류·기본 소유·Site 는 진행 중에도 바꿀 수 있다(Site 는 이후 계획되는 작업부터 적용된다. PUT 에서 `site` 를 빼거나 `null` 이면 지금 값 유지. **이미 적힌 Site 를 다른 값으로 바꾸는 것은 포탈에 로그인한 관리자만** — 공유 토큰은 403 `admin_session_required`, 「미지정」을 처음 채우는 것은 토큰도 된다(2026-12-22, §10-4). 비상 차단 = 비활성화. 기본 소유를 바꾸면 아직 실행되지 않은 그 PV 목적지 sync 는 `storage_owner_changed` — 6-5).
 - API 로 할 때는 공유 토큰 Bearer 만 싣는다. **`x-dms-actor` 헤더는 넣지 않는다**(400 `invalid_actor` — §3b-3):
 
   ```sh
@@ -2460,8 +2460,8 @@ curl --noproxy '*' -sf -X PUT "$API/api/admin/policies/$TOOL" -H @"$AUTH" -H 'co
   `site_limit_empty`). dsync 로 도는 sync 에는 걸리지 않는다.
 - **Site 가 「미지정」인 스토리지가 끼면 걸리지 않는다**(거부하지도 않는다). 업그레이드한 사이트는 기존 스토리지의 Site 부터 채운다. Site 이름을 바꾸거나 스토리지를 지워도 한도의 쌍은
   따라 바뀌지 않는다 — 표가 「이 Site 를 쓰는 스토리지가 없어 지금은 걸리는 작업이 없음」으로 알린다. 등록된 스토리지가 쓰지 않는 이름으로는 쌍을 새로 만들 수 없다(422 `unknown_site`).
-- 추가·수정·삭제는 **세션 관리자만**이다(공유 토큰은 조회만 — 403 `admin_session_required`, §10-4). 완전한 경계는 아니다: 토큰은 스토리지 PUT 으로 Site 를 바꿔 쌍을 벗어날 수
-  있다(기존 능력 — 감사 행에 남는다).
+- 추가·수정·삭제는 **세션 관리자만**이다(공유 토큰은 조회만 — 403 `admin_session_required`, §10-4). 이미 적힌 스토리지 Site 를
+  바꾸는 것도 같은 403 이다(쌍을 벗어나는 길). 완전한 경계는 아니다: 토큰은 스토리지를 지우고 다른 Site 로 다시 등록할 수 있다(진행 중 작업이 있으면 409, 허용 쌍도 함께 지워지고 감사 행이 남는다).
 - 바뀐 한도·Site 는 이후 계획되는 작업부터 적용된다(이미 계획된 작업은 그대로). 실제로 줄였으면 실행 도구 줄 아래의 「Site 쌍 한도 N(본사→DC2)」 단계와 진단 이벤트
   `fanout_clamped_to_site_pair` 에 보인다.
 - **롤아웃**: dms 이미지만 바뀐다(에이전트·잡 이미지는 그대로). 마이그레이션이 `storages.site` 칸(기존 행 NULL)과 `nsync_site_limits` 표를 더하고, 둘 다 옛 이미지에 무해하다.
@@ -3108,11 +3108,11 @@ dms-k8s 는 **k8s 신원 모드 전용**이다. 동작의 근거는 `docs/ARCHIT
 
 | 되는 것(`require_admin`) | 안 되는 것 |
 |---|---|
-| 관리 조회 전반(`GET /api/admin/...` — 계정·메일 설정·k8s 연동·릴리스 대상·작업 정리 상태 등) | 계정 변경 — 403 `accounts_session_required`(생성·역할·비활성화·삭제·root 부여·관리자 비밀번호 재설정·인증 잠금 해제) |
-| 스토리지 등록·수정·삭제(Site 포함), 정책(기본값 변경, 배치 지정 상한 낮추기·비우기), nsync Site 쌍 한도 조회, 허용 쌍 | 빌드·릴리스·컨트롤 상태·아티팩트 경로 변경·레지스트리 이미지 삭제·작업(요청) 삭제·배치 기록 삭제·배치 스케줄 삭제·정책 배치 지정 상한 올리기(저장할 상한 > 지금 실효 상한, 2026-12-15 — §6-4, 그 상한은 특권 배치의 실효 자원이다) — 403 `admin_session_required`(`auth.require_session_admin`, 상한 올리기는 `routes_policies`)·nsync Site 쌍 한도 추가·수정·삭제(2026-12-22, §6-4 — 같은 403) |
-| 노드 배치 제외(`PUT /api/admin/nodes/{name}/exclusion`), 포탈 부제 | 메일 설정 저장·연결 확인·테스트 메일 — 403 `mail_settings_session_required` |
+| 관리 조회 전반(`GET /api/admin/...` — 계정·메일 설정·k8s 연동·릴리스 대상·작업 정리 상태 등), 모든 사람의 작업·로그·결과 파일(role admin — `routes_jobs._owned_job`) | 계정 변경 — 403 `accounts_session_required`(생성·역할·비활성화·삭제·root 부여·관리자 비밀번호 재설정·인증 잠금 해제) |
+| 스토리지 등록·수정·삭제(「미지정」 Site 처음 채우기 포함), 정책(기본값 변경, 배치 지정 상한 낮추기·비우기), nsync Site 쌍 한도 조회, 허용 쌍 | 빌드·릴리스·컨트롤 상태·아티팩트 경로 변경·레지스트리 이미지 삭제·작업(요청) 삭제·배치 기록 삭제·배치 스케줄 삭제·노드 기록 삭제(`DELETE /api/admin/nodes/{name}`)·미등록 스토리지 스캔 기록 정리·정책 배치 지정 상한 올리기(저장할 상한 > 지금 실효 상한, 2026-12-15 — §6-4, 그 상한은 특권 배치의 실효 자원이다) — 403 `admin_session_required`(`auth.require_session_admin`, 상한 올리기는 `routes_policies`)·nsync Site 쌍 한도 추가·수정·삭제, 이미 적힌 스토리지 Site 변경(2026-12-22, §6-4 — 같은 403) |
+| 노드 배치 제외·해제(`PUT`·`DELETE /api/admin/nodes/{name}/exclusion`), 사용자 차단 목록(`/api/admin/identity-denylist`), 포탈 부제 | 메일 설정 저장·연결 확인·테스트 메일 — 403 `mail_settings_session_required` |
 | k8s 연동 「지금 동기화」·보조 연결 확인 | k8s 연동 변경(호출 노드·클러스터·토큰·StorageClass 매핑) — `require_session_admin` |
-| 배치 CSV 해석·템플릿, 배치 스케줄 끄기(`:disable`) | 잡 제출 — 403 `privileged_not_authorized`. 배치 생성·배치 스케줄 무장(생성·수정·켜기) — 특권 세션만 |
+| 멈추는 쪽: 요청·작업 취소(누구의 것이든), 배치 취소·일시중단, 자동 실행·미리보기 생략 끄기, 배치 항목 삭제, 배치 스케줄 끄기(`:disable`). 그 밖에 배치 이름·메모, 배치 CSV 해석·템플릿 | 잡 제출·미리보기 컨펌 — 403(`privileged_not_authorized`, scan 은 `scan_unrestricted_only`, 컨펌은 `confirm_session_required`). 배치 생성·확인·재실행·재시작(`:resume`)·항목 추가·수정·실행 설정, 배치 스케줄 무장(생성·수정·켜기) — 특권 세션만 |
 | 에이전트 API(`require_user` + `routes_agent._node_from`) — `x-dms-actor: node:<아무 노드>` 로 노드 사칭: 보고(노드·마운트 상태), k8s 동기화 claim(대상 클러스터 리더 토큰 수령), 결과 업로드(RoleBinding·PVC 인벤토리 → 사용자 PV 권한 맵핑 변경) | — |
 
 - 공유 토큰 경로의 `x-dms-actor` 는 `node:<이름>`(에이전트)만 받는다 — 스크립트가 다른 값을 실으면 400 `invalid_actor`.

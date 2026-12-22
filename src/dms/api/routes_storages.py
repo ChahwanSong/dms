@@ -4,7 +4,7 @@ from pydantic import BaseModel, StrictInt
 from ..artifact_base import dms_state_roots
 from ..domain import DomainValidationError
 from ..repositories.k8s import storage_default_owner, storage_kind
-from ..repositories.storages import storage_open_to_users
+from ..repositories.storages import SiteChangeForbidden, storage_open_to_users
 from .auth import Identity, audit_actor, require_admin, require_user
 
 router = APIRouter(dependencies=[Depends(require_admin)])
@@ -124,7 +124,11 @@ def update_storage(name: str, body: StorageUpdate, request: Request,
             # 상태 디렉터리 가드(2026-11-03 ③)는 경로를 바꿀 때만 -- 가드 이전에 등록된 겹치는 행의 비활성화·사용 범위
             # 토글(진행 중 잡의 비상 차단)을 막지 않는다. 그런 행은 경로를 고치는 순간 걸린다.
             protected_roots=_state_roots(request) if path_changed else (),
+            # 이미 적힌 Site 를 바꾸는 것은 세션 관리자만(2026-12-22, SiteChangeForbidden docstring) -- 그 밖의 수정은 공유 토큰도 된다.
+            allow_site_change=(identity.auth == "session"),
             actor=audit_actor(identity)))
+    except SiteChangeForbidden:
+        raise HTTPException(status_code=403, detail="admin_session_required")
     except DomainValidationError as e:
         raise HTTPException(status_code=422, detail=e.reason_code)
     except KeyError:

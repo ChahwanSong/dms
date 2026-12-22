@@ -1,8 +1,9 @@
 """nsync Site 쌍별 추가 한도 API(2026-12-22, repositories/nsync_site_limits.py 모듈 docstring).
 
 조회는 관리자(토큰 포함), 변경(PUT·DELETE)은 **세션 관리자만**(auth.require_session_admin -- 403 admin_session_required): 한도를 올리거나
-지우는 손잡이라 모든 노드 에이전트가 가진 공유 토큰에 주지 않는다(정책 배치 지정 상한 올리기와 같은 이유). **완전한 경계가 아니다** --
-토큰은 스토리지 PUT(기존 능력)으로 Site 를 바꿔 그 쌍을 벗어날 수 있다. 그 변경은 스토리지 감사 행에 남는다.
+지우는 손잡이라 모든 노드 에이전트가 가진 공유 토큰에 주지 않는다(정책 배치 지정 상한 올리기와 같은 이유). 토큰은 이미 적힌 스토리지
+Site 도 바꾸지 못한다(repositories.storages.SiteChangeForbidden -- 한도를 두고 쌍만 벗어나는 길). **완전한 경계가 아니다** -- 토큰은
+스토리지를 지우고 다른 Site 로 다시 등록할 수 있다(기존 능력, 감사 행에 남는다).
 """
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, StrictInt

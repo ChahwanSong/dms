@@ -116,6 +116,17 @@ def storage_open_to_users(row) -> bool:
     return row["enabled"] == 1 and row.get("user_enabled") != 0
 
 
+class SiteChangeForbidden(Exception):
+    """이미 적힌 Site 를 다른 값으로 바꾸는 저장인데 세션 관리자가 아니다(2026-12-22 사용자 결정) -- 라우트가 403
+    admin_session_required 로 바꾼다. nsync Site 쌍 한도(repositories/nsync_site_limits)는 Site 이름에 걸리고 그 한도의 변경은 세션
+    전용인데, 모든 노드 에이전트가 가진 공유 토큰이 스토리지의 Site 를 바꾸면 한도를 건드리지 않고도 그 쌍을 벗어난다.
+
+    막는 것은 「값이 있는 Site → 다른 값」뿐이다: 처음 채우기(미지정 → 값)는 한도를 새로 걸리게 할 뿐 풀지 못하고(미지정에는 한도가
+    걸리지 않는다), 빼거나 같은 값을 보내는 PUT(비상 비활성화·사용 범위·경로 수정)은 바꾸는 것이 아니다. **완전한 경계가 아니다**:
+    토큰은 여전히 스토리지를 지우고 다른 Site 로 다시 등록할 수 있다 -- 진행 중 요청이 있으면 409 이고, 허용 쌍·StorageClass 매핑이
+    함께 지워지며, 감사 행이 남아 조용히 되지는 않는다. 등록·삭제까지 막으면 스토리지를 등록하는 스크립트가 끊긴다."""
+
+
 class StoragesRepository:
     def __init__(self, db: Database):
         self._db = db
@@ -165,7 +176,7 @@ class StoragesRepository:
     def update(self, storage_name, *, mount_path, managed_root, backend_type,
                enabled: bool, actor, user_enabled: bool | None = None, kind: str | None = None,
                default_uid: int | None = None, default_gid: int | None = None, site: str | None = None,
-               protected_roots: tuple = ()):
+               protected_roots: tuple = (), allow_site_change: bool = True):
         """user_enabled=None 은 "건드리지 않음"(현재 값 유지) -- 필드를 모르는 옛 클라이언트가
         경로만 고치는 PUT 이 관리자 전용 스토리지를 조용히 사용자에게 다시 열지 않게 한다. kind=None 도 같다(유지).
         default_uid·default_gid=None 도 같다(유지 -- 옛 클라이언트와 목록 화면의 사용 범위 PUT 이 보내지 않는다; 칸마다 따로).
@@ -173,6 +184,8 @@ class StoragesRepository:
         여기서 고쳐 쓰지 않는다: 관리자가 새 값을 줄 때까지 제출이 409 로 드러낸다).
         site=None 도 같다(2026-12-22 -- 유지; 옛 행의 미지정(NULL)도 그대로 둔다. 빈칸은 유지가 아니라 storage_site_required).
         진행 중 요청이 있어도 바꿀 수 있다 -- 경로가 아니라 계획 입력이라 이미 계획된 잡은 그대로고 이후 계획부터 새 값을 본다.
+        allow_site_change=False(공유 토큰 -- 라우트가 정한다)면 이미 적힌 Site 를 다른 값으로 바꾸는 저장은 SiteChangeForbidden 이고
+        아무 칸도 쓰지 않는다. 판정은 잠근 행 기준이다(먼저 읽은 before 로 보면 그 사이 채워진 Site 를 「미지정」으로 읽고 덮는다).
 
         종류 전환(dms-k8s 설계 D10): StorageClass 매핑이 걸린 스토리지를 PV 를 담지 않는 종류(filesystem)로 바꾸면
         storage_has_sc_mappings -- 매핑이 「PV 를 담지 않는 스토리지」를 가리킨 채 매달리지 않게(해석은 그 매핑을 unmapped 로
@@ -213,7 +226,12 @@ class StoragesRepository:
             # 유지(None)는 잠근 행의 현재 값 -- 미리 읽은 before 가 아니라(그 사이 다른 PUT 이 바꾼 소유자를 되돌리지 않게).
             new_uid = default_uid if default_uid is not None else current.get("default_uid")
             new_gid = default_gid if default_gid is not None else current.get("default_gid")
-            new_site = site if site is not None else current.get("site")
+            stored_site = current.get("site")
+            new_site = site if site is not None else stored_site
+            # 「적힌 Site」 = 빈칸 아닌 문자열 -- 쌍 한도를 찾는 쪽(nsync_site_limits.site_limit_for)이 미지정으로 읽는 값과 같은 정의다.
+            if (not allow_site_change and new_site != stored_site
+                    and isinstance(stored_site, str) and stored_site.strip() != ""):
+                raise SiteChangeForbidden(storage_name)
             self._db.execute(
                 """UPDATE storages SET mount_path = :m, managed_root = :r,
                        backend_type = :b, enabled = :e, user_enabled = :u, kind = :k,
