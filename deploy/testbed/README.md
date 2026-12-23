@@ -354,10 +354,20 @@ CACERT=$HOME/dms-dev/testbed/files/tls/ca.crt sh deploy/install.sh --context dms
 
 ### 5-3. k8s 연동 (deploy/README §6-5 의 테스트베드 값)
 
-대상 클러스터는 둘이다. 자기 자신 **`dmsk8s`** 와, 두 번째 **`dmsk8s2`** = 호스트 docker 의 k3s 컨테이너 `dms-k3s2`(`rancher/k3s:v1.31.4-k3s1`,
-API `https://10.10.10.1:6444` — **testbed IaC 밖**, 2026-10-26 d3 멀티 클러스터 실증용 — CHANGELOG 「d3 라이브 실증」). dmsk8s2 의 픽스처는 ns
-`lab-x`·`lab-y`, StorageClass `c2-nfs` → 매핑 `k8s-pv-nfs`, 템플릿 `c2/{namespace}/{pvc}`(데이터는 호스트 `/data/k8s_pv/nfs/c2/<ns>/<pvc>` — 워커의
-`/k8s_pv/nfs/c2/…`)다. 재생성 절차는 어디에도 기록돼 있지 않다(§7).
+대상 클러스터는 자기 자신 **`dmsk8s`** 하나다. 두 번째 `dmsk8s2`(호스트 docker 의 k3s 컨테이너 `dms-k3s2`, 2026-10-26 d3 멀티 클러스터
+실증용)는 **2026-12-23 에 지웠다**(사용자 결정): 10-28 뒤로 쓰지 않았고, privileged 라 호스트 디스크 장치가 그대로 보이는 컨테이너의 API 가
+모든 VM 에 열려 있었다. 컨테이너·볼륨·DMS 등록·매핑(`c2-nfs`)·데이터(`/data/k8s_pv/nfs/c2`)를 함께 지웠다.
+
+**두 번째 클러스터를 다시 만들려면**(멀티 클러스터 라이브 확인이 필요할 때 — 아래 순서로 새로 만들어 본 적은 없다. 픽스처는 지우기 전 그
+클러스터에서 server dry-run 으로 대조했다):
+
+1. **호스트가 아니라 VM 안에** k3s 를 띄운다. 호스트 docker 에 privileged 로 띄우지 않는다. 그때의 값: `rancher/k3s:v1.31.4-k3s1`,
+   `server --tls-san <그 VM 의 IP> --disable traefik --disable metrics-server --disable servicelb`, API 6443.
+2. PV 디렉터리: 워커에서 `/k8s_pv/nfs/c2/lab-x/results`(소유 1500:1500)·`/k8s_pv/nfs/c2/lab-y/weights`(2000:2000).
+3. 그 클러스터에 [`second-cluster-fixture.yaml`](second-cluster-fixture.yaml) 을 적용한다(ns `lab-x`·`lab-y`, StorageClass `c2-nfs`, 정적 PV 2개,
+   RoleBinding 5개, 읽기 전용 리더 SA `dms-reader/dms-inventory`). 토큰·CA 는 Secret `dms-inventory-token` 에 채워진다 — 출력하지 말 것.
+4. 포탈 「k8s 연동」 「클러스터」 탭에서 등록(API 주소·CA·토큰) → 첫 동기화 뒤 매핑 `c2-nfs → k8s-pv-nfs`, 템플릿 `c2/{namespace}/{pvc}`.
+   기대값: PVC 2 · Bound 2, RoleBinding 13 · 인식 3, 권한 사용자 3.
 
 | 항목 | 값 |
 |---|---|
@@ -366,7 +376,7 @@ API `https://10.10.10.1:6444` — **testbed IaC 밖**, 2026-10-26 d3 멀티 클�
 | 클러스터 등록(「클러스터」 탭) | 이름 `dmsk8s`, API 서버 `https://k8s-cp1:6443`(CoreDNS 가 `k8s-cp1` → 10.10.10.20 — testbed `coredns-hosts-dmsk8s`), TLS 「지정한 CA」(위 `ca.crt`), 토큰 → 카드의 「지금 동기화」 |
 | StorageClass 매핑 | `tb-nfs → k8s-pv-nfs`, `tb-gpfs → k8s-pv-gpfs`, `tb-onefs → k8s-pv-onefs`(템플릿 비움 = 백엔드 프리셋). 「예시 경로」가 워커의 실제 디렉터리인지 `ssh k8s-w1 ls -d <예시 경로>` |
 | 계정 | 픽스처 RoleBinding(ns `team-a`·`team-b`·`team-c`, ClusterRole `kubeflow-admin/edit/view`)의 ID 와 같은 아이디 — 예: `junwoo-song-clusterrole-admin` → `junwoo.song`. stub 메일이라 인증번호가 화면에 나온다(테스트베드만) |
-| 기대값(2026-11-19 DB 실측 — 클러스터 카드가 보이는 개수) | **dmsk8s**: PV 이름(PVC) 10 · Bound 9, RoleBinding 37 · 인식 8, 권한 사용자 5. **dmsk8s2**: PVC 2 · Bound 2, RoleBinding 13 · 인식 3, 권한 사용자 3. dmsk8s 의 PVC 는 픽스처 7(Bound 6)에 2026-11-03 T7 의 CNPG PVC 3개(ns `dms` 의 `dms-pg-1`~`3`)를 더한 것이다 — 에이전트는 PVC 를 클러스터 전체에서 읽고 카운트는 namespace 를 거르지 않는다(`repositories/k8s.py` `cluster_counts`). 인식 8 은 2026-10-26 d3 의 namespaceAdmin 인식(5 → 8) 뒤 값이다. 픽스처(testbed `make pv-fixtures-dmsk8s`)나 DB 인스턴스 수를 바꾸면 달라진다 |
+| 기대값(2026-11-19 DB 실측 — 클러스터 카드가 보이는 개수) | **dmsk8s**: PV 이름(PVC) 10 · Bound 9, RoleBinding 37 · 인식 8, 권한 사용자 5. dmsk8s 의 PVC 는 픽스처 7(Bound 6)에 2026-11-03 T7 의 CNPG PVC 3개(ns `dms` 의 `dms-pg-1`~`3`)를 더한 것이다 — 에이전트는 PVC 를 클러스터 전체에서 읽고 카운트는 namespace 를 거르지 않는다(`repositories/k8s.py` `cluster_counts`). 인식 8 은 2026-10-26 d3 의 namespaceAdmin 인식(5 → 8) 뒤 값이다. 픽스처(testbed `make pv-fixtures-dmsk8s`)나 DB 인스턴스 수를 바꾸면 달라진다 |
 
 ### 5-4. e2e 픽스처 (`dms-shared-fs.yml`, root 소유)
 
@@ -496,7 +506,6 @@ testbed `make post-boot-check WAIT=900`(`README.md` 「After a host reboot」 �
 | pkg-01 외부 PG `dmsdb_k8s`/`dmsapp_k8s` + 시크릿 `dms-secrets-prev`(T7 이관 전 URL) | T7(2026-11-03) 이관은 원본을 건드리지 않았다(CHANGELOG ⑤) | 7-2 | 사용자 결정(BACKLOG 「pkg-01 외부 PG(`dmsdb_k8s`) 정리 시점」) |
 | 되돌림 입구: MetalLB VIP `10.20.20.101` → ingress-nginx(오버레이 `patch-ingress.yaml`·`patch-metallb.yaml` + testbed IaC) | 2026-11-04 입구 영구 컷오버(호스트 edge — 그때 뒤는 Envoy)의 소크 동안. 2026-11-16 edge 뒤를 Traefik 으로 바꾼 뒤에도 그대로 둔다 | 7-3 | 소크 뒤(별도 결정 — BACKLOG ⑥ 「소크 뒤 Ingress·MetalLB 삭제」) |
 | k8s-cp1 containers-storage 의 레지스트리 자기 이미지(손 반입·고정) | 레지스트리가 자기 이미지를 자기에게서 받을 수 없다 | cp1 재생성 때 §4-2 | 지우지 않는다 |
-| 두 번째 대상 클러스터 `dmsk8s2`(호스트 docker 컨테이너 `dms-k3s2` — §5-3) | IaC 밖 실험 클러스터(2026-10-26 d3 멀티 클러스터 실증). 재구축 절차가 어디에도 기록돼 있지 않다(**미검증**) | 없다 — 호스트를 새로 세우면 다시 생기지 않는다. 그 클러스터 카드가 실패하면 포탈 「k8s 연동」 「클러스터」 탭에서 끄거나 지운다 | 사용자 결정 |
 
 ### 7-1. 옛 base 로 되돌리기 — 지금은 권하지 않는다
 
@@ -650,7 +659,7 @@ kubectl --context dmsk8s -n dms get ds dms-agent -o jsonpath='{.spec.template.sp
 | 실측 수치 | NFS 공용 스토리지·VM 3대(fsync 비교는 둘 다 같은 호스트 디스크 — fdatasync 328 대 319 ops/s) | 사이트 스토리지·네트워크 | deploy/README 의 「테스트베드 실측」 수치(장애조치 시간·롤링 공백·fsync)는 프로덕션을 대표하지 않는다 |
 | Volcano | testbed IaC 설치(v1.15.0) — 감지 **C**, 설치기가 건드리지 않음 | 클러스터 운영자가 선설치 | `images.lock` 에 Volcano 줄은 없다. 생기면 설치기는 C 일 때 S5 push·대조에서 뺀다(`install.sh` `lock_skips`); 손 `images-lock.py compare-registry` 는 `--skip` 을 직접 준다 |
 | 메일 | stub | knox_relay 필수(deploy/README §6-2) | 가입 인증 메일이 신원 증명이 아니다 — 테스트베드에서만 허용 |
-| k8s 연동 대상 | 자기 자신(dmsk8s) + 호스트 k3s(dmsk8s2 — 다른 apiserver 를 호스트 주소로, §5-3) | 다른 클러스터일 수 있다 | 호출 노드 → 대상 apiserver 의 방화벽·DNS 경로가 시험되지 않는다(dmsk8s2 도 같은 호스트망의 IP 주소로 부른다) |
+| k8s 연동 대상 | 자기 자신(dmsk8s) 하나(두 번째는 2026-12-23 삭제 — §5-3) | 다른 클러스터일 수 있다 | 호출 노드 → 대상 apiserver 의 방화벽·DNS 경로도, 클러스터가 둘일 때의 동작도 라이브로 시험되지 않는다 |
 | 빌드 소스 | 호스트 체크아웃의 읽기 전용 NFS | 빌드 노드의 로컬 체크아웃 | 「push 해야 빌드된다」(§6-1)는 테스트베드 사정이다 |
 | 인터넷 | libvirt NAT 직결(프록시 없음) | 사내 프록시·사내 CA | 빌드 프록시·사내 CA 경로는 따로 시험해야 한다(deploy/README §8) |
 | 포탈 | 한 호스트에 둘(§6-5) | 사이트마다 FQDN | 쿠키 충돌은 테스트베드 사정이다 |
