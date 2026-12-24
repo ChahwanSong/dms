@@ -7,7 +7,8 @@ from ..batch_item_search import matching_heads
 from ..batch_reasons import reason_matches
 from ..batch_orchestrator import auto_confirm_hold, direct_tool_counts, preview_files
 from ..batch_scheduler import is_destructive
-from ..batch_cancel import CANCEL_REASON, PAUSE_REASON, finish_pause, leftovers, reterminate_jobs, stop_children
+from ..batch_cancel import (CANCEL_REASON, PAUSE_REASON, clear_leftovers, finish_pause, leftovers, reterminate_jobs,
+                            stop_children)
 from ..domain import (DataJobState, DomainValidationError, Operation, auto_confirmable, build_data_payload,
                       confirm_gated, skip_previewable, validate_batch, validate_batch_controls,
                       validate_batch_options, validate_owner_username)
@@ -772,6 +773,16 @@ def _reject_pausing(b, *, rerun: bool = False) -> None:
         raise HTTPException(status_code=409, detail="batch_paused")
 
 
+def _reject_frozen_while_resetting(done) -> None:
+    """재실행의 저장소 sentinel(원자 가드 -- 읽은 뒤 묘비가 섰거나 일시중단·취소가 시작됐다) → 위 두 함수와 같은 409."""
+    if done == DELETING:
+        raise HTTPException(status_code=409, detail="batch_deleting")
+    if done in PAUSE_STATES:
+        raise HTTPException(status_code=409, detail="batch_pausing" if done == PAUSING else "batch_paused")
+    if done == "Cancelling":
+        raise HTTPException(status_code=409, detail="batch_cancelling")
+
+
 def _reopen_after_new_queued(request, batch, *, reactivate: bool = True) -> str:
     """Queued 항목을 새로 만든 변경(추가·수정·재실행)이 **커밋된 뒤** 배치 상태를 맞추고, 지금 상태를 돌려준다.
 
@@ -926,9 +937,8 @@ def delete_batch_item(batch_id: str, seq: int, request: Request,
         raise HTTPException(status_code=409, detail="batch_item_not_editable")
     if only_queued and (repo.get(batch_id) or {}).get("status") == "Completed":
         # 마지막 남은 항목을 지워 일시중단이 끝났다(Paused → Completed) -- 이 뒤로는 재시작도 취소도 그물도 끈 잡을 다시 보지 않는다(cancel_batch
-        # 와 같은 한 번 더 보기). 일시중단한 적이 없는 배치는 끈 잡이 없어 클러스터에 묻지 않고, 조회 실패는 이벤트만 남긴다.
-        repos, adapter = request.app.state.repos, request.app.state.execution_adapter
-        reterminate_jobs(repos, adapter, leftovers(repos, adapter, batch_id, component="api") or (), component="api")
+        # 와 같은 한 번 더 보기 -- clear_leftovers).
+        clear_leftovers(request.app.state.repos, request.app.state.execution_adapter, batch_id, component="api")
     return {"deleted": seq}
 
 
@@ -1062,6 +1072,7 @@ def rerun_batch_items(batch_id: str, body: RerunItemsBody, request: Request,
         else:
             candidates.append(seq)
     requeued = repo.reset_items_to_queued(batch_id, candidates, queued_audit_actor=audit_actor(identity))
+    _reject_frozen_while_resetting(requeued)
     # 위 스냅샷에선 종단이었는데 UPDATE 가 못 잡은 항목 = 그 사이 상태가 바뀐
     # 경합 패배(또는 동시 삭제) — 성공으로 셀 수 없으니 같은 사유로 보고한다.
     lost = set(candidates) - set(requeued)
@@ -1151,6 +1162,7 @@ def rerun_failed(batch_id: str, request: Request, identity: Identity = Depends(r
     _reject_pausing(b, rerun=True)
     _reject_stale_options(b)
     n = repo.reset_failed_items(batch_id, queued_audit_actor=audit_actor(identity))
+    _reject_frozen_while_resetting(n)
     if n == 0:
         raise HTTPException(status_code=409, detail="no_failed_items")
     # 상태 분기는 items:rerun 과 같다(_reopen_after_new_queued): scan 은 활성이 아니면 Running, sync·rm 은 언제나
@@ -1243,7 +1255,7 @@ def cancel_batch(batch_id: str, request: Request, body: CancelBatchBody | None =
     pending = stop_children(repos, adapter, batch_id, reason=CANCEL_REASON, actor=identity.actor, component="api")
     # 일시중단이 끈 자식의 파드·vcjob 이 아직 남았을 수 있다(2026-12-12) -- 취소 뒤엔 그물이 이 잡들을 다시 보지 않으므로 한 번 더 지운다.
     # 일시중단한 적이 없는 배치는 끈 잡이 없어 클러스터에 묻지 않는다.
-    reterminate_jobs(repos, adapter, leftovers(repos, adapter, batch_id, component="api") or (), component="api")
+    clear_leftovers(repos, adapter, batch_id, component="api")
     repo.bar_queued_if_cancelling(batch_id)               # 장벽 뒤 경합으로 끼어든 Queued·Stopped -- 그물의 유예를 기다리지 않는다
     if repo.finish_cancel_if_settled(batch_id):
         return {"status": "Cancelled", **extra}

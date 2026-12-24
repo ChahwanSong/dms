@@ -351,6 +351,35 @@ def test_full_flow_removes_only_files_and_keeps_every_row(env):
     assert e.expire() == {"backlog": 0, "queued": 0}
 
 
+def test_unmounted_controller_does_not_report_expired_files_as_removed(env):
+    # 2026-12-25: 컨트롤러가 미마운트 노드에 뜨면 base 자리는 빈 로컬 디렉터리다 -- 만료도 요청 삭제와 같은 길이라 같은 가드를 탄다.
+    e = env
+    rid, jid = _with_files(e, k8s=False)
+    _, alive = _mk(e.repos, e.db)                            # 만료하지 않은 최근 성공 잡(진짜 base 의 증거)
+    e.db.execute("UPDATE data_jobs SET artifact_uri = :u WHERE job_id = :j", {"u": f"file://{e.base}/{alive}", "j": alive})
+    (e.base / alive).mkdir()
+    e.expire()
+    real = e.base.with_name("real")
+    e.base.rename(real)
+    e.base.mkdir()
+    e.base.chmod(0o755)
+    st = dataclasses.replace(e.settings, execution_backend="volcano")
+
+    def tick():
+        return RequestPurger(e.repos, e.runner, settings=st, clock=e.clock).run_once()
+    assert tick()[rid] == "failed:purge_base_unavailable"
+    assert _outbox(e.db, rid)["last_error"] == "purge_base_unavailable"
+    assert e.db.query("SELECT * FROM events WHERE event_type = 'artifacts_expired'") == []
+    e.base.rmdir()
+    real.rename(e.base)
+    e.clock.offset += 3600
+    tick()
+    e.k8s.run_purge_pods(e.base)
+    e.clock.offset += 1
+    tick()
+    assert _outbox(e.db, rid) is None and not (e.base / jid).exists() and (e.base / alive).is_dir()
+
+
 def test_expiry_and_deletion_share_the_single_purge_pod(env):
     e = env
     r_exp, j_exp = _with_files(e, k8s=False)

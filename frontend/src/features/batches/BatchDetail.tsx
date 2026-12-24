@@ -1771,6 +1771,11 @@ export function BatchDetail() {
   // 배치는 대기·중단 항목을 고치거나 지울 수 있다 -- 잘못된 경로를 보고 멈춘 배치를 고쳐서 재시작하는 동선이다.
   const pausing = b?.status === "Pausing";
   const paused = b !== undefined && isPaused(b.status);
+  // 일시중단·재시작의 옛 거부는 그 일이 이뤄지면(다른 탭·컨트롤러가 끝냈거나, 프록시 시한을 넘긴 응답이 실패로 왔어도) 지운다 -- 남으면
+  // 되는 배치 위에 오류가 보이고, 거르기만 하면 다음 상태에서 되살아난다(2026-12-25, dms-ssc 와 같다).
+  const pauseErr = pause.isError, resumeErr = resume.isError;
+  useEffect(() => { if (paused && pauseErr) pause.reset(); }, [paused, pauseErr]);
+  useEffect(() => { if (b !== undefined && b.status !== "Paused" && resumeErr) resume.reset(); }, [b?.status, resumeErr]);
   // useCallback: 행(BatchItemRow)이 memo 라 매 렌더 새 함수면 deletableSeqs·행이 폴링마다 다시 계산·렌더된다.
   const canEditItem = useCallback(
     (it: BatchItem) => !deleting && !pausing && (terminal || it.status === "Queued" || it.status === "Stopped"),

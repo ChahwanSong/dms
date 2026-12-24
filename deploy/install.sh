@@ -588,7 +588,7 @@ pin_app() {   # → APP_LAYER(app | app-pinned). 클러스터는 읽기만 한�
     is_digest "$_dig" || die "라이브 $_name 의 digest 고정이 sha256:<64 hex> 모양이 아니다 — 설치기가 유지할 수 없다. 포탈에서 그 태그를 다시 릴리스한 뒤: $(again)"
     reg_url "${_img%%/*}"
     _repo=${_img#*/}; _tag=${_repo##*:}; _repo=${_repo%:*}
-    # 「없다」는 v2 레지스트리 자신의 404 뿐이다(프록시·엉뚱한 서버의 404 는 모름 — 서버 쪽 registry.manifest_digest 와 같은 규칙).
+    # 「없다」는 v2 레지스트리 자신의 404 뿐이다(프록시·엉뚱한 서버의 404 는 모름 — 서버 쪽 registry.manifest_digest_lookup 과 같은 규칙).
     manifest_head "$REG_URL" "$_repo" "$_dig"
     case "$MH_CODE/$MH_V2" in
       200/*) ;;

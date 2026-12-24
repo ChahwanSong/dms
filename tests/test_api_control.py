@@ -295,7 +295,7 @@ def test_shared_token_cannot_drive_deploy_routes(client, db, tmp_path, monkeypat
     repos.builds.finish(done, state="Succeeded", log_text="ok")          # 지울 수 있는 종단 빌드
     monkeypatch.setattr("dms.api.routes_releases.fetch_repo_tags", lambda registry, repo: ["d23"])
     touched = []                                           # 레지스트리를 아예 건드리지 않아야 한다
-    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest",
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest_lookup",
                         lambda *a: touched.append("digest"))
     monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
                         lambda *a: touched.append("delete"))

@@ -690,11 +690,14 @@ class VolcanoExecutionAdapter:
         prefix, name = ref.split("/", 1)
         names = name.split(",") if prefix == "pods" else [name]
         kind = "Pod" if prefix in ("pod", "pods") else _KIND[prefix]
-        try:
-            for n in names:
+        failed = None
+        for n in names:                                   # 하나가 안 지워져도 나머지는 지운다(pods/src,dst)
+            try:
                 self._k8s.delete(kind, n, self._namespace)
-        except Exception as exc:
-            raise ExecutionError("terminate_failed", str(exc)[:200]) from exc
+            except Exception as exc:
+                failed = exc
+        if failed is not None:
+            raise ExecutionError("terminate_failed", str(failed)[:200]) from failed
 
     def read_log(self, ref):
         """(pod, log, waiting_reason) 목록. log=None 은 "얻을 수 없었다"(파드 소실/
@@ -818,12 +821,14 @@ class KubernetesClient:  # pragma: no cover - 실증 대상
         self._ensure()
         import kubernetes
         try:
+            # 시한이 없으면 답하지 않는 apiserver 에 취소 라우트·컨트롤러의 단일 스레드가 끝없이 매달린다(2026-12-25). 시한 초과는 실패다 --
+            # 지워졌는지 모르므로 호출자는 다시 지운다(없는 것은 404 = 성공).
             if kind == "Pod":
-                self._core.delete_namespaced_pod(name, namespace)
+                self._core.delete_namespaced_pod(name, namespace, _request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS)
             else:
                 self._custom.delete_namespaced_custom_object(
                     self._VC["group"], self._VC["version"], namespace,
-                    self._VC["plural"], name)
+                    self._VC["plural"], name, _request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS)
         except kubernetes.client.ApiException as exc:
             if exc.status != 404:
                 raise

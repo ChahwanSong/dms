@@ -232,6 +232,7 @@
   "registry_tag_not_found",
   "registry_delete_disabled",
   "registry_error",
+  "registry_usage_unknown",
   "login_rate_limited",
   "login_busy",
   "session_revoked",

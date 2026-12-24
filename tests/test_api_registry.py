@@ -4,9 +4,8 @@ ADMIN = {"Authorization": "Bearer tok-shared"}
 
 
 def _patch_digests(monkeypatch, fn, *, absent=None):
-    """대상 태그 조회(manifest_digest_lookup)와 사용 중 태그 대조(manifest_digest)가 같은 digest 표를 보게 한다.
+    """대상 태그 조회와 사용 중 태그 대조(둘 다 manifest_digest_lookup)가 볼 digest 표.
     absent = None 일 때 대상 태그 조회가 「없음 확정」이냐(2026-11-11 -- 404 와 무응답 502 를 가르는 값)."""
-    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest", fn)
     monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest_lookup",
                         lambda registry, repo, tag: (fn(registry, repo, tag), bool(absent)))
 
@@ -93,7 +92,7 @@ def test_list_reports_unreachable_repo_distinct_from_empty(reg_client, monkeypat
 
 def test_delete_refuses_in_use_tag_before_touching_registry(reg_client, monkeypatch):
     called = {"digest": 0, "delete": 0}
-    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest",
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest_lookup",
                         lambda *a: called.__setitem__("digest", called["digest"] + 1))
     monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest_lookup",
                         lambda *a: called.__setitem__("digest", called["digest"] + 1))
@@ -239,3 +238,73 @@ def test_rolling_release_protects_its_target_tag_and_digest(reg_client, monkeypa
     assert r.status_code == 409 and r.json()["detail"] == "registry_digest_in_use"
     repos.releases.finish(row["id"], state="Failed", reason_code="rollout_timeout")
     assert reg_client.delete("/api/admin/registry/images/dms-agent/alias").status_code == 200
+
+
+def test_delete_refuses_when_an_in_use_tag_cannot_be_looked_up(reg_client, monkeypatch):
+    # 2026-12-13 이식 검토: 사용 중 태그의 조회가 실패하면 그 태그가 같은 digest 를 쓰는지 **모르는** 것이다. 「공유 안 함」으로 접으면
+    # 아직 고정되지 않은 라이브 이미지(포탈 첫 릴리스 전·손 apply)가 별칭과 함께 지워진다. 레지스트리가 없다고 답한 것만 건너뛴다.
+    deleted, other = [], {"answer": (None, False)}
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.manifest_digest_lookup",
+                        lambda registry, repo, tag: ("sha256:" + "a" * 64, False) if tag == "b99d97238" else other["answer"])
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
+                        lambda registry, repo, digest: deleted.append(digest) or "ok")
+    r = reg_client.delete("/api/admin/registry/images/dms/b99d97238")
+    assert r.status_code == 502 and r.json()["detail"] == "registry_error" and deleted == []
+    other["answer"] = (None, True)
+    assert reg_client.delete("/api/admin/registry/images/dms/b99d97238").status_code == 200 and len(deleted) == 1
+
+
+@pytest.mark.parametrize("what,blocked,free", [
+    ("live", "dms-agent", "dms-mpifileutils"), ("no_container", "dms-agent", "dms-mpifileutils"),
+    ("rolling", "dms", None), ("job", "dms-mpifileutils", "dms")])
+def test_delete_refuses_when_what_is_in_use_cannot_be_read(reg_client, monkeypatch, what, blocked, free):
+    # 2026-12-13: 라이브·진행 중 릴리스·실효 잡 이미지를 읽지 못하면 「안 쓰는 중」이 아니라 모름이다 -- 예전엔 그 보호만 빠진 채 지워서, apiserver 가
+    # 잠깐 끊긴 사이 라이브 에이전트가 쓰는 태그를 지울 수 있었다(고정된 이미지는 다음 재스케줄에서 pull 이 실패한다).
+    state, deleted = reg_client.app.state, []
+
+    def boom(*a, **kw):
+        raise RuntimeError("unreadable")
+    runner = state.rollout_runner
+    if what == "live":
+        real = runner.observe
+        monkeypatch.setattr(runner, "observe", lambda *, kind, name: boom() if kind == "DaemonSet" else real(kind=kind, name=name))
+    elif what == "no_container":
+        runner._images[("DaemonSet", "dms-agent")] = {"other": "x"}
+    elif what == "rolling":
+        monkeypatch.setattr(state.repos.releases, "active", boom)
+    else:
+        monkeypatch.setattr(state.repos.control, "control_state", boom)
+    _patch_digests(monkeypatch, lambda registry, repo, tag: "sha256:" + ("a" if tag == "b99d97238" else "c") * 64)
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest",
+                        lambda registry, repo, digest: deleted.append(repo) or "ok")
+    tag = "old" if blocked == "dms-agent" else "b99d97238"
+    r = reg_client.delete(f"/api/admin/registry/images/{blocked}/{tag}")
+    assert r.status_code == 503 and r.json()["detail"] == "registry_usage_unknown" and deleted == []
+    assert reg_client.get("/api/admin/registry/images", headers=ADMIN).status_code == 200      # 목록은 아는 만큼 보인다
+    if free is not None:                                                                       # 읽은 리포는 막지 않는다
+        assert reg_client.delete(f"/api/admin/registry/images/{free}/b99d97238").status_code == 200 and deleted == [free]
+
+
+def test_refusal_for_unknown_usage_says_in_the_log_what_could_not_be_read(reg_client, monkeypatch, caplog):
+    # 화면 문구는 「잠시 후 다시」뿐이라, 계속되면 운영자가 볼 곳은 로그다. 목록 조회는 폴링이라 남기지 않는다.
+    def boom(*, kind, name):
+        raise RuntimeError("apiserver timed out")
+    monkeypatch.setattr(reg_client.app.state.rollout_runner, "observe", boom)
+    reg_client.get("/api/admin/registry/images", headers=ADMIN)
+    assert "usage unknown" not in caplog.text
+    assert reg_client.delete("/api/admin/registry/images/dms-agent/old").status_code == 503
+    assert "usage unknown (DaemonSet/dms-agent: RuntimeError: apiserver timed out)" in caplog.text
+
+
+def test_reference_without_a_tag_protects_latest(reg_client, monkeypatch):
+    reg_client.app.state.rollout_runner._images[("DaemonSet", "dms-agent")] = {"agent": "pkg-01:5000/dms-agent"}      # 손 apply
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest", lambda *a: pytest.fail("라이브 이미지를 지웠다"))
+    r = reg_client.delete("/api/admin/registry/images/dms-agent/latest")
+    assert r.status_code == 409 and r.json()["detail"] == "registry_tag_in_use"
+
+
+def test_a_workload_that_does_not_exist_is_known_not_unknown(reg_client, monkeypatch):
+    reg_client.app.state.rollout_runner._images.pop(("DaemonSet", "dms-agent"))                # 첫 설치 전 -- observe None
+    _patch_digests(monkeypatch, lambda registry, repo, tag: "sha256:" + ("a" if tag == "old" else "c") * 64)
+    monkeypatch.setattr("dms.api.routes_registry.registry_mod.delete_manifest", lambda *a: "ok")
+    assert reg_client.delete("/api/admin/registry/images/dms-agent/old").status_code == 200

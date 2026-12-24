@@ -134,7 +134,7 @@ def _is_registry_not_found(response) -> bool:
     except Exception:
         return False
     return isinstance(errors, list) and any(
-        isinstance(e, dict) and e.get("code") in ("NAME_UNKNOWN", "NOT_FOUND") for e in errors)
+        isinstance(e, dict) and e.get("code") in ("NAME_UNKNOWN", "MANIFEST_UNKNOWN", "NOT_FOUND") for e in errors)
 
 
 _LINK_NEXT = re.compile(r'<([^>]*)>[^<]*?\brel="?next"?', re.IGNORECASE)
@@ -233,12 +233,6 @@ _MANIFEST_ACCEPT = ", ".join((
 ))
 
 
-def manifest_digest(registry: str, repository: str, tag: str) -> "str | None":
-    """태그의 content digest(sha256:...) 또는 None(응답 불가/없음). 삭제의 전제다.
-    둘을 갈라야 하면 manifest_digest_lookup."""
-    return manifest_digest_lookup(registry, repository, tag)[0]
-
-
 def manifest_digest_lookup(registry: str, repository: str, tag: str) -> "tuple[str | None, bool]":
     """(digest, 없음 확정). 없음 확정은 **레지스트리 자신이** 그 태그가 없다고 답했을 때(404 + v2 헤더/오류 본문,
     _is_registry_not_found -- 태그 목록의 「리포 없음」과 같은 규칙)뿐이고, 연결 실패·5xx·인증 실패·레지스트리가 아닌
@@ -251,7 +245,9 @@ def manifest_digest_lookup(registry: str, repository: str, tag: str) -> "tuple[s
     url = f"http://{registry}/v2/{repository}/manifests/{tag}"
     try:
         response = _head_manifest(url)
-        if response.status_code == 404 and _is_registry_not_found(response):
+        # HEAD 의 404 에는 본문이 없다 -- 헤더를 안 싣는 레지스트리면 GET 의 오류 본문으로 확인한다(2026-12-25).
+        if response.status_code == 404 and (_is_registry_not_found(response)
+                                            or _is_registry_not_found(_send("GET", url, {"Accept": _MANIFEST_ACCEPT})[0])):
             return None, True
         response.raise_for_status()
     except Exception as exc:

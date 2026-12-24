@@ -487,6 +487,141 @@ def test_tampered_purging_row_with_unknown_base_is_not_finished(env):
     assert (e.base / jid).is_dir()
 
 
+# ---- 컨트롤러가 공유 스토리지가 마운트되지 않은 노드에 떴을 때(2026-12-25) ----
+# hostPath type Directory 는 경로 존재만 본다 -- 미마운트 노드의 로컬 빈 디렉터리(root:root 755)가 base 자리에 그대로 붙는다. 그
+# 디렉터리는 artifact_trash._open_base 의 전제를 다 통과해 「없음 → 완료」로 아웃박스 행이 사라지고 진짜 결과는 고아가 됐다.
+
+def _volcano(e):
+    """잡 디렉터리 교차 확인은 실 실행 백엔드에서만 한다(identity_job_ids) -- 스텁은 디렉터리를 만들지 않는다."""
+    return dataclasses.replace(e.settings, execution_backend="volcano")
+
+
+def _alive_job(e):
+    """지우지 않은 최근 성공 잡 -- base 가 진짜인지 가르는 증거(<base>/<job_id> 가 있어야 한다)."""
+    from test_artifact_expiry import _mk
+    rid, jid = _mk(e.repos, e.db)
+    e.db.execute("UPDATE data_jobs SET artifact_uri = :u WHERE job_id = :j", {"u": f"file://{e.base}/{jid}", "j": jid})
+    _artifact(e.base, jid)
+    return jid
+
+
+def _unmount(e):
+    """진짜 base 를 옆으로 옮기고 같은 자리에 빈 로컬 디렉터리를 둔다 -> 되돌리는 함수."""
+    real = e.base.with_name("real-artifacts")
+    e.base.rename(real)
+    _mkbase(e.base)
+
+    def remount():
+        for left in e.base.iterdir():
+            raise AssertionError(f"미마운트 디렉터리에 썼다: {left}")
+        e.base.rmdir()
+        real.rename(e.base)
+    return remount
+
+
+@pytest.mark.parametrize("stage", ["k8s", "purging"])
+def test_unmounted_controller_never_reports_the_files_as_gone(env, stage):
+    e = env
+    _alive_job(e)
+    rid, (jid,) = _deleted(e, k8s=(stage == "k8s"))
+    st = _volcano(e)
+    if stage == "purging":
+        e.tick(settings=st)                                  # 떼어냈고 purge 파드가 떠 있다
+        assert _row(e, rid)["stage"] == "purging" and len(_purge_pods(e)) == 1
+        _later(e)
+    pods = set(_purge_pods(e))
+    remount = _unmount(e)
+    out = e.tick(settings=st)
+    row = _row(e, rid)
+    assert row is not None and row["last_error"] == "purge_base_unavailable"
+    assert row["stage"] == ("files" if stage == "k8s" else "purging")       # k8s 단계는 파일과 무관하니 진행한다
+    if stage == "k8s":
+        assert out[rid] == "failed:purge_base_unavailable" and not e.k8s.vcjobs
+    assert _events(e, "request_purged") == [] and set(_purge_pods(e)) == pods
+    (ev,) = _events(e, "purge_failed")
+    assert ev["payload"]["reason_code"] == "purge_base_unavailable"
+    assert "artifact_base_jobs_missing" in ev["message"]
+    _later(e, 3600)
+    e.tick(settings=st)
+    assert _row(e, rid) is not None and len(_events(e, "purge_failed")) == 1      # 사유가 그대로면 이벤트도 하나
+    remount()                                                # 컨트롤러가 제 노드로 돌아왔다 -- 이어서 끝난다
+    _later(e, 3600)
+    for _ in range(6):
+        e.tick(settings=st)
+        if _row(e, rid) is None:
+            break
+        e.k8s.run_purge_pods(e.base)
+        _later(e, 1)
+    assert _row(e, rid) is None
+    assert _events(e, "request_purged")[0]["payload"]["outcomes"] == {jid: "deleted"}
+    assert not (e.base / jid).exists() and not (e.base / TRASH / jid).exists()
+
+
+def test_finished_purge_pod_is_not_judged_from_an_unmounted_base(env):
+    # 파드는 (제 노드에서) trash 를 하나도 못 지우고 끝났다. 빈 디렉터리에서 보면 「다 지워졌다」로 읽혀 파드가 수거되고 행이 끝난다.
+    e = env
+    _alive_job(e)
+    rid, (jid,) = _deleted(e, k8s=False)
+    st = _volcano(e)
+    e.tick(settings=st)
+    (name,) = _purge_pods(e)
+    e.k8s.pods[name]["phase"] = "Failed"
+    _later(e)
+    _unmount(e)
+    out = e.tick(settings=st)
+    assert out["_purge_pod"] == "failed:purge_base_unavailable"
+    assert name in _purge_pods(e) and _row(e, rid)["last_error"] == "purge_base_unavailable"
+
+
+def test_unmounted_controller_still_finishes_what_needs_no_files(env):
+    # 잡 없는 요청과 옛 base 의 행은 지금 base 를 열지 않는다 -- 붙잡지 않는다.
+    e = env
+    _alive_job(e)
+    jobless, _ = _deleted(e, jobs=0)
+    old, _ = _deleted(e, k8s=False, artifact=False, base=e.tmp / "old", uri=f"file://{e.tmp}/old/<jid>")
+    _unmount(e)
+    e.tick(settings=_volcano(e))
+    assert _row(e, jobless) is None and _row(e, old) is None
+    assert [ev["payload"]["request_id"] for ev in _events(e, "artifact_left_at_old_base")] == [old]
+
+
+def test_base_without_any_surviving_job_is_judged_as_before(env):
+    # 비교할 성공 잡이 하나도 없으면 진짜인지 모른다 -- 막지 않는다(모두 지운 사이트의 정리가 영영 멈추지 않게). 남은 위험은 BACKLOG.
+    e = env
+    rid, (jid,) = _deleted(e, k8s=False, artifact=False)
+    e.tick(settings=_volcano(e))
+    assert _row(e, rid) is None
+    assert _events(e, "request_purged")[0]["payload"]["outcomes"] == {jid: "absent"}
+
+
+def test_hung_base_is_checked_once_and_blocks_the_files(env):
+    e = env
+    rid, (jid,) = _deleted(e, k8s=False)
+    other, _ = _deleted(e, k8s=False)
+
+    class Hung:
+        calls = 0
+
+        def run(self, key, fn, **kw):
+            Hung.calls += 1
+            assert key == ("purger", str(e.base)) and kw.get("cache_seconds") == 0
+            return {"ok": False, "reason": "artifact_base_check_timeout", "timed_out": True, "stuck_since": OLD}
+    out = e.tick(check_runner=Hung())
+    assert out[rid] == out[other] == "failed:purge_base_unavailable" and Hung.calls == 1      # 틱마다 한 번
+    assert (e.base / jid).is_dir() and not (e.base / TRASH).exists()
+
+
+def test_base_is_not_checked_when_nothing_needs_it(env):
+    e = env
+
+    class Never:
+        def run(self, *a, **kw):
+            raise AssertionError("정리할 파일이 없는데 base 를 열었다")
+    assert e.tick(check_runner=Never()) == {}
+    rid, _ = _deleted(e, jobs=0)
+    assert e.tick(check_runner=Never())[rid] == "purged"
+
+
 # ---- 파일 단계 ----
 
 def test_unknown_base_at_delete_time_is_purge_base_unavailable(env):

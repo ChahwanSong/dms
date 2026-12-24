@@ -17,7 +17,7 @@ import time
 import uuid
 
 from .artifact_files import JOB_ID_RE
-from .db import utc_now_iso
+from .db import load_json, utc_now_iso
 from .domain import DataJobState, DomainValidationError
 from .mountinfo import covering_mount, parse_mount_table
 
@@ -323,21 +323,28 @@ def identity_job_ids(repos_or_db, settings, base_uri: str) -> list:
     jobs_missing 이 돼 아티팩트 열람이 전부 503 이 된다. settings 에 필드가 없으면(테스트 스텁) volcano 로 본다."""
     if getattr(settings, "execution_backend", "volcano") != "volcano":
         return []
-    return recent_job_ids(repos_or_db, base_uri, since=last_base_change_at(repos_or_db))
+    since = last_base_change_at(repos_or_db, getattr(settings, "artifact_base_uri", None))
+    return recent_job_ids(repos_or_db, base_uri, since=since)
 
 
-def last_base_change_at(repos_or_db) -> "str | None":
+def last_base_change_at(repos_or_db, env_uri: "str | None" = None) -> "str | None":
     """마지막 artifact base 변경(PUT 감사 행) 시각. force 변경 때 진행 중이던 잡은 **옛 base** 에 쓰지만 stepper 가 확정
     시점의 새 base 로 artifact_uri 를 남긴다 -- 그 잡들을 교차 확인에 넣으면 멀쩡한 새 base 가 jobs_missing 이 된다
-    (2026-11-23 리뷰). 그래서 변경 **뒤에 만든** 잡만 표본으로 쓴다. 감사 행이 없거나(env 만 쓰는 배포) 못 읽으면 None."""
+    (2026-11-23 리뷰). 그래서 변경 **뒤에 만든** 잡만 표본으로 쓴다. 감사 행이 없거나(env 만 쓰는 배포) 못 읽으면 None.
+
+    같은 값을 다시 저장한 행은 변경이 아니다(2026-12-25 검토에서 재현): 세면 표본이 비어, 미마운트 노드의 빈 base 가 정상으로 보이고 정리
+    루프의 가드(request_purger._base_problem)까지 꺼진다. 앞 값이 NULL 이면 그때의 유효값은 env(env_uri)다."""
     db = getattr(repos_or_db, "db", repos_or_db)
     try:
-        row = db.query_one(
-            """SELECT at FROM audit_log WHERE mutation_class = 'artifact_base' AND operation = 'set'
-               ORDER BY id DESC LIMIT 1""")
+        for row in db.query(
+                """SELECT before_state, after_state, at FROM audit_log WHERE mutation_class = 'artifact_base' AND operation = 'set'
+                   ORDER BY id DESC LIMIT 20"""):
+            before = (load_json(row["before_state"]) or {}).get("artifact_base_uri") or env_uri
+            if before != (load_json(row["after_state"]) or {}).get("artifact_base_uri"):
+                return row["at"]
     except Exception:       # noqa: BLE001 -- 모름 = 거르지 않음(정확 일치가 다른 base 의 잡은 이미 뺀다)
         return None
-    return row["at"] if row else None
+    return None
 
 
 def recent_job_ids(repos_or_db, base_uri: str, limit: int = RECENT_JOB_SAMPLE, *, since: "str | None" = None) -> list:

@@ -2,7 +2,7 @@ import httpx
 import pytest
 
 from dms import registry
-from dms.registry import delete_manifest, fetch_repo_tags, manifest_digest, manifest_digest_lookup
+from dms.registry import delete_manifest, fetch_repo_tags, manifest_digest_lookup
 
 V2 = {"Docker-Distribution-Api-Version": "registry/2.0"}
 DIGEST = "sha256:" + "ab" * 32
@@ -195,7 +195,7 @@ def test_manifest_calls_also_use_the_anonymous_token(monkeypatch, fn):
         return _resp(202, method=m)
     _serve(monkeypatch, handler)
     if fn == "digest":
-        assert manifest_digest("registry.example", "dms", "d1") == DIGEST
+        assert manifest_digest_lookup("registry.example", "dms", "d1") == (DIGEST, False)
     else:
         assert delete_manifest("registry.example", "dms", "sha256:abc") == "ok"
 
@@ -331,7 +331,14 @@ def test_digest_lookup_separates_registry_not_found_from_unknown(monkeypatch):
         raise OSError("connection refused")
     _serve(monkeypatch, boom)                                                    # 무응답
     assert manifest_digest_lookup("reg:5000", "dms", "d1") == (None, False)
-    assert manifest_digest("reg:5000", "dms", "d1") is None                     # 옛 호출자 계약(None) 그대로
+
+
+def test_missing_tag_is_confirmed_by_the_error_body_when_head_carries_no_registry_header(monkeypatch):
+    # HEAD 의 404 에는 본문이 없다. v2 헤더를 404 에 안 싣는 external 레지스트리에서 「모름」으로 읽으면, 이 레지스트리에 없는 사용 중 태그
+    # (동봉 태그 등) 하나 때문에 그 리포의 삭제가 늘 502 다(2026-12-25 검토에서 재현).
+    body = {"errors": [{"code": "MANIFEST_UNKNOWN"}]}
+    _serve(monkeypatch, lambda m, u, h: _resp(404, method=m) if m == "HEAD" else _resp(404, json=body, method=m))
+    assert manifest_digest_lookup("reg:5000", "dms", "d1") == (None, True)
 
 
 @pytest.mark.parametrize("header", [

@@ -488,3 +488,33 @@ def test_k8s_client_recheck_after_lock_wait_skips_reinit(monkeypatch):
     c._ensure()
     assert state["load_calls"] == 0          # 재초기화 없음 -- 안쪽 검사가 이빨
     assert (c._core, c._custom, c._apps) == ("core", "custom", "apps")
+
+
+@pytest.mark.parametrize("kind", ["Pod", "Job"])
+def test_delete_gives_up_on_an_apiserver_that_does_not_answer(monkeypatch, kind):
+    # 2026-12-25 검토에서 측정: 시한이 없으면 연결만 받고 답하지 않는 apiserver 에 45초가 지나도 돌아오지 않는다 -- 취소 라우트와
+    # 컨트롤러의 단일 스레드가 거기 묶인다.
+    import sys
+    from types import SimpleNamespace
+    from dms.execution_volcano import KubernetesClient
+    monkeypatch.setitem(sys.modules, "kubernetes", SimpleNamespace(client=SimpleNamespace(ApiException=KeyError)))   # 시험 환경엔 없다
+    seen = []
+    c = KubernetesClient.__new__(KubernetesClient)
+    c._ensure = lambda: None
+    c._core = SimpleNamespace(delete_namespaced_pod=lambda *a, **kw: seen.append(kw))
+    c._custom = SimpleNamespace(delete_namespaced_custom_object=lambda *a, **kw: seen.append(kw))
+    c.delete(kind, "x", "dms")
+    assert [kw.get("_request_timeout") for kw in seen] == [10]
+
+
+def test_terminate_tries_every_pod_of_a_combined_ref():
+    k8s, tried = _FakeK8s(), []
+
+    def delete(kind, name, namespace):
+        tried.append(name)
+        if name == "src":
+            raise RuntimeError("403")
+    k8s.delete = delete
+    with pytest.raises(ExecutionError, match="terminate_failed"):
+        _adapter(k8s).terminate("pods/src,dst")
+    assert tried == ["src", "dst"]

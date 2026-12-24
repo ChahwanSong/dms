@@ -607,8 +607,8 @@ CHANGELOG 「stepper claim 기아(선두 차단) 수정 — …」. 지금 동�
 - 🔍 **planner `list_pending` LIMIT 50 의 같은 모양** — 매 틱 `plan_error` 를 내는 독 요청(상태를 바꾸지 않는다)이 50건 이상이면 commit_order
   앞자리를 차지해 뒤 요청이 계획되지 않는다(`repositories/requests.py` `list_pending`, `planner.py`). 현실성 낮음 — 재현 테스트부터.
 - 🔍 **고아 스윕 LIMIT 200 독 행** — `terminal_jobs_with_live_request` 는 행 단위 격리지만 매번 실패하는 독 행이 200건 이상이면 막힌다(현실성 낮음).
-- 🔧 **데이터 경로 k8s 호출에 요청 타임아웃이 없다** — `execution_volcano` 의 create·get·delete·`read_pod_log` 에 `_request_timeout` 이 없고
-  (롤아웃·`list_pod_briefs` 만 10s) `read_pod_log` 엔 tail·limit_bytes 도 없다. hang 한 apiserver 연결 하나가 틱을 리스(30s)보다 길게 만들 수
+- 🔧 **데이터 경로 k8s 호출에 요청 타임아웃이 없다** — `execution_volcano` 의 create·get·`read_pod_log` 에 `_request_timeout` 이 없고
+  (롤아웃·목록·delete 만 10s — delete 는 2026-12-25) `read_pod_log` 엔 tail·limit_bytes 도 없다. hang 한 apiserver 연결 하나가 틱을 리스(30s)보다 길게 만들 수
   있다 — claim 상한 10 을 올리지 않는 이유이기도 하다. 처방: 호출마다 요청 타임아웃 + 로그 tail/limit_bytes.
 - 🔍 **리스 획득의 SELECT 뒤 무조건 UPDATE**(`ControlRepository.try_acquire_lease`) — holder 가 파드마다 달라도(2026-10-25) 동시 만료 순간 두
   파드가 함께 획득할 창이 있다. 처방 후보: PG `FOR UPDATE` 또는 조건부 UPDATE 영향 행 수. B3 CAS 가 이중 진행은 막는다.
@@ -1062,18 +1062,12 @@ testbed 저장소. 2026-11-06 신규 테스트베드 항목(9·10·12·13 워커
 ## 4. 알려진 해석·잔여 리스크 (문서)
 
 - 📝 **API 자체 artifact base 점검 후속**(2026-11-23 dms-ssc 4add57bf 이식 — ARCHITECTURE §7 불변식 16, deploy/README §12e). 남은 것:
-  - 🐞 **(최우선) 미마운트 노드 컨트롤러의 정리 루프가 「없음 → 완료」로 끝난다**(2026-11-23 이식 리뷰 — dms-ssc 와 공통, 만료는 이
-    브랜치에만). 41-controller 의 hostPath `type: Directory` 는 경로 존재만 보고 prod 는 api·controller 를 같은 마스터 집합에 두므로
-    (`patch-placement`), 사고 노드(로컬 빈 `<SHARED_DIR>/dms/artifacts`, root:root 0755)에 컨트롤러도 뜰 수 있다. 그 디렉터리는
-    `artifact_trash._open_base` 를 통과하고(소유자 = euid, g+w·o+w 없음) `detach` 가 'absent' → `entry_states` (False, False) →
-    `request_purger._complete` 가 `_finish`(만료는 `_finish_expiry`)로 아웃박스 행을 지운다(한 틱 — `test_absent_artifact_dir_is_outcome_absent` 가 고정하는 동작).
-    같은 길: 사람의 요청 삭제·`batch_deleter`·`batch_round_prune`(스케줄 배치는 자동)·`artifact_expiry`. 공유 스토리지의 진짜
-    `<base>/<job_id>` 는 영구 고아(설계 D12 — 고아를 추론해 지우지 않는다), 흔적은 `request_purged` 의 outcomes 'absent' 뿐(이벤트 보존 30일).
-    가드 모양: `RequestPurger.run_once` 의 drain 검사 바로 뒤에서 `PROCESS_RUNNER.run(("purger", path), lambda: availability_check(path,
-    identity_job_ids(repos, settings, uri)))` — ok 가 True 가 아니면 `_reap`·due·`_settle` 전에 return(아무 행도 끝내지 않음), 사유는 이미
-    등록된 `purge_base_unavailable`, 전이 때만 stderr·이벤트. 테스트: 빈 base + 최근 성공 잡 → 아웃박스 행이 남고 `request_purged` 없음.
-    사용자 지시(dms-ssc 선행 → 동일 이식)대로 다음 묶음에서 두 라인에 같이 넣는다. 그때까지 운영 신호는 컨트롤러 점검(§12e 「컨트롤러
-    노드의 base 가 비면」).
+  - ✅ 미마운트 노드 컨트롤러의 정리 루프가 「없음 → 완료」로 끝나던 결함 — 해소(d70, 2026-12-25, CHANGELOG). 처방과 달리 틱을 통째로 멈추지 않고
+    파일을 보는 판정 셋에만 걸었다(`request_purger._base_problem` — k8s 단계·잡 없는 행·옛 base 의 행은 계속 간다). dms-ssc 에는 아직 없다.
+  - 📝 **정리 루프 가드의 남은 틈**(2026-12-25 검토) — (가) 지금 base 의 성공 잡이 하나도 남지 않았으면(모두 지웠거나 만료됐거나 base 를 막 바꿨다)
+    견줄 표본이 없어 예전처럼 끝난다. 이미 떼어낸 행은 「떼어낸 적이 있는데 `.dms-trash` 가 없다」로 더 가를 수 있다. (나) 점검을 통과한 뒤 같은
+    틱에 마운트가 멈추면 `detach`·`entry_states` 가 컨트롤러의 단일 스레드를 묶는다(점검 스레드로 옮기면 시한 뒤 늦게 끝난 rename 이 다음 틱과
+    겹친다). (다) base 불가로 실패를 적으면 `purge_entry_failed`(혼자 싣기) 표식이 덮여 묶음 실패가 한 회차 늘 수 있다.
   - 📝 **멈춘 마운트 감지 전 창에서 readyz 가 굶을 수 있다**(이식 리뷰 — 이번 변경 전부터 있었고 이번에 줄었다). readyz·모니터는 메모리만
     읽고 FS 점검은 `BaseCheckRunner`(키당 작업 스레드 1개·10초)라 멈춘 마운트에 매달리지 않지만, hung 단락은 모니터 회차가 멈춘 뒤 10초가
     지나야 켜진다 — 그 전(최대 ~70초)의 아티팩트·사용량·scan-stats 첫 열기는 요청 스레드를 D 상태로 영구히 묶는다. 묶인 스레드가 anyio
@@ -1160,7 +1154,13 @@ testbed 저장소. 2026-11-06 신규 테스트베드 항목(9·10·12·13 워커
 - 📝 **배치를 취소한 직후의 재실행은 파드 종료를 기다리지 않는다**(2026-12-12 일시중단 설계 검토) — 일시중단은 끈 자식의 파드가 사라진 뒤에만
   Paused 가 되지만(`batch_cancel.finish_pause`), 취소는 기존대로 자식이 모두 끝난 것으로 기록되면 Cancelled 다(`finish_cancel_if_settled` 는 파드를
   보지 않는다). 삭제 요청이 성공했으면 겹침은 종료 유예(5초) 안이라 새 자식의 사전 점검 시간에 묻히지만, 삭제가 실패했으면 옛 파드가 끝까지 돌며
-  새 sync 와 같은 목적지를 함께 쓸 수 있다. 처방: 같은 확인(`execution.jobs_still_in_cluster`)을 `finish_cancel_if_settled` 앞에.
+  새 sync 와 같은 목적지를 함께 쓸 수 있다. 처방: 같은 확인(`execution.jobs_still_in_cluster`)을 `finish_cancel_if_settled` 앞에. 같은 틈(2026-12-25
+  재현): 취소 커밋 뒤의 회수(`sweep_after_cancel` — 단건 취소도 같다)는 한 번뿐이라, 취소와 겹쳐 제출된 단계의 삭제나 라벨 조회가 그때 실패하면
+  `terminate_failed` 이벤트만 남고 그 잡이 끝까지 돈다(ref 가 기록되지 않은 것은 pod-gc 도 못 지운다). 처방 후보: 그 이벤트가 남은 Cancelled 잡을
+  컨트롤러가 `reterminate_jobs` 로 다시 지우는 그물 하나.
+- 📝 **이미지 삭제 보호의 남은 틈**(2026-12-25 검토) — (가) 큐에서 기다리는 vcjob 이 쓰는 **옛** 잡 이미지는 보호하지 않는다(새 잡 이미지를 릴리스하면 곧
+  「미사용」이 된다 — 지우면 캐시가 없는 노드에서 그 잡이 실패한다). 처방: 끝나지 않은 vcjob 의 task 이미지도 보호 재료로. (나) 판정과 삭제 사이에
+  같은 태그의 릴리스가 제출되면 막지 못한다. (다) 무엇이 쓰이는지 읽지 못한 순간 목록 화면은 그 태그를 「미사용」으로 보인다(삭제는 503 으로 막힌다).
 - 📝 **중단 → 취소 → 전체 재실행한 배치의 옛 자식은 다시 「Stopped」로 보인다**(2026-12-12 검토) — 표기는 배치의 지금 상태에서 파생한다
   (`RequestsRepository.stopped_by_pause_ids`). 취소했다는 사실이 배치 상태와 함께 지워져서다. 표기·안내뿐이고 DB 상태는 Cancelled 그대로다. 처방:
   취소 때 멈춘 자식에 취소 사실을 따로 남긴다.
@@ -1201,7 +1201,7 @@ testbed 저장소. 2026-11-06 신규 테스트베드 항목(9·10·12·13 워커
   종단 — DB 가 신뢰 경계).
 - 🔧 **배치 하나의 예외가 orchestrator 틱 전체를 멈춘다**(2026-12-10 검토로 발견, 기존 구조) — `BatchOrchestrator.run_once` 는
   `for batch in list_active() + list_awaiting_confirm(): self._drive(batch)` 를 배치별로 감싸지 않아, 한 배치의 `_drive` 가 던지면 뒤(created_at)의
-  배치들과 `sweep_cancelled` 가 그 틱에 돌지 않는다. 찾은 원인(미리보기 files 합의 4300 자리 초과 → confirm 감사 행 dump_json ValueError)은
+  배치들이 그 틱에 돌지 않는다(`sweep_cancelled` 는 `finally` 라 돈다, 2026-12-25). 찾은 원인(미리보기 files 합의 4300 자리 초과 → confirm 감사 행 dump_json ValueError)은
   `preview_files` 가 `data_jobs._as_count` 상한을 쓰게 해 막았다(d60). 처방 후보: stepper 의 행 단위 격리처럼 배치 단위 try + 이벤트
   (`_materialize` 주석이 이미 같은 필요를 적어 둠) — 같은 배치가 매 틱 던지는 것은 이벤트 소음 상한과 함께 본다.
 - 🔧 **pod-gc·취소의 ref 미검증 terminate**(DB 신뢰 경계) — 요청 삭제 정리는 ref 가 **그 잡의 DMS 명명**일 때만 지운다(`purge_runner.parse_ref` —

@@ -160,6 +160,9 @@ def _hydrate(row):
 class _CancelLost(Exception):
     """begin_cancel 의 배치 CAS 패배 -- 장벽까지 롤백시키려고 던진다(밖으로 새지 않는다)."""
 
+# 재실행이 항목을 되돌리면 안 되는 배치 상태(잠근 행으로 다시 본다 -- reset_items_to_queued).
+_RERUN_BLOCKED = (DELETING, "Cancelling", *PAUSE_STATES)
+
 
 class BatchesRepository:
     def __init__(self, db: Database):
@@ -774,11 +777,6 @@ class BatchesRepository:
                              "operation": batch.get("operation"), "skip_preview_by": batch.get("skip_preview_by"),
                              "status": batch.get("status")})})
 
-    def _batch_row_for_audit(self, batch_id):
-        """대기열 감사용 배치 행 읽기(reset_* -- 항목 UPDATE 뒤라 잠금 순서 batch_items → batches 그대로)."""
-        return self._db.query_one(
-            "SELECT batch_id, operation, status, skip_preview_by FROM batches WHERE batch_id = :b", {"b": batch_id})
-
     def update_item_payload(self, batch_id, seq, payload, *, only_queued: bool, validate=None,
                             queued_audit_actor=None) -> bool:
         """항목 편집 = payload 교체 + **Queued 리셋**(request_id/reason_code/failure_evidence NULL).
@@ -1246,11 +1244,12 @@ class BatchesRepository:
             {"b": batch_id}) is not None
 
     def stopped_job_ids(self, batch_id) -> "list[str]":
-        """일시중단이 끈 잡 id -- 그 파드가 사라졌는지 볼 대상(batch_cancel.leftovers). 항목이 아니라 잡의 사유로 찾는다: 멈춘 항목을 고치면
-        request_id 가 비고 지우면 행이 없어, 항목으로 이으면 그 잡을 놓친다."""
+        """일시중단이 끈 잡 id(최근에 끈 것부터) -- 그 파드가 사라졌는지 볼 대상(batch_cancel.leftovers). 항목이 아니라 잡의 사유로 찾는다:
+        멈춘 항목을 고치면 request_id 가 비고 지우면 행이 없어, 항목으로 이으면 그 잡을 놓친다."""
         return [r["job_id"] for r in self._db.query(
             f"""SELECT job_id FROM data_jobs WHERE state = 'Cancelled' AND reason_code = 'stopped_by_batch_pause'
-                   AND request_id IN (SELECT request_id FROM requests WHERE {batch_match('b')})""", {"b": batch_id})]
+                   AND request_id IN (SELECT request_id FROM requests WHERE {batch_match('b')})
+                 ORDER BY updated_at DESC, job_id""", {"b": batch_id})]
 
     def finish_pause_if_settled(self, batch_id) -> "str | None":
         """Pausing → Paused, 또는 남은 항목이 모두 종단이면 Completed(중단 직전에 마지막 자식이 끝났다 -- 재시작할 것이 없다). 끌 것이 남았거나
@@ -1795,7 +1794,7 @@ class BatchesRepository:
     # 반환 annotation 이 문자열인 이유: 클래스 본문 스코프에서 `list` 는 이 클래스의
     # list() 메서드라, 따옴표 없이 쓰면 def 시점에 'function' object is not
     # subscriptable 로 죽는다(실측).
-    def reset_items_to_queued(self, batch_id, seqs, *, queued_audit_actor=None) -> "list[int]":
+    def reset_items_to_queued(self, batch_id, seqs, *, queued_audit_actor=None) -> "list[int] | str":
         """선택 재실행: 호출자가 준 seq 목록 중 **종단 항목만** Queued 로 되돌리고
         실제로 되돌린 seq 를 돌려준다(부분 성공 모델 — 나머지의 사유 분류는
         라우트 몫).
@@ -1811,10 +1810,17 @@ class BatchesRepository:
         고르지 않은 종단 항목의 카운트는 살아 있어야 한다.
         되돌린 것이 하나도 없으면 _recount 도 건너뛴다: 카운터를 안 흔드는 것이
         무접촉의 정의고, updated_at 만 튀는 것도 거짓 변경 기록이다.
-        queued_audit_actor(2026-12-08): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via rerun)."""
+        일시중단·취소·묘비(Deleting)가 라우트의 읽기와 이 쓰기 사이에 먼저 들어왔으면 아무것도 쓰지 않고 그 상태 글자를
+        돌려준다(_RERUN_BLOCKED, 2026-12-25 -- 라우트가 409 로 옮긴다): 쓰면 「재실행했습니다」라고 답하고 아무것도 돌지 않는 배치가 되고,
+        항목의 실패 사유도 지워진다. 판정은 항목 → 배치 잠금(다른 쓰기와 같은 순서) 뒤의 배치 행으로 한다.
+        queued_audit_actor(2026-12-08): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via rerun -- 잠근
+        배치 행으로)."""
         done = []
         with self._db.transaction():
-            for seq in sorted(seqs):              # 잠금 순서(reset_failed_items 와 같은 이유) -- 화면이 고른 순서가 아니다
+            batch, _ = self._lock_items_then_batch(batch_id, with_items=False)
+            if batch is not None and batch["status"] in _RERUN_BLOCKED:
+                return batch["status"]
+            for seq in seqs:
                 n = self._db.execute_count(
                     # IN 목록 = batch_orchestrator._ITEM_TERMINAL 과 같은 집합
                     """UPDATE batch_items SET status = 'Queued', request_id = NULL,
@@ -1826,16 +1832,18 @@ class BatchesRepository:
                     done.append(seq)
             if len(done) > 0:
                 self._recount(batch_id)
-                if queued_audit_actor is not None:
-                    self._audit_skip_preview_queued(self._batch_row_for_audit(batch_id), actor=queued_audit_actor,
-                                                    via="rerun", seqs=done, now=utc_now_iso())
+                self._audit_skip_preview_queued(batch, actor=queued_audit_actor, via="rerun", seqs=done,
+                                                now=utc_now_iso())
         return done
 
-    def reset_failed_items(self, batch_id, *, queued_audit_actor=None) -> int:
-        # queued_audit_actor(2026-12-08): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열 감사 행(via rerun_failed --
-        # _audit_skip_preview_queued).
+    def reset_failed_items(self, batch_id, *, queued_audit_actor=None) -> "int | str":
+        # 일시중단·취소·묘비 원자 가드 -- reset_items_to_queued 와 같은 이유·같은 sentinel. 잠금이 seq 순이라 취소·일시중단과 겹쳐 눌러도
+        # 교착(40P01 → 500)하지 않는다. queued_audit_actor(2026-12-08): 라우트가 넘기면 미리보기 생략 배치에서 같은 트랜잭션에 대기열
+        # 감사 행(via rerun_failed -- _audit_skip_preview_queued).
         with self._db.transaction():
-            # seq 순으로 고친다 -- 취소·일시중단(_lock_items_then_batch)과 같은 순서라 겹쳐 눌러도 교착(40P01 → 500)하지 않는다.
+            batch, _ = self._lock_items_then_batch(batch_id, with_items=False)
+            if batch is not None and batch["status"] in _RERUN_BLOCKED:
+                return batch["status"]
             rows = self._db.query(
                 """SELECT seq FROM batch_items WHERE batch_id = :b AND (status = 'Failed' OR status = 'Rejected')
                     ORDER BY seq""", {"b": batch_id})
@@ -1843,7 +1851,6 @@ class BatchesRepository:
                 self.reset_item_to_queued(batch_id, r["seq"])
             if rows:
                 self.bump_counts(batch_id, failed=-len(rows))
-                if queued_audit_actor is not None:
-                    self._audit_skip_preview_queued(self._batch_row_for_audit(batch_id), actor=queued_audit_actor,
-                                                    via="rerun_failed", seqs=[r["seq"] for r in rows], now=utc_now_iso())
+                self._audit_skip_preview_queued(batch, actor=queued_audit_actor, via="rerun_failed",
+                                                seqs=[r["seq"] for r in rows], now=utc_now_iso())
         return len(rows)

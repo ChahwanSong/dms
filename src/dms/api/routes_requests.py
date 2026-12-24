@@ -550,8 +550,9 @@ def cancel_request(request_id: str, request: Request,
     # 화해시키고 409를 돌려준다.
     if jobs and all(DataJobState(j["state"]) in TERMINAL_DATA_JOB_STATES for j in jobs):
         for job in jobs:
-            # 취소된 잡은 잡의 사유를 물려준다(controller 의 고아 스윕과 같은 규칙, 2026-12-12)
-            own = job.get("reason_code") if job["state"] == DataJobState.CANCELLED.value else None
+            # 취소·만료된 잡은 잡의 사유를 물려준다(controller 의 고아 스윕과 같은 규칙, 2026-12-12)
+            own = (job.get("reason_code") if job["state"] in
+                   (DataJobState.CANCELLED.value, DataJobState.PREVIEW_EXPIRED.value) else None)
             repos.requests.finalize_from_job(
                 request_id, DataJobState(job["state"]),
                 reason_code=own if own is not None else "orphan_recovery", actor=identity.actor)  # 멱등 — 첫 잡이 이긴다

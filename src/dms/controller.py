@@ -59,10 +59,12 @@ def build_loops(settings: Settings, repos: Repositories, *,
         for orphan in repos.data_jobs.terminal_jobs_with_live_request():
             try:
                 job = repos.data_jobs.get_job(orphan["job_id"])
-                # 취소된 잡은 잡의 사유를 물려준다(2026-12-12): 배치 취소·일시중단은 잡을 Cancelled 로 쓴 뒤 k8s 를 오가고 요청을 끝내는데,
+                # 취소·만료된 잡은 잡의 사유를 물려준다(2026-12-12): 배치 취소·일시중단은 잡을 Cancelled 로 쓴 뒤 k8s 를 오가고 요청을 끝내는데,
                 # 그 사이 이 스윕이 orphan_recovery 로 먼저 끝내면 「왜 취소됐나」가 요청에서 사라졌다(일시중단이면 화면이 Stopped 로
-                # 그릴 근거다). 다른 종단은 종전 그대로다.
-                own = (job or {}).get("reason_code") if orphan["state"] == DataJobState.CANCELLED.value else None
+                # 그릴 근거다). 만료(2026-12-25)도 같다: preview_expired 여야 중단과 겹친 만료가 재시작에서 빠지지 않는다. 다른 종단은 종전
+                # 그대로다.
+                own = ((job or {}).get("reason_code") if orphan["state"] in
+                       (DataJobState.CANCELLED.value, DataJobState.PREVIEW_EXPIRED.value) else None)
                 repos.requests.finalize_from_job(
                     orphan["request_id"], DataJobState(orphan["state"]),
                     reason_code=own if own is not None else "orphan_recovery",

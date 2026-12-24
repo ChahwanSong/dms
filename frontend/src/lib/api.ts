@@ -387,6 +387,7 @@ export const REASON_MESSAGES: Record<string, string> = {
   registry_tag_not_found: "레지스트리에서 해당 태그를 찾을 수 없습니다",
   registry_delete_disabled: "레지스트리가 지금 삭제를 받지 않습니다(삭제 비활성 또는 정리(GC) 중 읽기 전용) — 잠시 뒤 다시 시도하세요",
   registry_error: "레지스트리 응답에 문제가 있습니다 — 잠시 후 다시 시도하세요",
+  registry_usage_unknown: "지금 쓰고 있는 이미지를 확인하지 못해 지우지 않았습니다 — 잠시 후 다시 시도하세요",
   build_failed: "빌드가 실패했습니다 — 로그를 확인하세요",
   submit_failed: "빌드 파드를 만들지 못했습니다",
   // 빌드 폴링과 잡 로그 조회 409(슬라이스 25 재사용)가 같은 코드를 낸다 --

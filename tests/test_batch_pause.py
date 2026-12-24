@@ -8,6 +8,8 @@
   4) 중단 중 취소: 멈춘·대기 항목이 한꺼번에 Cancelled, 배치 Cancelled.
   5) 경합: 중단 도중 생기는 자식, 고아 스윕, 늦은 기록, 취소·항목 변경과의 겹침.
   6) 중단된 배치를 모르던 가드(스토리지 경로·계정 삭제·스케줄)와 화면 재료(보류 사유·누가 언제·stopped_by_pause)."""
+from types import SimpleNamespace
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -354,6 +356,127 @@ def test_a_job_that_cannot_be_deleted_does_not_hold_back_the_others(ops, db, mon
     assert len(db.query("SELECT 1 AS x FROM events WHERE event_type = 'terminate_failed'")) == 2     # 잡마다 한 번(쿨다운)
 
 
+@pytest.mark.parametrize("leave", ["cancel", "delete_last_item"])
+def test_leaving_the_pause_while_the_cluster_cannot_be_read_still_deletes_the_stopped_jobs(ops, monkeypatch, leave):
+    """모름은 「없음」이 아니다(2026-12-13 이식 검토 재현): 끈 잡의 첫 삭제가 실패해 남아 있는데 목록 조회까지 실패한 순간 취소하면(또는 남은
+    항목을 모두 지우면) 아무도 그 잡을 다시 보지 않는다 -- 끈 잡 전부를 지워 본다(없는 것을 지우는 것은 무해하다)."""
+    repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
+    bid, its, j1, ref1 = _mixed(ops)
+    assert _post(ops, bid, "pause").json()["status"] == "Paused"
+    late = _late_object(repos, adapter, monkeypatch, j1, recorded=False)
+    late["calls"] = 1                                                                 # stepper 의 삭제 한 번은 이미 실패했다
+
+    def unreadable(ids):
+        raise ExecutionError("list_failed", "503")
+    monkeypatch.setattr(adapter, "jobs_still_in_cluster", unreadable)
+    if leave == "cancel":
+        assert _post(ops, bid, "cancel").json()["status"] == "Cancelled"
+    else:
+        for seq in [s for s, i in sorted(_items(repos, bid).items()) if i["status"] in ("Queued", "Stopped")]:
+            assert ops.delete(f"/api/admin/batches/{bid}/items/{seq}").status_code == 200
+        assert repos.batches.get(bid)["status"] == "Completed"
+    assert late["alive"] is False
+
+
+def test_cancel_cut_off_before_its_last_look_is_finished_by_the_sweep(ops, monkeypatch):
+    # 라우트가 취소를 커밋하고 끈 잡을 한 번 더 지우기 전에 API 파드가 교체됐다 -- 그물이 배치를 넘길 때 이어서 본다.
+    repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
+    bid, its, j1, ref1 = _mixed(ops)
+    assert _post(ops, bid, "pause").json()["status"] == "Paused"
+    late = _late_object(repos, adapter, monkeypatch, j1, recorded=False)
+    late["calls"] = 1
+    assert repos.batches.begin_cancel(bid, from_states=("Paused",))
+    sweep_cancelled(repos, adapter, now=_later())
+    assert repos.batches.get(bid)["status"] == "Cancelled" and late["alive"] is False
+
+
+def test_a_never_paused_batch_is_cancelled_without_asking_the_cluster(ops, monkeypatch):
+    repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
+    bid, *_ = _mixed(ops)
+    monkeypatch.setattr(adapter, "jobs_still_in_cluster", lambda ids: pytest.fail("끈 잡이 없는데 클러스터에 물었다"))
+    assert _post(ops, bid, "cancel").json()["status"] == "Cancelled"
+
+
+def test_one_object_that_cannot_be_deleted_does_not_shield_the_rest_of_its_job(ops, db, monkeypatch):
+    # 잡 하나의 객체가 여럿이다. 기록된 ref 하나가 계속 실패해도 다른 ref 와, 라벨로만 찾는 늦은 실행 vcjob 을 지운다.
+    repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
+    bid, its, j1, ref1 = _mixed(ops)
+    assert _post(ops, bid, "pause").json()["status"] == "Paused"
+    repos.data_jobs.set_phase_ref(j1, "preflight", "pod/stuck")
+    repos.data_jobs.set_phase_ref(j1, "discovery", "pod/a-stuck")
+    monkeypatch.setattr(adapter, "unrecorded_refs", lambda jid, known: ["vcjob/late"])
+    seen = []
+
+    def terminate(ref):
+        seen.append(ref)
+        if "stuck" in ref:
+            raise ExecutionError("terminate_failed", "403")
+    monkeypatch.setattr(adapter, "terminate", terminate)
+    reterminate_jobs(repos, adapter, {j1}, component="t")
+    assert sorted(seen) == sorted(["pod/a-stuck", "pod/stuck", ref1, "vcjob/late"]) and seen[-1] == "vcjob/late"
+    assert len(db.query("SELECT 1 AS x FROM events WHERE event_type = 'terminate_failed'")) == 1     # 잡마다 하나
+
+
+def _eight_stopped(ops):
+    """끈 잡 여덟(ref 하나씩)이 있는 Paused 배치. (배치 id, ref 들)."""
+    repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
+    bid = _batch(repos, n=8, conc=8)
+    _tick(repos)
+    refs = [_run_child(repos, adapter, i["request_id"], f"d{seq}")[1] for seq, i in _items(repos, bid).items()]
+    assert _post(ops, bid, "pause").json()["status"] == "Paused"
+    return bid, refs
+
+
+def _fail(code):
+    def call(*a):
+        raise ExecutionError(code, "503")
+    return call
+
+
+def test_when_no_list_works_every_stopped_job_is_still_deleted(ops, monkeypatch):
+    # 2026-12-25 검토에서 재현: 목록이 안 되면 두 조회(jobs_still_in_cluster·unrecorded_refs)가 **같이** 실패한다 -- 라벨 조회 실패를 「삭제
+    # 실패」로 세어 셋에서 그만두면 여덟 중 다섯이 취소 뒤에도 돌았다. 라벨 조회는 한 번 실패하면 그 호출에서는 더 묻지 않는다.
+    adapter, asked, deleted = ops.app.state.execution_adapter, [], []
+    bid, refs = _eight_stopped(ops)
+    monkeypatch.setattr(adapter, "jobs_still_in_cluster", _fail("list_failed"))
+    monkeypatch.setattr(adapter, "unrecorded_refs", lambda jid, known: asked.append(jid) or _fail("list_failed")())
+    monkeypatch.setattr(adapter, "terminate", deleted.append)
+    assert _post(ops, bid, "cancel").json()["status"] == "Cancelled"
+    assert sorted(deleted) == sorted(refs) and len(asked) == 1
+
+
+def test_jobs_that_refuse_quickly_do_not_end_the_clean_up_for_the_rest(ops, db, monkeypatch):
+    adapter, tried = ops.app.state.execution_adapter, []
+    bid, refs = _eight_stopped(ops)
+
+    def terminate(ref):
+        tried.append(ref)
+        if len(tried) <= 3:
+            raise ExecutionError("terminate_failed", "403")
+    monkeypatch.setattr(adapter, "jobs_still_in_cluster", _fail("list_failed"))
+    monkeypatch.setattr(adapter, "terminate", terminate)
+    assert _post(ops, bid, "cancel").json()["status"] == "Cancelled"
+    assert sorted(tried) == sorted(refs) and len(db.query("SELECT 1 AS x FROM events WHERE event_type = 'terminate_failed'")) == 3
+
+
+def test_a_dead_apiserver_does_not_hold_the_route_for_every_stopped_job(ops, db, monkeypatch):
+    # 호출마다 시한(10초)을 다 쓴다 -- 예산이 지나면 새 잡을 시작하지 않고, 손대지 못한 수를 남긴다(이 뒤로는 아무도 보지 않는다).
+    adapter, clock, tried = ops.app.state.execution_adapter, [0.0], []
+    bid, refs = _eight_stopped(ops)
+
+    def dead(*a):
+        tried.append(a)
+        clock[0] += 10
+        raise ExecutionError("terminate_failed", "timed out")
+    monkeypatch.setattr("dms.batch_cancel.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    for name in ("jobs_still_in_cluster", "unrecorded_refs", "terminate"):
+        monkeypatch.setattr(adapter, name, dead)
+    assert _post(ops, bid, "cancel").json()["status"] == "Cancelled"
+    assert len(tried) == 1 + 2                                                        # 조회 하나, 그리고 첫 잡의 삭제·라벨 조회
+    [e] = db.query("SELECT message FROM events WHERE event_type = 'batch_leftovers_unchecked'")
+    assert "7 stopped jobs" in e["message"]
+
+
 def test_reterminate_never_touches_a_job_that_is_not_cancelled(ops, monkeypatch):
     repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
     bid, its, j1, ref1 = _mixed(ops)
@@ -543,6 +666,19 @@ def test_orphan_sweep_during_the_pause_keeps_the_pause_reason(ops, db, monkeypat
     assert _items(repos, bid)[1]["status"] == "Stopped"
 
 
+def test_orphan_sweep_keeps_the_reason_of_an_expired_preview(ops, db):
+    # 컨트롤러가 잡만 PreviewExpired 로 쓰고 멈췄다 -- 다음 틱의 고아 스윕이 orphan_recovery 로 덮으면 중단 중인 배치의 항목이 종단
+    # Rejected 로 굳어 재시작에서 빠진다(2026-12-25 검토에서 재현).
+    repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
+    bid, its, j1, _ = _mixed(ops)
+    db.execute("UPDATE data_jobs SET state = 'PreviewExpired', reason_code = 'preview_expired' WHERE job_id = :j", {"j": j1})
+    assert repos.batches.begin_pause(bid, actor="ops")
+    next(l for l in build_loops(_LoopSettings(), repos, execution_adapter=adapter) if l.name == "job-stepper").fn()
+    sweep_cancelled(repos, adapter, now=_later())
+    assert repos.requests.result(its[1]["request_id"])["reason_code"] == "preview_expired"
+    assert _items(repos, bid)[1]["status"] == "Stopped" and repos.batches.get(bid)["failed_count"] == 0
+
+
 def test_orphan_recovery_reason_is_unchanged_for_other_endings(ops):
     repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
     step = next(l for l in build_loops(_LoopSettings(), repos, execution_adapter=adapter) if l.name == "job-stepper").fn
@@ -612,6 +748,33 @@ def test_expired_preview_in_a_pausing_batch_is_stopped_not_failed(ops, db):
     rid2, _ = _confirmpending_child(repos, bid2, 0)
     assert record_item_terminal(repos, bid2, 0, rid2, "Rejected", reason_code="preview_expired")
     assert _items(repos, bid2)[0]["status"] == "Rejected" and repos.batches.get(bid2)["failed_count"] == 1
+
+
+def test_preview_that_expired_a_moment_before_the_pause_is_stopped_too(ops):
+    # 컨트롤러는 만료된 **잡**을 모두 커밋한 뒤 요청을 하나씩 끝낸다 -- 그 사이의 일시중단이 요청을 orphan_recovery 로 끝내면 항목이 실패로
+    # 세어지고 재시작에서 빠졌다(2026-12-13 이식 검토).
+    repos = ops.app.state.repos
+    bid = _batch(repos, op="sync", n=2)
+    _confirmpending_child(repos, bid, 0, expires="2000-01-01T00:00:00Z")
+    assert len(repos.data_jobs.expire_previews(now_iso=utc_now_iso())) == 1
+    assert _post(ops, bid, "pause").json()["status"] == "Paused"
+    b = repos.batches.get(bid)
+    assert _statuses(repos, bid) == ["Stopped", "Queued"] and b["failed_count"] == 0
+    assert _post(ops, bid, "resume").json() == {"status": "Previewing", "requeued": 1}
+
+
+def test_a_broken_batch_does_not_keep_another_one_pausing(ops, db, monkeypatch):
+    # 일시중단은 정상 경로에서도 그물이 Paused 로 넘긴다 -- 앞선 배치의 깨진 행이 그 틱을 끝내도 그물은 돈다.
+    repos, adapter = ops.app.state.repos, ops.app.state.execution_adapter
+    broken = _batch(repos, n=1)
+    bid, *_ = _mixed(ops)
+    monkeypatch.setattr(adapter, "jobs_still_in_cluster", lambda ids: set(ids))         # 아직 Terminating
+    assert _post(ops, bid, "pause").json()["status"] == "Pausing"
+    monkeypatch.setattr(adapter, "jobs_still_in_cluster", lambda ids: set())
+    db.execute("UPDATE batch_items SET payload = '[1' WHERE batch_id = :b", {"b": broken})
+    with pytest.raises(ValueError):
+        _tick(repos, adapter)
+    assert repos.batches.get(bid)["status"] == "Paused"
 
 
 def test_individually_cancelled_child_stays_cancelled(ops):
@@ -869,6 +1032,49 @@ def test_the_vcjob_list_is_read_page_by_page_and_a_broken_page_is_not_a_short_li
         return
     assert [v["name"] for v in c.list_vcjob_briefs("dms", "dms.io/job-id")] == ["a", "b", "c"]
     assert [t for t, _ in asked] == [None, "t1", "t2"] and {n for _, n in asked} == {500}
+
+
+@pytest.mark.parametrize("verb", ["items:rerun", "rerun-failed"])
+@pytest.mark.parametrize("paused", [False, True])
+def test_a_rerun_that_lost_to_a_pause_writes_nothing(ops, monkeypatch, verb, paused):
+    """라우트가 Running 을 읽은 뒤 일시중단이 먼저 커밋됐다 -- 저장소가 잠근 배치 상태로 다시 가른다. 쓰면 「재실행했습니다」라고 답하고
+    아무것도 돌지 않는 배치가 된다(2026-12-13 이식 검토)."""
+    repos = ops.app.state.repos
+    bid = _batch(repos, n=2, status="Running")
+    repos.batches.set_item_status(bid, 0, "Failed", reason_code="destination_full")
+    name = "reset_items_to_queued" if verb == "items:rerun" else "reset_failed_items"
+    real = getattr(repos.batches, name)
+
+    def after_the_pause(*a, **kw):
+        assert repos.batches.begin_pause(bid, actor="other")
+        if paused:
+            assert finish_pause(repos, ops.app.state.execution_adapter, bid, component="t") == "Paused"
+        return real(*a, **kw)
+    monkeypatch.setattr(repos.batches, name, after_the_pause)
+    before = _items(repos, bid)[0]
+    r = ops.post(f"/api/admin/batches/{bid}/{verb}", json={"seqs": [0]}) if verb == "items:rerun" else _post(ops, bid, verb)
+    assert (r.status_code, r.json()["detail"]) == (409, "batch_paused" if paused else "batch_pausing")
+    assert _items(repos, bid)[0]["status"] == before["status"] == "Failed"
+
+
+@pytest.mark.parametrize("verb", ["items:rerun", "rerun-failed"])
+@pytest.mark.parametrize("status, detail", [("Cancelling", "batch_cancelling"), ("Deleting", "batch_deleting")])
+def test_a_rerun_that_lost_to_a_cancel_or_a_delete_writes_nothing(ops, monkeypatch, verb, status, detail):
+    """취소·삭제가 먼저 커밋된 경우도 같다(2026-12-25 검토에서 재현 -- 200 을 답하고 그 항목의 실패 사유를 지웠다)."""
+    repos = ops.app.state.repos
+    bid = _batch(repos, n=2, status="Running")
+    repos.batches.set_item_status(bid, 0, "Failed", reason_code="destination_full")
+    name = "reset_items_to_queued" if verb == "items:rerun" else "reset_failed_items"
+    real = getattr(repos.batches, name)
+
+    def after_the_other(*a, **kw):
+        repos.batches.set_status(bid, status)
+        return real(*a, **kw)
+    monkeypatch.setattr(repos.batches, name, after_the_other)
+    r = ops.post(f"/api/admin/batches/{bid}/{verb}", json={"seqs": [0]}) if verb == "items:rerun" else _post(ops, bid, verb)
+    assert (r.status_code, r.json()["detail"]) == (409, detail)
+    it = _items(repos, bid)[0]
+    assert (it["status"], it["reason_code"]) == ("Failed", "destination_full")
 
 
 @pytest.mark.parametrize("op, want", [("scan", "Running"), ("sync", "Previewing")])

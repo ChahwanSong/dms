@@ -244,12 +244,16 @@ class BatchOrchestrator:
         self._exec = execution_adapter
 
     def run_once(self):
-        for batch in self._repos.batches.list_active() + self._repos.batches.list_awaiting_confirm():
-            self._drive(batch)
-        if self._exec is not None:
-            # 취소 라우트가 정상 경로에서 다 끝내므로 보통 0건이다 -- 부분 실패·경합의 그물(batch_cancel 모듈 docstring).
-            # 한 자식의 실패는 그 안에서 격리되고, 질의 자체의 예외는 루프 래퍼(error:<Type>)가 다음 틱으로 넘긴다.
-            sweep_cancelled(self._repos, self._exec)
+        try:
+            for batch in self._repos.batches.list_active() + self._repos.batches.list_awaiting_confirm():
+                self._drive(batch)
+        finally:
+            # 앞의 배치 하나가 던져도(깨진 행 등 -- 예외는 그대로 루프 래퍼로 올라간다) 그물은 돈다(2026-12-25): 일시중단은 정상 경로에서도 이
+            # 그물이 Pausing → Paused 로 넘긴다 -- 남의 배치 때문에 멈추면 재시작이 409 batch_pausing 에 갇힌다.
+            if self._exec is not None:
+                # 취소 라우트가 정상 경로에서 다 끝내므로 보통 0건이다 -- 부분 실패·경합의 그물(batch_cancel 모듈 docstring).
+                # 한 자식의 실패는 그 안에서 격리되고, 질의 자체의 예외는 루프 래퍼(error:<Type>)가 다음 틱으로 넘긴다.
+                sweep_cancelled(self._repos, self._exec)
 
     def _child_state(self, request_id):
         """("terminal", 요청 상태) | ("previewed", 잡) | ("previewing", 잡|None) | ("executing", 잡).

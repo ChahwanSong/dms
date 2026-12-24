@@ -179,6 +179,24 @@ def test_identity_job_ids_skip_jobs_created_before_the_last_base_change(db):
     assert recent_job_ids(repos, "file:///b/x") == [after, before]          # since 없이 부르면 그대로(하위 호환)
 
 
+def test_saving_the_same_base_again_is_not_a_change(db):
+    # 2026-12-25 검토에서 재현: 같은 값을 다시 저장해도 「변경」으로 세어 표본이 비었다 -- 미마운트 노드의 빈 base 가 정상으로 보이고 정리
+    # 루프의 가드(request_purger)도 꺼졌다. 처음 저장의 앞 값은 env 다(DB 가 NULL).
+    from types import SimpleNamespace
+    from dms.artifact_base import identity_job_ids
+    repos = Repositories(db)
+    jid = _job(repos, artifact_uri="file:///b/x/{jid}")
+    repos.db.execute("UPDATE data_jobs SET created_at = '2026-01-01T00:00:00Z' WHERE job_id = :j", {"j": jid})
+    env = SimpleNamespace(execution_backend="volcano", artifact_base_uri="file:///b/x")
+    for _ in range(2):                                                      # env 와 같은 값, 그다음은 DB 와 같은 값
+        repos.control.set_artifact_base("file:///b/x", actor="admin", forced=True, affected_jobs=1)
+        assert identity_job_ids(repos, env, "file:///b/x") == [jid]
+    repos.control.set_artifact_base("file:///b/y", actor="admin", forced=True, affected_jobs=1)
+    repos.control.set_artifact_base("file:///b/x", actor="admin", forced=True, affected_jobs=1)
+    repos.control.set_artifact_base("file:///b/x", actor="admin", forced=True, affected_jobs=1)
+    assert identity_job_ids(repos, env, "file:///b/x") == []                # 정말 바꿨다 되돌린 것은 그대로 변경이다
+
+
 def test_recent_job_ids_window_bounds_the_scan(db):
     # force 로 base 를 바꾼 직후: 최근 성공 잡 창 안에 현재 base 의 잡이 없으면 판정 생략(빈 목록)이지 전체를 훑지 않는다.
     repos = Repositories(db)

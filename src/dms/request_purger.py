@@ -28,6 +28,11 @@ API 는 요청·잡 행을 한 트랜잭션으로 지우면서 정리 열쇠(job
   - 포기 상태는 없다: 실패는 min(interval × 2^min(attempts,6), 900s) 백오프로 계속 재시도하고 지연(stalled)으로 보인다
     (GET /api/admin/request-purges 가 유일한 운영 표면).
   - drain 이면 아무것도 하지 않는다(stepper 와 같은 규칙 -- 새 파드를 띄우지 않는다). 틱 예산 20초(리스 45초 안).
+  - **지금 base 의 파일을 보는 판정은 전부 _base_problem 을 먼저 지난다**(2026-12-25): 「없음」은 base 가 진짜 공유 스토리지일
+    때만 「지워졌다」는 뜻이다. 컨트롤러가 미마운트 노드에 뜨면(hostPath type Directory 는 경로 존재만 본다) 그 자리는 빈 로컬
+    디렉터리라 떼어낼 것도 trash 도 없어 한 틱에 「완료」로 끝나고, 진짜 결과는 아무도 다시 안 보는 고아가 됐다. 점검은
+    stepper·컨트롤러 점검과 같은 availability_check(최근 성공 잡 디렉터리) -- 통과하지 못하면 행은 그대로 남고
+    purge_base_unavailable 로 보이며, k8s 단계·잡 없는 행·옛 base 의 행(파일을 열지 않는다)은 계속 간다.
 
 결과 파일 자동 만료(kind 'expiry' 행, 2026-10-26 -- artifact_expiry 가 넣는다): 단계·purge 파드·실패 귀속은 위와 **같은 길**
 이다(ARCHITECTURE §7 규칙 13 -- 「보존 정책을 넣으면 같은 길」). 다른 것은 셋뿐이다:
@@ -42,7 +47,8 @@ import sys
 import time
 
 from . import artifact_trash
-from .artifact_base import resolve_artifact_base, strip_scheme
+from .artifact_base import (PROCESS_RUNNER, availability_check, identity_job_ids, resolve_artifact_base,
+                            strip_scheme)
 from .artifact_files import JOB_ID_RE
 from .artifact_trash import TrashError
 from .db import iso_epoch, utc_now_iso
@@ -82,7 +88,7 @@ def _uri_matches(uri: str, base: str, job_id: str) -> bool:
 
 
 class RequestPurger:
-    def __init__(self, repos, runner, *, settings, clock=None, monotonic=None):
+    def __init__(self, repos, runner, *, settings, clock=None, monotonic=None, check_runner=None):
         self._repos = repos
         self._purges = repos.request_purges
         self._runner = runner
@@ -90,6 +96,9 @@ class RequestPurger:
         self._interval = settings.request_purge_interval_seconds
         self._clock = clock or utc_now_iso
         self._monotonic = monotonic or time.monotonic
+        self._check_runner = check_runner or PROCESS_RUNNER
+        self._base_uri = None              # 이번 틱의 base 와 그 점검 결과(_base_problem) -- run_once 가 정한다
+        self._base_check = None
 
     # ---- 틱 ----
 
@@ -98,7 +107,9 @@ class RequestPurger:
         if control and control["drain"]:
             return {}
         t0 = self._monotonic()
-        base_now = strip_scheme(resolve_artifact_base(self._repos.control, self._settings))
+        self._base_uri = resolve_artifact_base(self._repos.control, self._settings)
+        self._base_check = None
+        base_now = strip_scheme(self._base_uri)
         results = {}
         # 순서가 계약이다: (1) 끝난 purge 파드 수거·실패 귀속은 이번 틱의 떼어냄(detach) **전에** -- 파드가 지운 뒤
         # 같은 이름이 다시 trash 로 들어오면(pending_trash 해소) 그 새 사본을 「파드가 못 지운 것」으로 오인한다.
@@ -144,6 +155,21 @@ class RequestPurger:
         return stage
 
     # ---- 검증·기록 ----
+
+    def _base_problem(self) -> "str | None":
+        """지금 base 가 이 컨트롤러에서 진짜 공유 스토리지로 보이지 않으면 그 사유, 괜찮으면 None(모듈 docstring 규약). 틱에
+        한 번, 처음 필요할 때만 본다(정리할 파일이 없는 틱은 base 를 열지 않는다). 점검은 PROCESS_RUNNER(10초 시한) 안이라
+        **이미** 멈춘 마운트는 여기서 걸러진다(점검 뒤 같은 틱에 멈추면 detach·entry_states 가 묶일 수 있다). 캐시는 쓰지 않는다 -- 완료 판정은 지금의 base 로 한다.
+        표본은 **지금 남아 있는** 성공 잡이다: 지운 요청의 잡은 행이 없고 만료한 잡은 표시로 빠지므로, 정리가 스스로 만든
+        「없음」이 증거가 되지 않는다. 표본이 비면(모두 지웠다·base 를 방금 바꿨다) 모름이라 막지 않는다 -- BACKLOG."""
+        if self._base_check is None:
+            path = strip_scheme(self._base_uri)
+            job_ids = identity_job_ids(self._repos, self._settings, self._base_uri)     # DB 는 runner 밖(멈추는 것은 FS 다)
+            self._base_check = self._check_runner.run(("purger", path), lambda: availability_check(path, job_ids),
+                                                      cache_seconds=0)
+        if self._base_check.get("ok") is True:
+            return None
+        return self._base_check.get("reason") or "unknown"
 
     @staticmethod
     def _row_problem(row) -> "str | None":
@@ -275,6 +301,9 @@ class RequestPurger:
                         {"request_id": rid, "artifact_base": base, "current_base": base_now, "job_ids": job_ids})
             self._purges.advance(rid, "purging", outcomes={**outcomes, "jobs": jobs_out}, now=self._clock())
             return "purging"
+        problem = self._base_problem()
+        if problem is not None:
+            raise PurgeError("purge_base_unavailable", problem)
         pending = False
         elsewhere = []
         for job in row["jobs"]:
@@ -372,6 +401,9 @@ class RequestPurger:
             return True                    # 지울 것이 없다 -- k8s 를 부르지 않는다(남은 파드는 다음 정리 때 수거)
         now = self._clock()
         try:
+            problem = self._base_problem()
+            if problem is not None:        # 빈 base 에서 보면 못 지운 이름도 「지워졌다」로 읽힌다 -- 파드도 행도 그대로 둔다
+                raise PurgeError("purge_base_unavailable", problem)
             pods = self._runner.list_purge_pods()
             busy = [p for p in pods if p["deleting"] or not (p["failed"] or p["phase"] == "Succeeded")]
             finished = [p for p in pods if not p["deleting"] and (p["failed"] or p["phase"] == "Succeeded")]
@@ -592,6 +624,8 @@ class RequestPurger:
                              "job_ids": newly, "in_trash": True})
             return self._finish(row, {**outcomes, "jobs": jobs_out})
         if ids:
+            if self._base_problem() is not None:
+                return None                # 「없음」을 믿을 수 없다 -- 표면화는 _reap 이 했다
             try:
                 states = artifact_trash.entry_states(base_now, ids)
             except TrashError:

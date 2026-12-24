@@ -30,10 +30,11 @@ launcher/worker pod 들이 보여」).
     바로 재시작하면 옛 sync 파드와 새 sync 파드가 같은 목적지를 함께 쓴다. 조회하지 못하면 모름이라 Pausing 에 머물고, 유예 뒤에도 남았으면
     그물이 다시 지운다(reterminate_jobs). Paused 가 된 **뒤에** 나타나는 객체도 있다(중단과 겹친 stepper 의 제출이 늦게 닿고 그 한 번의 삭제가
     실패했거나 제출 결과를 모른다) -- 그래서 Paused 를 벗어나는 셋(재시작·취소·마지막 항목
-    삭제)이 클러스터를 한 번 더 본다(leftovers).
+    삭제)이 클러스터를 한 번 더 본다(leftovers·clear_leftovers).
 """
 import logging
 import random
+import time
 
 from .api.cancel import sweep_after_cancel, terminate_job
 from .db import dump_json, iso_plus, utc_now_iso
@@ -58,6 +59,9 @@ _MARK_EVENTS = {CANCEL_REASON: CANCEL_MARK_EVENT, PAUSE_REASON: PAUSE_MARK_EVENT
 CANCEL_SWEEP_GRACE_SECONDS = 60
 # 다시 지우기(reterminate_jobs)의 틱당 잡 수 -- 잡마다 k8s 왕복이 여럿이라 컨트롤러 틱이 길어지지 않게.
 _RETERMINATE_PER_TICK = 20
+# 라우트가 끈 잡을 한 번 더 지울 때(clear_leftovers)의 시간 예산(초). 건수로 끊지 않는다: apiserver 가 답하면 수백 개도 금방이고, 답하지 않으면
+# 호출마다 시한을 다 써 몇 개 만에 끝난다(라우트가 끝없이 매달리지 않게).
+_CLEAR_LEFTOVERS_SECONDS = 20
 # 같은 자식의 실패 이벤트는 이 간격에 한 번만(5초 틱마다 쌓이지 않게).
 _EVENT_COOLDOWN_SECONDS = 600
 _KILLED_BY_CANCEL = frozenset({DataJobState.FAILED.value, DataJobState.TIMED_OUT.value,
@@ -136,8 +140,11 @@ def settle_child(repos, adapter, request_id, snapshot_jobs, *, actor, component,
     jobs = repos.data_jobs.list_jobs(request_id=request_id)
     if jobs and not any(j["state"] == DataJobState.CANCELLED.value for j in jobs) \
             and all(DataJobState(j["state"]) in TERMINAL_DATA_JOB_STATES for j in jobs):
-        # 잡이 이미 종단이면 취소가 아니라 그 실제 결과로 요청을 화해시킨다.
-        state, why = DataJobState(jobs[0]["state"]), "orphan_recovery"
+        # 잡이 이미 종단이면 취소가 아니라 그 실제 결과로 요청을 화해시킨다. 만료(PreviewExpired)는 그 이름으로 남긴다(2026-12-25): 컨트롤러가
+        # 만료된 잡만 커밋하고 요청을 아직 끝내지 않은 사이에 일시중단이 들어오면 orphan_recovery 로 굳어, 아래 record_item_terminal 의
+        # 「중단 중 만료된 자식도 Stopped」가 걸리지 않고 실패로 세어져 재시작에서 빠졌다.
+        state = DataJobState(jobs[0]["state"])
+        why = "preview_expired" if state == DataJobState.PREVIEW_EXPIRED else "orphan_recovery"
     else:
         state, why = DataJobState.CANCELLED, reason
     # finalize_from_job 은 멱등(종단 요청은 건드리지 않는다 -- 잠근 행으로 다시 본다) + results 행을 남긴다.
@@ -215,27 +222,50 @@ def stop_children(repos, adapter, batch_id, *, reason, actor, component) -> int:
     return pending
 
 
-def reterminate_jobs(repos, adapter, job_ids, *, component, limit=None, now=None) -> None:
+def _terminate_each(adapter, refs) -> "Exception | None":
+    """객체마다 격리해 지운다. 반환 = 마지막 실패(모두 됐으면 None)."""
+    failed = None
+    for ref in refs:
+        try:
+            adapter.terminate(ref)
+        except Exception as exc:  # noqa: BLE001 -- 한 객체가 나머지를 막지 않는다
+            failed = exc
+    return failed
+
+
+def reterminate_jobs(repos, adapter, job_ids, *, component, limit=None, seconds=None, now=None) -> "list[str]":
     """이미 Cancelled 로 기록한 잡의 객체를 **다시** 지운다(2026-12-12 검토 실증): Cancelled 커밋 뒤의 회수(sweep_after_cancel -- 멈추는 사이
     stepper 가 제출한 단계, ref 기록이 끊긴 객체)는 한 번뿐이라, 그 한 번이 실패하면 잡이 종단이어서 다른 그물 어디에도 안 잡히고 rm·sync 가
     끝까지 돌았다. 지우는 것은 그 잡의 phase_refs 와 라벨(전체 job_id)로 찾은 것뿐이고 없는 것을 지우는 것은 무해하다(404 는 성공). limit 을
-    주면 그만큼만 무작위로 -- 계속 실패하는 잡이 다른 잡을 굶기지 않게. 잡마다 격리하고 실패는 이벤트(쿨다운)로 남긴다."""
-    ids = sorted(job_ids)
+    주면 그만큼만 무작위로 -- 계속 실패하는 잡이 다른 잡을 굶기지 않게. seconds 를 주면 준 순서대로 하다 그 시간이 지나면 새 잡을 시작하지
+    않는다. 잡마다, 그 안의 객체마다 격리하고(2026-12-25 -- 앞 객체의 삭제 실패가 뒤의 실행 vcjob 을 가리지 않는다) 실패는 이벤트(쿨다운)로
+    남긴다. 반환 = 시간이 다 돼 손대지 못한 잡."""
+    ids = list(job_ids)
     if limit is not None and len(ids) > limit:
         ids = random.sample(ids, limit)
-    for jid in ids:
+    until = None if seconds is None else time.monotonic() + seconds
+    find_unrecorded = getattr(adapter, "unrecorded_refs", None)
+    for n, jid in enumerate(ids):
+        if until is not None and n > 0 and time.monotonic() >= until:
+            return ids[n:]
         job = repos.data_jobs.get_job(jid)
         if job is None or job["state"] != DataJobState.CANCELLED.value:
             continue
-        try:
-            refs = [ref for ref in (job.get("phase_refs") or {}).values() if ref]
-            fn = getattr(adapter, "unrecorded_refs", None)
-            for ref in refs + (list(fn(jid, refs) or []) if fn is not None else []):
-                adapter.terminate(ref)
-        except Exception as exc:  # noqa: BLE001 -- 한 잡이 나머지를 막지 않는다
+        refs = job.get("phase_refs")
+        recorded = [ref for ref in refs.values() if ref] if isinstance(refs, dict) else []
+        failed = _terminate_each(adapter, recorded)       # 먼저 -- 아래 조회가 안 되는 동안에도 아는 것은 지운다
+        if find_unrecorded is not None:
+            try:
+                failed = _terminate_each(adapter, find_unrecorded(jid, recorded) or []) or failed
+            except Exception as exc:  # noqa: BLE001 -- 라벨 조회 실패(모름)
+                failed = exc
+                if until is not None:                     # 잡마다 시한을 다 쓰면 뒤의 잡은 기록된 ref 도 못 지운다
+                    find_unrecorded = None
+        if failed is not None:
             _event(repos, job["request_id"], component=component, severity="error", event_type="terminate_failed",
-                   message=f"{type(exc).__name__}: {exc}: stopped job {jid} is still in the cluster",
+                   message=f"{type(failed).__name__}: {failed}: stopped job {jid} may still be in the cluster",
                    payload={"job_id": jid, "after_cancel": True}, now=now)
+    return []
 
 
 def leftovers(repos, adapter, batch_id, *, component, now=None) -> "set[str] | None":
@@ -252,6 +282,24 @@ def leftovers(repos, adapter, batch_id, *, component, now=None) -> "set[str] | N
         _batch_event(repos, batch_id, component=component, event_type="batch_pause_pod_check_failed",
                      message=f"batch {batch_id}: {type(exc).__name__}: {exc}", now=now)
         return None
+
+
+def clear_leftovers(repos, adapter, batch_id, *, component) -> None:
+    """Pausing·Paused 를 재시작 **없이** 벗어나는 둘(취소·마지막 항목 삭제)의 마지막 확인: 끈 잡 가운데 클러스터에 남은 것을 한 번 더 지운다.
+    이 뒤로는 어느 그물도 이 잡들을 보지 않으므로 조회 실패(모름)를 「없음」으로 읽지 않는다 -- 끈 잡을 모두 지워 본다(없는 것을 지우는 것은
+    무해하다). 예전엔 빈 목록으로 접어, 삭제가 실패해 남은 rm·sync 가 취소 뒤에도 끝까지 돌 수 있었다(2026-12-13 dms-ssc 이식 검토에서
+    재현, 2026-12-25 이 라인에). 최근에 끈 것부터 시간 예산(_CLEAR_LEFTOVERS_SECONDS) 안에서 하고, 삭제가 실패했거나 손대지 못한 것은
+    이벤트로만 남긴다(취소를 붙잡지 않는다). 일시중단한 적이 없는 배치는 끈 잡이 없어 클러스터에 묻지 않는다."""
+    live = leftovers(repos, adapter, batch_id, component=component)
+    if live is not None and not live:
+        return
+    untouched = reterminate_jobs(
+        repos, adapter, [j for j in repos.batches.stopped_job_ids(batch_id) if live is None or j in live],
+        component=component, seconds=_CLEAR_LEFTOVERS_SECONDS)
+    if untouched:
+        _batch_event(repos, batch_id, component=component, event_type="batch_leftovers_unchecked",
+                     message=f"batch {batch_id}: ran out of time -- {len(untouched)} stopped jobs may still be in the "
+                             f"cluster: {', '.join(untouched[:20])}")
 
 
 def finish_pause(repos, adapter, batch_id, *, component, reterminate=False, now=None) -> "str | None":
@@ -345,7 +393,9 @@ def sweep_cancelled(repos, adapter, *, grace_seconds: int = CANCEL_SWEEP_GRACE_S
                     # 그 결과 그대로 -- 취소가 지운 vcjob 을 stepper 가 실패로 본 자식은 stepper 가 이미 Cancelled 로
                     # 기록한다(stepper._finalize 의 취소 배치 규칙). 취소 전에 실제로 끝난 결과는 그대로 둔다.
                     record_item_terminal(repos, bid, item["seq"], item["request_id"], item["state"])
-            repos.batches.finish_cancel_if_settled(bid)
+            if repos.batches.finish_cancel_if_settled(bid):
+                # 라우트의 마지막 확인을 이어받는다(일시중단한 적이 없으면 클러스터에 묻지 않는다) -- 넘긴 순간 한 번뿐이다.
+                clear_leftovers(repos, adapter, bid, component="batch-orchestrator")
         except Exception as exc:
             _event(repos, None, component="batch-orchestrator", severity="error", event_type="cancel_sweep_failed",
                    message=f"{type(exc).__name__}: batch {bid}: {exc}", payload={"batch_id": bid}, now=now)

@@ -2791,7 +2791,10 @@ bump 해 빌드하지 않아도 된다. 그 태그를 실제로 굴리는 것은
 **2b) 이미지·이력 정리(슬라이스 34).** 「빌드 > 이미지 관리」 화면에서 레지스트리
 태그를 열람·삭제한다(`GET/DELETE /api/admin/registry/images`). **사용 중 태그**
 (지금 배포돼 도는 또는 매니페스트가 가리키는)는 서버가 409 로 막는다(라이브·잡 이미지가 digest 로 고정한 이미지를
-가리키는 다른 태그도 409 `registry_digest_in_use` — §2e-5). 삭제는
+가리키는 다른 태그도 409 `registry_digest_in_use` — §2e-5). 무엇이 쓰이는지 읽지 못하면(apiserver·DB 순간 장애) 503
+`registry_usage_unknown`, 사용 중 태그를 레지스트리에서 읽지 못하면 502 `registry_error` 로 거절한다(2026-12-25 — 예전엔 그 보호만 빠진 채 지웠다).
+잠시 뒤 다시 하고, 계속되면 dms-api 로그의 `usage unknown (…)` 이 무엇을 못 읽었는지 말한다. **옛 잡 이미지**(`dms-mpifileutils`)는 진행·대기 중인
+잡이 없을 때 지운다 — 큐에서 기다리는 잡은 제출할 때의 이미지를 쓰는데 그것은 보호하지 않는다. 삭제는
 레지스트리의 태그(매니페스트)만 지운다 — 디스크 블롭 회수(`registry
 garbage-collect`)와 노드 pull 캐시(`crictl rmi`)는 별개의 운영자 작업이고, 시간
 기반 자동 GC 는 두지 않는다(클러스터 내 레지스트리의 GC 는 §2e-5). 레지스트리 삭제가 `405` 면 — external 레지스트리라면 그 레지스트리의
@@ -3309,7 +3312,7 @@ kubectl --context <ctx> -n dms logs deploy/dms-controller -c controller | grep r
 |---|---|---|
 | `purge_waiting_pods` | 삭제 10분이 지나도 그 잡의 Pod·vcjob 이 남아 있다(대개 Terminating) | 아래 「Terminating 파드」. 파일 단계로 넘어가지 않는 것이 정상(안전 > 진행) |
 | `purge_k8s_failed` | k8s 나열·삭제 실패(API 서버·RBAC·Volcano CRD 부재) | `kubectl --context <ctx> -n dms auth can-i delete pods --as=system:serviceaccount:dms:dms-controller`, vcjob CRD 확인 |
-| `purge_base_unavailable` | base 를 열 수 없다(마운트 빠짐) 또는 삭제 시점 base 가 비어 있었다 | 컨트롤러 파드의 `<SHARED_DIR>/dms/artifacts` hostPath(노드의 공용 디렉터리 마운트, §2d)·artifact base 화면 3홉 확인 |
+| `purge_base_unavailable` | base 를 열 수 없다(마운트 빠짐)·10초 안에 답이 없다·열리지만 최근 성공 잡 디렉터리가 하나도 없다(컨트롤러가 미마운트 노드에 떴다, §12e) 또는 삭제 시점 base 가 비어 있었다. 세부 사유는 `purge_failed` 이벤트 | 컨트롤러 파드의 `<SHARED_DIR>/dms/artifacts` hostPath(노드의 공용 디렉터리 마운트, §2d)·artifact base 화면 3홉 확인 |
 | `purge_base_unsafe` | base 가 root 소유가 아니거나 g+w/o+w, 또는 `.dms-trash` 가 심링크·0700 아님·다른 FS | §2b 전제(base root:root 755)로 되돌린다. `.dms-trash` 는 root 0700 디렉터리여야 한다 |
 | `artifact_dir_unexpected` | `<base>/<job_id>` 가 root 소유 디렉터리가 아니다(심링크·파일·남의 소유) — §2b-1 위반 신호 | 그 경로를 운영자가 직접 확인(누가 만들었나). DMS 는 건드리지 않는다 |
 | `purge_detach_failed` | rename 실패(일시 FS 오류) | 자동 재시도. 계속되면 컨트롤러 로그 |
@@ -3520,12 +3523,12 @@ base 를 직접 만진다** — 아티팩트 열람의 첫 열기(감지 전), �
 굶어 NotReady 가 된다(replicas 1 이면 포탈 전체가 Service 에서 빠진다; `/healthz` 는 async 라 재시작 루프는 없다). 마운트를 복구한 뒤
 `rollout restart deploy/dms-api` 로 묶인 스레드를 버린다.
 
-**컨트롤러 노드의 base 가 비면 정리가 파일을 못 지운 채 끝날 수 있다**(알려진 위험 — 가드는 BACKLOG §4 「API 자체 artifact base 점검
-후속」). 컨트롤러가 미마운트 노드(로컬 빈 `<SHARED_DIR>/dms/artifacts`, root:root 0755)에 뜨면 작업 삭제·배치 삭제·스케줄 배치 회차
-정리·결과 파일 만료(§12·§12b)의 정리 루프가 그 빈 디렉터리에서 `<base>/<job_id>` 를 「없음」으로 보고 정리 행을 끝낸다 — 공유
-스토리지의 진짜 디렉터리는 영구 고아로 남는다(고아를 추론해 지우지 않는다). 아티팩트 경로 화면의 **컨트롤러 점검**이
-`artifact_base_jobs_missing`·`artifact_base_missing`·`artifact_base_unreadable` 이면 컨트롤러 노드의 마운트부터 복구한다(복구 전에
-정리를 멈춰야 하면 컨트롤 상태 drain — 정리 루프가 쉬지만 새 작업 실행도 멈춘다, §6-3).
+**컨트롤러 노드의 base 가 비면 정리는 멈춰 기다린다**(2026-12-25, d70). 컨트롤러가 미마운트 노드(로컬 빈 `<SHARED_DIR>/dms/artifacts`,
+root:root 0755)에 뜨면 작업 삭제·배치 삭제·스케줄 배치 회차 정리·결과 파일 만료(§12·§12b)의 정리 행은 파일 단계에서
+`purge_base_unavailable` 로 남는다(최근 성공 잡 디렉터리가 하나도 안 보인다). 컨트롤러 노드의 마운트를 복구하면 다음 재시도(최대 15분)에 저절로
+이어진다 — drain 하거나 행을 손댈 필요가 없다. d69 까지는 빈 디렉터리를 「없음」으로 읽고 행을 끝내 공유 스토리지의 진짜 디렉터리가 영구 고아로
+남았다(고아를 추론해 지우지 않는다). 남은 성공 잡이 하나도 없는 사이트(모두 지웠거나 만료)는 견줄 것이 없어 지금도 그렇게 끝난다 — 그런 곳은
+아티팩트 경로 화면의 **컨트롤러 점검**과 점검 노드의 마운트를 직접 본다.
 
 **시작 게이트**(`/readyz`): 새 API 파드는 아래 경우에만 Ready 를 미룬다 — (첫 점검이 아직 안 끝났고 시작 60초 이내) 또는 (마지막
 점검 실패 **이고 서비스 중인 형제 dms-api 파드가 있음**). 그래서 포탈 릴리스(롤링, `maxSurge 1 / maxUnavailable 0` — 계약 테스트
