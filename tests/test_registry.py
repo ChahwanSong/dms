@@ -341,6 +341,13 @@ def test_missing_tag_is_confirmed_by_the_error_body_when_head_carries_no_registr
     assert manifest_digest_lookup("reg:5000", "dms", "d1") == (None, True)
 
 
+@pytest.mark.parametrize("status", [200, 401, 503])
+def test_a_head_404_that_the_get_does_not_repeat_is_unknown_not_absent(monkeypatch, status):
+    # v2 헤더는 200·5xx 에도 실린다 -- 확인하는 GET 의 상태를 안 보면 있는 태그를 「없음」으로 확정해 사용 중 이미지의 보호가 열린다.
+    _serve(monkeypatch, lambda m, u, h: _resp(404, method=m) if m == "HEAD" else _resp(status, headers=V2, json={}, method=m))
+    assert manifest_digest_lookup("reg:5000", "dms", "d1") == (None, False)
+
+
 @pytest.mark.parametrize("header", [
     None, "", "sha256:abc", "sha256:" + "AB" * 32, "sha256:" + "ab" * 33, "sha512:" + "ab" * 64,
     DIGEST + " ", DIGEST + ",x", "ab" * 32])

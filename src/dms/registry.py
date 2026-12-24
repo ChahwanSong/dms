@@ -245,9 +245,13 @@ def manifest_digest_lookup(registry: str, repository: str, tag: str) -> "tuple[s
     url = f"http://{registry}/v2/{repository}/manifests/{tag}"
     try:
         response = _head_manifest(url)
-        # HEAD 의 404 에는 본문이 없다 -- 헤더를 안 싣는 레지스트리면 GET 의 오류 본문으로 확인한다(2026-12-25).
-        if response.status_code == 404 and (_is_registry_not_found(response)
-                                            or _is_registry_not_found(_send("GET", url, {"Accept": _MANIFEST_ACCEPT})[0])):
+        if response.status_code == 404 and not _is_registry_not_found(response):
+            # HEAD 의 404 에는 본문이 없다 -- 헤더를 안 싣는 레지스트리면 GET 의 오류 본문으로 확인한다. 확정은 GET **도** 404 일 때뿐이다
+            # (2026-12-25): v2 헤더는 200·5xx 에도 실리므로 상태를 안 보면 있는 태그를 「없음」으로 확정해 삭제 보호가 열린다.
+            response = _send("GET", url, {"Accept": _MANIFEST_ACCEPT})[0]
+            if response.status_code != 404:
+                raise ValueError(f"HEAD said 404 but GET said {response.status_code}")
+        if response.status_code == 404 and _is_registry_not_found(response):
             return None, True
         response.raise_for_status()
     except Exception as exc:
