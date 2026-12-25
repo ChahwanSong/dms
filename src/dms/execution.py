@@ -3,6 +3,20 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
+from .db import iso_epoch
+
+# 답을 받지 못한 실행 create 가 뒤늦게 반영될 수 있는 시간(초, 보낸 때부터). 이보다 지났으면 클러스터에 지금 있는 것이 답이다.
+SUBMIT_SETTLE_SECONDS = 180
+
+
+def submit_unsettled(sent_at, now) -> bool:
+    """sent_at(data_jobs.exec_unsettled_at -- 답을 받지 못한 실행 create 를 보낸 시각)의 vcjob 이 지금 없어도 앞으로 나타날 수 있는가. NULL 과
+    시각이 아닌 값(변조)은 아니다."""
+    try:
+        return abs(iso_epoch(now) - iso_epoch(sent_at)) < SUBMIT_SETTLE_SECONDS
+    except (TypeError, ValueError):
+        return False
+
 
 class ExecStatus(StrEnum):
     PENDING = "Pending"

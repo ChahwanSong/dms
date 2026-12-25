@@ -11,7 +11,7 @@ import {
 } from "../../lib/toolSummary";
 import { countText, humanBytes, isPlainObject, msText, spanText } from "./format";
 import { exactBytes } from "../../lib/scanCounters";
-import { STEP_COPY, isEstimated, normTransitions, type JobStagesModel, type StageId, type StepId } from "./stageModel";
+import { STEP_COPY, isEstimated, isPathWaiting, normTransitions, type JobStagesModel, type StageId, type StepId } from "./stageModel";
 
 export type Tone = "ok" | "bad" | "busy" | "action" | "neutral";
 export type OutcomeIcon = "check" | "x" | "clock" | "loader" | "bell" | "ban" | "hourglass" | "help";
@@ -255,6 +255,11 @@ function outcomeBody(req: RequestDetail, jobs: DataJob[] | null, models: JobStag
 
   if (!m.known) {
     return { ...o, tone: "neutral", icon: "help", title: `알 수 없는 상태입니다${tail}` };
+  }
+  // 앞선 작업을 기다리는 동안은 도는 점검이 없다 -- 「점검 중」이라고 하면 점검이 느린 것으로 읽힌다(단계 행은 이미 이렇게 말한다).
+  if (isPathWaiting(m)) {
+    return { ...o, tone: "busy", icon: "clock", title: `앞선 작업이 끝나기를 기다리고 있습니다${tail}`,
+      next: next("경로가 겹치는 다른 작업이 끝나 클러스터에서 사라지면 자동으로 이어집니다 — 이 화면은 자동으로 갱신됩니다.", []) };
   }
   switch (job.state) {
     case "Pending":

@@ -3,6 +3,7 @@ import re
 
 import pytest
 
+from dms.db import iso_plus
 from dms.domain import DataJobState
 from dms.repositories import Repositories
 
@@ -262,9 +263,25 @@ def test_touch_held_moves_job_behind_others_and_is_conditional(db):
     _set_updated_at(db, b, "2000-01-01T00:00:01Z")
     assert [j["job_id"] for j in repos.data_jobs.claim_steppable()][:2] == [a, b]
     trans = len(repos.data_jobs.job_transitions(a))
-    assert repos.data_jobs.touch_held(a, expected_state="Preflight") is False   # 상태가 다르면 no-op
-    assert _updated_at(db, a) == "2000-01-01T00:00:00Z"
+    for at_gate in (False, True):
+        assert repos.data_jobs.touch_held(a, expected_state="Preflight", at_gate=at_gate) is False   # 상태가 다르면 no-op
+        assert _updated_at(db, a) == "2000-01-01T00:00:00Z" and repos.data_jobs.get_job(a)["path_hold_at"] is None
     assert repos.data_jobs.touch_held(a, expected_state="Pending") is True
     assert [j["job_id"] for j in repos.data_jobs.claim_steppable()][:2] == [b, a]
     assert repos.data_jobs.get_job(a)["state"] == "Pending"
     assert len(repos.data_jobs.job_transitions(a)) == trans                      # 전이가 아니다
+    assert repos.data_jobs.get_job(a)["path_hold_at"] is None                    # 관문의 보류가 아니면 기다린 시간이 아니다
+
+
+def test_the_same_wait_at_the_gate_is_added_once(db):
+    # 겹친 컨트롤러 둘이 같은 스냅숏으로 관문을 지나도 기다린 시간은 한 번만 더해진다.
+    repos = Repositories(db)
+    a = _job(repos)
+    assert repos.data_jobs.touch_held(a, expected_state="Pending", at_gate=True)
+    since = iso_plus(repos.data_jobs.get_job(a)["path_hold_at"], -300)
+    db.execute("UPDATE data_jobs SET path_hold_at = :t WHERE job_id = :j", {"t": since, "j": a})
+    job = repos.data_jobs.get_job(a)
+    repos.data_jobs.leave_gate(job)
+    repos.data_jobs.leave_gate(job)
+    row = repos.data_jobs.get_job(a)
+    assert row["path_hold_at"] is None and 300 <= row["path_hold_seconds"] <= 330

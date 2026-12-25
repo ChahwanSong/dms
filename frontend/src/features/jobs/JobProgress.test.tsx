@@ -25,7 +25,8 @@ const JOB: DataJob = {
 const step = (id: "execution" | "preview", over: Partial<StepModel> = {}): StepModel => ({
   id, stage: id === "execution" ? "exec" : "pre", phase: id, status: "running",
   start: new Date(Date.now() - 600_000).toISOString(), end: null, actor: null, logAvailable: true,
-  submitFailed: false, notStarted: false, queued: false, schedWaitSec: id === "execution" ? 2 : null, ...over,
+  submitFailed: false, notStarted: false, queued: false, schedWaitSec: id === "execution" ? 2 : null,
+  pathWaitSec: null, pathWaitSince: null, ...over,
 });
 
 function reply(body: unknown, status = 200) {

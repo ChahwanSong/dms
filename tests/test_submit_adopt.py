@@ -22,7 +22,7 @@ import pytest
 
 from dms.db import iso_plus, utc_now_iso
 from dms.domain import DataJobState, RequestState
-from dms.execution import ExecStatus, ExecutionError, JobSpec, SubmitUndecided
+from dms.execution import SUBMIT_SETTLE_SECONDS, ExecStatus, ExecutionError, JobSpec, SubmitUndecided
 from dms.execution_manifests import (SPEC_FINGERPRINT_ANNOTATION, build_preflight_pod, build_volcano_job,
                                      manifest_fingerprint)
 from dms.execution_volcano import (SUBMIT_UNDECIDED_WINDOW_SECONDS, K8sAlreadyExists, K8sTransient,
@@ -658,14 +658,18 @@ class _ApiErr(Exception):
         self.status = status
 
 
-def _client(core_exc=None, custom_exc=None):
+def _client(core_exc=None, custom_exc=None, sent=None):
+    sent = {} if sent is None else sent
+
     class _Core:
-        def create_namespaced_pod(self, ns, body):
+        def create_namespaced_pod(self, ns, body, **kw):
+            sent[body["kind"]] = kw
             if core_exc is not None:
                 raise core_exc
 
     class _Custom:
-        def create_namespaced_custom_object(self, *a):
+        def create_namespaced_custom_object(self, *a, **kw):
+            sent[a[-1]["kind"]] = kw
             if custom_exc is not None:
                 raise custom_exc
 
@@ -683,6 +687,16 @@ def test_k8s_client_create_raises_already_exists_on_409():
     assert isinstance(ei.value.__cause__, _ApiErr)
     with pytest.raises(K8sAlreadyExists):
         _client(custom_exc=_ApiErr(409)).create(job)
+
+
+def test_k8s_client_create_never_waits_without_a_limit():
+    sent = {}
+    for manifest in ({"kind": "Pod", "metadata": {"name": "p"}}, {"kind": "Job", "metadata": {"name": "j"}}):
+        _client(sent=sent).create(manifest)
+    connect, read = sent["Pod"]["_request_timeout"]
+    assert sent["Job"] == sent["Pod"] and 0 < connect <= 5
+    assert read > 34                         # apiserver 의 create 상한 -- 살아 있으면 그 답을 듣고 끝난다
+    assert 4 * connect + read <= SUBMIT_SETTLE_SECONDS / 2
 
 
 @pytest.mark.parametrize("status", [403, 422, None])

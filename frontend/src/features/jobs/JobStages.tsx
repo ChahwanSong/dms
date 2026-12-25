@@ -19,7 +19,7 @@ import { JobProgress } from "./JobProgress";
 import { showsProgress } from "./progressModel";
 import {
   ENDED, FAILED_LIKE, statusLabel, STEP_COPY, annotationsFor, deriveJobStages, isEstimated, normTransitions, outputsByStep,
-  isPreviewOmitted, stageCode, stageTitle, stepDuration, type JobStagesModel, type OutputItem, type StageModel, type StepModel,
+  isPathWaiting, isPreviewOmitted, stageCode, stageTitle, stepDuration, type JobStagesModel, type OutputItem, type StageModel, type StepModel,
   type StepStatus,
 } from "./stageModel";
 import { humanBytes, kstClock, msText, spanText } from "./format";
@@ -119,6 +119,9 @@ function StepMeta({ step, refIso, hasRef, estimate, stopped }: {
   // 다른 값이라 이름도 다르다(스펙 C6).
   const sched = step.schedWaitSec !== null ? msText(step.schedWaitSec * 1000) : null;
   const schedPart = sched !== null ? `스케줄 대기 ${sched}` : null;
+  // 소요에 들어 있지만 그 단계가 일한 시간이 아닌 것(실행 = 스케줄 대기, 재점검·scan 의 사전 점검 = 앞선 작업 대기).
+  const pathWait = step.pathWaitSec !== null ? `앞선 작업 대기 ${msText(step.pathWaitSec * 1000)}` : null;
+  const within = schedPart ?? pathWait;
   const cls = "text-xs text-ink/70 tabular-nums";
   let text: ReactNode = null;
   switch (step.status) {
@@ -126,17 +129,19 @@ function StepMeta({ step, refIso, hasRef, estimate, stopped }: {
       // 실행 단계의 소요는 vcjob 제출(exec_submitted_at)부터라 스케줄 대기를 **포함**한다(stateHelp exec_*). 「소요 11초 ·
       // 스케줄 대기 5초」로 나란히 두면 실행 11초 + 대기 5초로 읽혀(실제 실행 6초) 포함 관계를 글로 밝힌다(2026-11-11).
       text = joinParts([time(step.start),
-        dur !== null ? `소요 ${dur}${sched !== null ? `(스케줄 대기 ${sched} 포함)` : ""}` : schedPart]);
+        dur !== null ? `소요 ${dur}${within !== null ? `(${within} 포함)` : ""}` : within]);
       break;
     case "running": {
       // 파드가 아직 없으면(Executing 인데 재점검 ref 전) "시작 대기" -- 경과를 세면 파드가 도는 것처럼 읽힌다.
       // 실행 단계는 스케줄 대기가 관측된 뒤에만 running 이고 step.start 는 **제출** 시각이다 -- 「HH:MM 시작」을 제출
       // 시각으로 찍으면 Volcano 대기만큼 이르고 경과에도 대기가 섞였다(2026-11-11). 대기를 알면 제출 + 대기(첫 RUNNING
       // 관측 -- 스테퍼 틱 오차)를 시작으로 센다. 모르면(다른 단계·옛 잡) 예전 그대로.
-      const runStart = step.start !== null ? shiftIso(step.start, step.schedWaitSec) : null;
-      text = !hasRef ? "시작 대기"
+      // 재점검도 앞선 작업을 기다린 뒤에 시작한다(기다리는 동안은 재점검 파드가 없다).
+      const runStart = step.start !== null ? shiftIso(step.start, step.id === "exec_preflight" ? step.pathWaitSec : step.schedWaitSec) : null;
+      text = step.pathWaitSince !== null ? <Elapsed from={step.pathWaitSince} prefix="앞선 작업 대기 중 · " />
+        : !hasRef ? "시작 대기"
         : runStart ? <Elapsed from={runStart} prefix={`${kstClock(runStart, refIso)} 시작 · `}
-                              suffix={`째${schedPart ? ` · ${schedPart}` : ""}`} />
+                              suffix={`째${within ? ` · ${within}` : ""}`} />
         : "진행 중";
       break;
     }
@@ -162,7 +167,7 @@ function StepMeta({ step, refIso, hasRef, estimate, stopped }: {
         : step.notStarted ? `시작 전 ${label}` : label;
       // 제출 실패·스케줄 대기 중 종단·추정 행은 「소요」가 실행 시간이 아니다(파드가 안 돌았거나 어느 단계인지 모른다).
       const showDur = dur !== null && !step.submitFailed && !step.queued && estimate === null;
-      text = joinParts([head, time(step.end), showDur ? `소요 ${dur}` : null]);
+      text = joinParts([head, time(step.end), showDur ? `소요 ${dur}${pathWait !== null ? `(${pathWait} 포함)` : ""}` : pathWait]);
     }
   }
   return (
@@ -359,7 +364,7 @@ function StageSection({ n, stage, model, op, children, titleId, refIso, stopped 
         {/* 스케줄 대기 행이 있으면 그 행이 무엇을 기다리는지 말한다 -- 「사전 점검이 끝나면…」은 이미 끝난 일이라 뺀다. */}
         {stage.id === "exec" && stage.status === "waiting" && !stage.steps.some((s) => s.queued) && (
           <p className="text-sm text-ink/70 break-keep">{model.flow === "scan"
-            ? "사전 점검이 끝나면 바로 실행됩니다." : "작업 컨펌 후 실행 직전 재점검을 거쳐 실행됩니다."}</p>
+            ? `${isPathWaiting(model) ? "앞선 작업이" : "사전 점검이"} 끝나면 바로 실행됩니다.` : "작업 컨펌 후 실행 직전 재점검을 거쳐 실행됩니다."}</p>
         )}
         {stage.id === "exec" && stage.status === "skipped" && (
           <p className="text-sm text-ink/70 break-keep">{model.flow === "scan" ? "실행되지 않았습니다."

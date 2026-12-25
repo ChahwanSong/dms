@@ -145,8 +145,13 @@ class BuildsRepository:
 
     def mark_running(self, build_id) -> None:
         self._db.execute(
-            "UPDATE builds SET state = 'Running' WHERE build_id = :id AND state = 'Pending'",
+            "UPDATE builds SET state = 'Running', log_text = NULL WHERE build_id = :id AND state = 'Pending'",
             {"id": build_id})
+
+    def note_undecided(self, build_id, text) -> None:
+        """빌드 파드 create 의 결과를 모른다 -- 까닭을 로그 칸에 적어 둔다(mark_running·finish 가 덮는다). 대기 중인 빌드에 이 칸이 차 있으면 적합성
+        확인은 끝났고 제출에서 막힌 것이다(BuildWatcher 의 시한 회수가 사유를 가른다)."""
+        self._db.execute("UPDATE builds SET log_text = :t WHERE build_id = :id AND state = 'Pending'", {"t": text[-LOG_TEXT_MAX:], "id": build_id})
 
     def finish(self, build_id, *, state, reason_code=None, commit_sha=None,
                log_text=None) -> None:

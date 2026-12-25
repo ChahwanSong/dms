@@ -17,6 +17,7 @@ rm·sync 가 끝까지 돌았다(2026-12-25 재현). 컨트롤러가 create 와 
 - 본 결과는 이 객체의 메모리에만 있다(pod_gc._retry_at 과 같은 관례). 재시작하면 창(WINDOW_SECONDS) 안에 끝난 잡을 처음부터 다시 볼 뿐이다. 잡의
   updated_at 이 바뀌면 다시 본다 -- 늦은 제출이 ref 를 남긴 것이다(data_jobs.record_phase_ref).
 - 남은 것이 없던 잡도 끝난 뒤 SETTLED_SECONDS 가 지나 한 번 더 본다: 겹친 컨트롤러의 제출이 ref 도 이벤트도 남기지 못하고 늦게 들어올 수 있다.
+  답 없이 끊긴 실행 create 가 있으면(submit_unsettled) 그것이 뜰 수 있는 동안 30초마다 본다 -- 겹치는 새 작업도 그동안 기다린다.
 - 안 지워지는 객체 하나가 나머지를 막지 않는다(2026-12-25 검토 재현 -- 삭제가 늘 500 인 파드 하나 때문에 다른 잡의 rm 이 하루 종일 남았다): 지우기에
   실패했던 잡은 맨 뒤에서, 그들끼리는 오래 기다린 것부터 다시 하고(_due), 한 잡 안에서는 다시 할 때 순서를 섞는다. 거꾸로 재시작 뒤 밀린 수천
   건이 그 재시도를 미루지도 않게 조회 자리의 1/4 을 남겨 둔다.
@@ -35,6 +36,7 @@ from typing import NamedTuple
 
 from .batch_cancel import _event
 from .db import iso_plus, utc_now_iso
+from .execution import submit_unsettled
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +100,8 @@ class JobReclaimer:
             if seen.failed:          # 답만 못 받은 삭제·사람이 지움·스스로 끝남 -- 마지막 이벤트가 「아직 남아 있다」로 끝나지 않게
                 self._note(row, "info", f"끝난 잡({row['state']})에 남아 있던 {self._kind} 가 더는 돌지 않습니다(지워졌거나 스스로 끝남)", [])
             due = None if row["updated_at"] < settled else start + SETTLED_SECONDS
+            if submit_unsettled(row["exec_unsettled_at"], now_iso):
+                due = start + INTERVAL_SECONDS
             self._looked[row["job_id"]] = _Look(row["updated_at"], due)
         until, reclaimed = self._monotonic() + BUDGET_SECONDS, 0
         for seen, row in left:

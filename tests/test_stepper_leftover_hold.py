@@ -3,12 +3,15 @@
 잡의 종단은 k8s 삭제를 기다리지 않는다 -- 삭제가 실패했거나 파드가 종료 유예·죽은 노드에 남아 있으면 옛 도구가 계속 쓴다. 그때 배치를 다시 돌리면
 옛 sync 와 새 sync 가 한 목적지에 함께 썼다. 여기서 고정하는 것: 어떤 겹침이 기다릴 이유인가, 사라지면 이어지고 이벤트는 바뀔 때만 남는다, 모름은 없음이
 아니다, 오래 남으면 시작하지 않고 끝낸다, 무엇이 「남은 실행」인가(어댑터)."""
+import contextlib
+
 import pytest
 
 import dms.stepper as st
 from dms.db import iso_plus, utc_now_iso
 from dms.domain import DataJobState
-from dms.execution import StubExecutionAdapter
+from dms.execution import SUBMIT_SETTLE_SECONDS, ExecStatus, StubExecutionAdapter, SubmitUndecided, submit_unsettled
+from dms.execution_volcano import K8sAlreadyExists, K8sTransient
 from dms.repositories import Repositories
 from test_stepper_overlap_hold import _events, _phases, _stepper, rm_job, scan_job, sync_job
 from test_submit_adopt import _StrictK8s, _volcano
@@ -376,8 +379,9 @@ def test_one_lookup_serves_every_job_of_the_tick(repos, cluster):
     assert [set(a) for a in cluster.asked] == [{old[i] for i in range(6)}, more]
 
 
-def test_a_job_cancelled_while_it_submits_is_seen_by_the_next_job_of_the_tick(repos, db, cluster, monkeypatch):
-    # 집힌 뒤 취소된 rm 이 제 관문에서 「없음」으로 적히고 바로 실행을 냈다 -- 그 값을 다시 쓰면 뒤의 스캔이 지워지는 트리를 읽는다.
+@pytest.mark.parametrize("cancelled", ["after the claim", "while it submits"])
+def test_a_job_cancelled_in_the_middle_of_the_tick(repos, db, cluster, monkeypatch, cancelled):
+    # 집힌 뒤 취소된 rm 은 실행을 내지 않는다. 내는 도중에 취소됐으면 같은 틱의 뒤 잡이 그것을 본다 -- 아니면 스캔이 지워지는 트리를 읽는다.
     rid, rm = rm_job(repos, "a", refs=("exec_preflight",))
     _, scan = scan_job(repos, "a/sub")
     db.execute("UPDATE data_jobs SET updated_at = '2000-01-01T00:00:00Z' WHERE job_id = :j", {"j": rm})
@@ -385,18 +389,23 @@ def test_a_job_cancelled_while_it_submits_is_seen_by_the_next_job_of_the_tick(re
 
     def claim_then_cancel(**kw):
         rows = claim(**kw)
-        _end(repos, rid, rm)
+        if cancelled == "after the claim":
+            _end(repos, rid, rm)
         return rows
 
     def submit_and_stay(spec):
         if spec.job_id == rm:
             cluster.left[rm] = "vcjob rm"
+            _end(repos, rid, rm)
         return submit(spec)
     monkeypatch.setattr(repos.data_jobs, "claim_steppable", claim_then_cancel)
     monkeypatch.setattr(cluster, "submit", submit_and_stay)
     out = _stepper(repos, cluster).run_once()
-    assert _phases(cluster, rm) == ["execution"] and cluster.asked[0].keys() == {rm}
-    assert out[scan] == "held" and _phases(cluster, scan) == []
+    if cancelled == "after the claim":
+        assert (out[rm], _phases(cluster, rm)) == ("Cancelled", [])
+    else:
+        assert _phases(cluster, rm) == ["execution"]
+        assert out[scan] == "held" and _phases(cluster, scan) == []
 
 
 @pytest.mark.parametrize("column, value", [("worker_pool", "[]"), ("phase_refs", "3")])
@@ -597,3 +606,357 @@ def test_rerun_after_the_old_record_was_deleted_starts_only_when_the_cleanup_got
     k8s.fail_delete = None
     assert tick() == "Executing"
     assert ("Job", name) not in k8s.objs and [n for n in k8s.created if jid[:12] in n]
+
+
+# ---- 답 없이 끊긴 create: 잡이 끝난 뒤에 뜰 수 있다 ------------------------------------------------------------------------
+
+class _Late(_StrictK8s):
+    """hang 이면 vcjob 의 create 가 답 없이 끊긴다. 그 요청은 apiserver 안에 남아 있다가 arrive() 할 때 반영된다."""
+    def __init__(self, error=K8sTransient("read timed out")):
+        super().__init__()
+        self.hang, self.error, self.in_flight = True, error, []
+
+    def create(self, manifest):
+        if self.hang and manifest["kind"] == "Job":
+            self.in_flight.append(manifest)
+            raise self.error
+        super().create(manifest)
+
+    def arrive(self):
+        self._store(self.in_flight[-1])
+        return ("Job", self.in_flight[-1]["metadata"]["name"])
+
+    def read_pod_log(self, name, namespace):
+        return "DMS_PV_OWNER 0:0"
+
+
+def _tick(repos, k8s, jid):
+    return _stepper(repos, _volcano(repos, k8s)).run_once().get(jid)
+
+
+def _pass_the_recheck(repos, k8s, jid):
+    assert _tick(repos, k8s, jid) == "Executing"
+    k8s.set_status("Pod", next(n for n in k8s.created if jid[:12] in n), {"phase": "Succeeded"})
+
+
+def _sent_without_an_answer(repos, k8s, make=lambda repos: sync_job(repos, "data", "backup")):
+    """실행 create 가 답 없이 끊긴 채 취소된 작업."""
+    rid, jid = make(repos)
+    _pass_the_recheck(repos, k8s, jid)
+    with pytest.raises(BaseException) if not isinstance(k8s.error, Exception) else contextlib.nullcontext():
+        assert _tick(repos, k8s, jid) == "error:SubmitUndecided"
+    k8s.hang = False
+    return _end(repos, rid, jid)
+
+
+def _mark_of(repos, jid):
+    return repos.data_jobs.get_job(jid)["exec_unsettled_at"]
+
+
+def _age(repos, seconds):
+    """보낸 지 seconds 초가 지났다 -- 잡 행, 지운 기록, 기다리는 잡의 표식."""
+    for table in ("data_jobs", "purged_jobs"):
+        for r in repos.db.query(f"SELECT job_id, exec_unsettled_at AS t FROM {table} WHERE exec_unsettled_at IS NOT NULL"):
+            repos.db.execute(f"UPDATE {table} SET exec_unsettled_at = :t WHERE job_id = :j", {"t": iso_plus(r["t"], -seconds), "j": r["job_id"]})
+    for r in repos.db.query("SELECT job_id FROM data_jobs WHERE state = 'Executing'"):
+        wp = repos.data_jobs.get_job(r["job_id"])["worker_pool"]
+        if (wp.get("leftover_hold") or {}).get("exec_unsettled_at"):
+            wp["leftover_hold"]["exec_unsettled_at"] = iso_plus(wp["leftover_hold"]["exec_unsettled_at"], -seconds)
+            repos.data_jobs.set_worker_pool(r["job_id"], wp, expected_state="Executing")
+
+
+@pytest.mark.parametrize("deleted", ["no", "before the rerun", "while the rerun waits"])
+def test_a_submit_without_an_answer_holds_the_rerun_until_it_can_no_longer_appear(repos, settings, deleted):
+    # 취소한 작업의 vcjob 이 지금은 없어 새 작업이 시작했는데, 그 create 가 그 뒤에 반영되면 두 sync 가 한 목적지에 함께 쓴다.
+    from dms.job_reclaim import JobReclaimer
+    from dms.purge_runner import PurgeRunner
+    from dms.request_purger import RequestPurger
+    k8s = _Late()
+    old_rid, old = _sent_without_an_answer(repos, k8s)
+    if deleted == "before the rerun":
+        _delete(repos, old_rid)
+    rid, jid = sync_job(repos, "data", "backup")
+    clock = {"now": iso_plus(utc_now_iso(), 60)}
+
+    def clean():
+        clock["now"] = iso_plus(clock["now"], 20)
+        RequestPurger(repos, PurgeRunner(k8s, namespace="dms", job_image="reg/job:1"), settings=settings, clock=lambda: clock["now"]).run_once()
+        JobReclaimer(repos, _volcano(repos, k8s), "vcjob").run_once(now_iso=clock["now"])
+    clean()
+    assert _tick(repos, k8s, jid) == "held"
+    if deleted == "while the rerun waits":
+        _delete(repos, old_rid)
+    clean()
+    assert _tick(repos, k8s, jid) == "held"
+    (hold,) = _events(repos, rid, "previous_work_hold")
+    assert "응답 없이 끊겨" in hold["message"] and "3분 안에" in hold["message"] and hold["payload"]["object"] is None
+    late = k8s.arrive()                                                             # 이제야 뜬다
+    assert _tick(repos, k8s, jid) == "held"
+    told = _events(repos, rid, "previous_work_hold")[-1]["message"]                 # 이제는 「남아 있다」고 알린다
+    assert late[1] in told and ("지운 요청" in told) == (deleted != "no")
+    clean()
+    assert late not in k8s.objs                                                     # 지울 사람이 아직 보고 있다
+    assert _tick(repos, k8s, jid) == "held"
+    _age(repos, SUBMIT_SETTLE_SECONDS)
+    assert _tick(repos, k8s, jid) == "Executing"
+    assert len(_events(repos, rid, "previous_work_hold")) == 2 and len(_events(repos, rid, "previous_work_released")) == 1
+
+
+def test_an_answer_from_inside_the_window_is_not_reused_after_it(repos, monkeypatch):
+    # 한 틱에 집힌 잡들은 조회 하나를 나눠 쓴다. 앞 잡의 제출이 멈춘 사이 옛 실행이 뜨고 창이 지나도, 앞서 본 「없음」으로 시작하지 않는다.
+    k8s, offset = _Late(), [0]
+    _end(repos, *rm_job(repos, "x"))
+    _sent_without_an_answer(repos, k8s)
+    _, first = rm_job(repos, "x")
+    _, second = sync_job(repos, "data", "backup")
+    monkeypatch.setattr("dms.stepper.utc_now_iso", lambda: iso_plus(utc_now_iso(), offset[0]))
+    create = k8s.create
+
+    def slow(manifest):
+        create(manifest)
+        offset[0] += SUBMIT_SETTLE_SECONDS
+        k8s.arrive()
+    monkeypatch.setattr(k8s, "create", slow)
+    out = _stepper(repos, _volcano(repos, k8s)).run_once()
+    assert (out[first], out[second]) == ("Executing", "held") and offset[0] == SUBMIT_SETTLE_SECONDS
+
+
+def test_a_look_that_outlasts_the_window_counts_from_its_start(repos, monkeypatch):
+    k8s, offset = _Late(), [0]
+    _sent_without_an_answer(repos, k8s)
+    _, jid = sync_job(repos, "data", "backup")
+    monkeypatch.setattr("dms.stepper.utc_now_iso", lambda: iso_plus(utc_now_iso(), offset[0]))
+    briefs = k8s.list_pod_briefs
+
+    def slow(*args, **kw):
+        offset[0] += SUBMIT_SETTLE_SECONDS
+        return briefs(*args, **kw)
+    monkeypatch.setattr(k8s, "list_pod_briefs", slow)
+    assert _tick(repos, k8s, jid) == "held" and offset[0]
+    assert _tick(repos, k8s, jid) == "Executing"
+
+
+def test_an_answer_another_controller_got_after_the_look_does_not_hide_its_vcjob(repos, monkeypatch):
+    # 겹친 컨트롤러: 조회가 「없음」을 본 뒤 상대의 create 가 답을 받아 표시가 지워진다 -- 새 표시와 옛 조회를 섞어 읽으면 둘 다 「없다」고 한다.
+    k8s = _Late()
+    _end(repos, *rm_job(repos, "x"))
+    _, old = _sent_without_an_answer(repos, k8s)
+    _, first = rm_job(repos, "x")
+    _, second = sync_job(repos, "data", "backup")
+    create = k8s.create
+
+    def meanwhile(manifest):
+        create(manifest)
+        k8s.arrive()
+        repos.db.execute("UPDATE data_jobs SET exec_unsettled_at = NULL WHERE job_id = :j", {"j": old})
+    monkeypatch.setattr(k8s, "create", meanwhile)
+    out = _stepper(repos, _volcano(repos, k8s)).run_once()
+    assert (out[first], out[second]) == ("Executing", "held")
+
+
+def test_the_wait_is_only_for_the_unanswered_one(repos):
+    # 답을 받은 제출(만들었다·이미 있다·거절)이면 취소 뒤 바로 다시 돌 수 있다.
+    for i, (hang, error) in enumerate([(False, None), (True, K8sAlreadyExists("x")), (True, RuntimeError("(403) forbidden"))]):
+        k8s = _Late(error)
+        k8s.hang = hang
+        rid, jid = rm_job(repos, f"d{i}")
+        _pass_the_recheck(repos, k8s, jid)
+        _tick(repos, k8s, jid)
+        assert k8s.in_flight or any("execution" in n for n in k8s.created)
+        assert _mark_of(repos, jid) is None, error
+
+
+def test_an_answered_retry_does_not_forget_the_one_before_it(repos):
+    k8s = _Late()
+    _, jid = rm_job(repos, "a")
+    _pass_the_recheck(repos, k8s, jid)
+    _tick(repos, k8s, jid)
+    _age(repos, 100)
+    first = _mark_of(repos, jid)
+    _tick(repos, k8s, jid)
+    second = _mark_of(repos, jid)
+    assert second > first                                                           # 마지막으로 보낸 때부터 잰다
+    _age(repos, 100)
+    k8s.hang = False
+    assert _tick(repos, k8s, jid) == "Executing"                                    # 이번엔 만들었다 -- 앞의 것이 아직 떠돌 수 있다
+    assert _mark_of(repos, jid) == iso_plus(second, -100)
+
+
+def test_a_deleted_success_can_come_back_too(repos, settings):
+    # 다시 낸 create 가 답을 받아 성공했어도, 끝난 vcjob 을 지우면 앞서 끊긴 create 가 그 이름으로 다시 뜰 수 있다. 지우지 않았으면 409 로 막힌다.
+    from dms.purge_runner import PurgeRunner
+    from dms.request_purger import RequestPurger
+    k8s = _Late()
+    old_rid, old = rm_job(repos, "a")
+    _pass_the_recheck(repos, k8s, old)
+    _tick(repos, k8s, old)
+    k8s.hang = False
+    assert _tick(repos, k8s, old) == "Executing"
+    _end(repos, old_rid, old, DataJobState.SUCCEEDED)
+    rid, jid = sync_job(repos, "a", "b")
+    _delete(repos, old_rid)
+    clock = {"now": utc_now_iso()}
+
+    def clean():
+        clock["now"] = iso_plus(clock["now"], 30)
+        RequestPurger(repos, PurgeRunner(k8s, namespace="dms", job_image="reg/job:1"), settings=settings, clock=lambda: clock["now"]).run_once()
+    clean()
+    clean()
+    assert not any("execution" in name for _, name in k8s.objs)
+    late = k8s.arrive()
+    assert _tick(repos, k8s, jid) == "held" and late[1] in _events(repos, rid, "previous_work_hold")[-1]["message"]
+    clean()
+    assert late not in k8s.objs
+
+
+def test_a_controller_killed_in_the_middle_of_the_create_leaves_the_mark(repos):
+    k8s = _Late(SystemExit())
+    _, old = _sent_without_an_answer(repos, k8s)
+    assert _mark_of(repos, old) is not None
+    _, jid = sync_job(repos, "data", "backup")
+    assert _tick(repos, k8s, jid) == "held"
+
+
+def test_two_submits_of_one_second_do_not_clear_each_other(repos):
+    jobs = repos.data_jobs
+    _, jid = rm_job(repos, "a")
+    lost = jobs.begin_exec_submit(jid, expected_state="Executing")
+    answered = jobs.begin_exec_submit(jid, expected_state="Executing")
+    jobs.settle_exec_submit(jid, answered)
+    assert _mark_of(repos, jid) == lost[0]
+    _, other = rm_job(repos, "b")
+    answered = jobs.begin_exec_submit(other, expected_state="Executing")
+    lost = jobs.begin_exec_submit(other, expected_state="Executing")
+    jobs.settle_exec_submit(other, answered)
+    assert _mark_of(repos, other) == lost[0]
+
+
+def test_checks_and_previews_leave_no_mark(repos):
+    k8s = _Late()
+    _, jid = sync_job(repos, "a", "b", state="Preflight", refs=("preflight",))
+    adapter = _volcano(repos, k8s)
+    job = repos.data_jobs.get_job(jid)
+    with pytest.raises(SubmitUndecided):
+        _stepper(repos, adapter)._submit_phase(job, "preview", dryrun=True)
+    assert adapter.unanswered and _mark_of(repos, jid) is None
+
+
+def test_a_submit_that_sent_nothing_does_not_inherit_the_last_one(repos, monkeypatch):
+    # 앞 제출의 「답 없음」이 남아 있으면, 보내지도 않은 실행 때문에 다음 작업이 3분을 기다린다.
+    k8s = _Late()
+    _, jid = rm_job(repos, "z")
+    _pass_the_recheck(repos, k8s, jid)
+    adapter = _volcano(repos, k8s)
+    adapter.unanswered = True
+    monkeypatch.setattr("dms.execution_volcano.build_volcano_job", lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad manifest")))
+    assert _stepper(repos, adapter).run_once()[jid] == "Failed"
+    assert (repos.data_jobs.get_job(jid)["reason_code"], _mark_of(repos, jid)) == ("execution_submit_failed:submit_failed", None)
+
+
+def test_a_job_deleted_after_the_claim_is_not_sent(repos, monkeypatch):
+    k8s = _Late()
+    _, jid = rm_job(repos, "z")
+    _pass_the_recheck(repos, k8s, jid)
+    st = _stepper(repos, _volcano(repos, k8s))
+    build = st._build_spec
+
+    def deleted_meanwhile(job, phase, **kw):
+        spec = build(job, phase, **kw)
+        if phase == "execution":
+            repos.db.execute("DELETE FROM data_jobs WHERE job_id = :j", {"j": jid})
+        return spec
+    monkeypatch.setattr(st, "_build_spec", deleted_meanwhile)
+    assert st.run_once()[jid] == "gone" and not k8s.in_flight
+
+
+@pytest.mark.parametrize("sent, unsettled", [
+    (None, False), ("2026-12-25T00:00:00Z", True), ("2026-12-24T23:57:01Z", True), ("2026-12-24T23:57:00Z", False),
+    ("2026-12-25T00:00:01Z", True), ("2099-01-01T00:00:00Z", False), ("어제", False), (3, False)])
+def test_submit_unsettled(sent, unsettled):
+    assert submit_unsettled(sent, "2026-12-25T00:00:00Z") is unsettled
+
+
+# ---- 기다린 시간: 배치 소요 시간이 작업 시간과 가른다(batch_timing 「앞선 작업 대기」) --------------------------------------------
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = ["2026-12-25T10:00:00Z"]
+    for mod in ("dms.stepper", "dms.repositories.data_jobs"):
+        monkeypatch.setattr(f"{mod}.utc_now_iso", lambda: now[0])
+
+    def forward(seconds):
+        now[0] = iso_plus(now[0], seconds)
+    return forward
+
+
+def _waited(repos, jid):
+    job = repos.data_jobs.get_job(jid)
+    return job["path_hold_at"], job["path_hold_seconds"]
+
+
+def test_the_time_at_the_gate_is_kept_apart_from_the_work(repos, cluster, clock):
+    live_rid, live = rm_job(repos, "data", state="Executing", refs=("exec_preflight", "execution"))
+    ref = repos.data_jobs.get_job(live)["phase_refs"]["execution"]
+    cluster.script(ref, [ExecStatus.RUNNING] * 10)
+    _, jid = sync_job(repos, "data", "backup")
+    tick = lambda: _stepper(repos, cluster).run_once()[jid]  # noqa: E731
+    assert _waited(repos, jid) == (None, None)
+    for _ in range(3):                                                              # 살아 있는 앞선 작업
+        assert tick() == "held"
+        assert _waited(repos, jid) == ("2026-12-25T10:00:00Z", None)
+        clock(10)
+    _end(repos, live_rid, live)
+    cluster.left[live] = "파드 old"                                                 # 끝났지만 남아 있다 -- 이어서 센다
+    assert tick() == "held" and _waited(repos, jid) == ("2026-12-25T10:00:00Z", None)
+    clock(5)
+    cluster.error = TimeoutError("read timed out")                                  # 모름도 기다림이다
+    assert tick() == "held" and _waited(repos, jid) == ("2026-12-25T10:00:00Z", None)
+    clock(5)
+    cluster.error, cluster.left = None, {}
+    assert tick() == "Executing" and _phases(cluster, jid) == ["exec_preflight"]
+    assert _waited(repos, jid) == (None, 40)
+
+
+def test_not_knowing_is_waiting_too(repos, cluster, clock):
+    _end(repos, *rm_job(repos, "a"))
+    _, jid = sync_job(repos, "a", "b")
+    cluster.error = TimeoutError("read timed out")
+    assert _stepper(repos, cluster).run_once()[jid] == "held"
+    assert _waited(repos, jid) == ("2026-12-25T10:00:00Z", None)
+
+
+def test_both_gates_add_up_and_a_job_that_never_waited_has_nothing(repos, cluster, clock):
+    old_rid, old = _end(repos, *rm_job(repos, "a"))
+    _, jid = sync_job(repos, "a", "b")
+    _, free = sync_job(repos, "c", "d")
+    cluster.left[old] = "파드 old"
+    _stepper(repos, cluster).run_once()
+    clock(7)
+    cluster.left = {}
+    _stepper(repos, cluster).run_once()                                             # 첫 관문을 지나 재점검을 냈다
+    assert _waited(repos, jid) == (None, 7) and "exec_preflight" in repos.data_jobs.get_job(jid)["phase_refs"]
+    cluster.left[old] = "파드 old"
+    assert _stepper(repos, cluster).run_once()[jid] == "held"
+    clock(5)
+    cluster.left = {}
+    _stepper(repos, cluster).run_once()
+    assert _waited(repos, jid) == (None, 12)
+    assert _phases(cluster, jid) == ["exec_preflight", "execution"]
+    assert _waited(repos, free) == (None, None)
+
+
+def test_a_job_that_ends_while_waiting_keeps_the_start(repos, cluster, clock):
+    _, old = _end(repos, *rm_job(repos, "a"))
+    rid, jid = sync_job(repos, "a", "b")
+    cluster.left[old] = "파드 old"
+    _stepper(repos, cluster).run_once()
+    clock(30)
+    _end(repos, rid, jid)
+    assert _waited(repos, jid) == ("2026-12-25T10:00:00Z", None)                    # 끝난 때까지로 센다
+
+
+def test_an_unreadable_start_adds_nothing_and_does_not_stop_the_job(repos, cluster, clock):
+    _, jid = rm_job(repos, "a")
+    repos.db.execute("UPDATE data_jobs SET path_hold_at = '어제', path_hold_seconds = 3 WHERE job_id = :j", {"j": jid})
+    assert _stepper(repos, cluster).run_once()[jid] == "Executing"
+    assert _waited(repos, jid) == (None, 3)

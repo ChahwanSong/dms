@@ -152,7 +152,7 @@ function PhaseFlow({ t }: { t: BatchTimingView }) {
       </div>
       {axis.breaks.length > 0 && (
         <p className="mt-1 text-xs text-muted">
-          {`끊긴 자리(//)는 확인·차례를 기다리거나 쉰 시간(${secText(skipped)})을 줄여 그린 것입니다.`}</p>)}
+          {`끊긴 자리(//)는 확인·차례나 앞선 작업을 기다리거나 쉰 시간(${secText(skipped)})을 줄여 그린 것입니다.`}</p>)}
       {tip.active && active && (
         <HoverTip anchor={tip.active.rect} onClose={tip.close}><PhaseTip p={active} t={t} /></HoverTip>)}
     </section>

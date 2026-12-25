@@ -255,8 +255,12 @@ def build_queue_view(now: float, *, pods, planning, jobs, batches, unpicked=None
         count, oldest = state_stat("Preflight")
         pipeline["preflight"] = _stat(count + len(exec_pf),
                                       _min_iso([oldest] + [r.get("entered_at") for r in exec_pf]), now)
-        lists["preflight"] = ([_job_entry("preflight", r, now) for r in jobs["waiting"].get("Preflight", [])]
-                              + [_job_entry("preflight", r, now, detail={"exec_preflight": True}) for r in exec_pf])
+        # path_hold = 실행 관문에서 경로가 겹치는 앞선 작업을 기다리는 중(stepper._gate) -- 점검이 느린 것이 아니다.
+        def checking(r, **detail):
+            return _job_entry("preflight", r, now, detail={**detail, **({"path_hold": True} if r.get("path_hold_at") else {})})
+
+        lists["preflight"] = ([checking(r) for r in jobs["waiting"].get("Preflight", [])]
+                              + [checking(r, exec_preflight=True) for r in exec_pf])
         totals["preflight"] = count + len(exec_pf)
 
         # 확인 대기 = 사람이 지금 누를 수 있는 것만(모듈 docstring 의 confirm·batch).

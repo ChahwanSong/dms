@@ -722,6 +722,12 @@ def test_metrics_queue_exec_preflight_counts_as_preflight_not_running(client, db
     assert p["running"]["count"] == 1 and _near(p["running"]["oldest_seconds"], 60)
     [pf] = [e for e in body["waiting"] if e["stage"] == "preflight"]
     assert pf["job_id"] == jid and pf["detail"] == {"exec_preflight": True}
+    db.execute("UPDATE data_jobs SET path_hold_at = :t WHERE job_id = :j", {"t": now, "j": jid})      # 관문에서 앞선 작업을 기다리는 중
+    [pf] = [e for e in _queue(client)["waiting"] if e["stage"] == "preflight"]
+    assert pf["detail"] == {"exec_preflight": True, "path_hold": True}
+    db.execute("UPDATE data_jobs SET state = 'Preflight' WHERE job_id = :j", {"j": jid})               # scan 은 사전 점검 상태에서 기다린다
+    [pf] = [e for e in _queue(client)["waiting"] if e["stage"] == "preflight"]
+    assert pf["detail"] == {"path_hold": True}
 
 
 def test_metrics_queue_planning_note_is_the_latest_event(client, db):

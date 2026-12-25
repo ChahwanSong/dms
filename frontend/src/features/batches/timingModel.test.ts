@@ -95,6 +95,11 @@ test("tickOverview: 진행 중인 것만 늘린다 -- 끝난 단계·항목은 �
   const waiting = timingOf(body({ slowest: [{ seq: 1, index: 1, request_id: "r1", live: true, work_s: 50, total_s: 90,
                                               phases: { preview: 50, confirm: 40 }, payload: null }] }))!;
   expect(tickOverview(waiting, 7).slowest[0]).toMatchObject({ work_s: 50, total_s: 97, phases: { preview: 50, confirm: 47 } });
+  // 재점검을 마치고 앞선 작업을 기다리는 중 -- 흐름 순으로는 재점검이 뒤지만 늘어나는 것은 기다린 시간이다(서버가 지금 단계를 싣는다)
+  const held = { seq: 1, index: 1, request_id: "r1", live: true, work_s: 50, total_s: 90, phases: { path_wait: 40, exec_preflight: 50 } };
+  expect(tickOverview(timingOf(body({ slowest: [{ ...held, phase: "path_wait" }] }))!, 7).slowest[0])
+    .toMatchObject({ work_s: 50, total_s: 97, phases: { path_wait: 47, exec_preflight: 50 } });
+  expect(timingOf(body({ slowest: [{ ...held, phase: "?" }, { ...held, request_id: "r2" }] }))!.slowest.map((s) => s.phase)).toEqual([null, null]);
   expect(tickOverview({ ...t, live: 0 }, 7)).toEqual({ ...t, live: 0 });      // 끝난 배치는 늘지 않는다
 });
 

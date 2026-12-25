@@ -684,6 +684,58 @@ test("B48 실행 중 「시작」은 제출 + 스케줄 대기, 끝난 행의 �
   expect(rows[1]).not.toHaveTextContent("소요 11초 · 스케줄 대기");
 });
 
+test("앞선 작업을 기다린 시간: 기다리는 중이면 그렇게 말하고, 끝나면 소요에 「포함」으로 적는다", () => {
+  server.use(http.get("/api/user/jobs/j1/artifacts", () => HttpResponse.json({ entries: [], truncated: false })));
+  const row = (over: Parameters<typeof renderStages>[0]) => {
+    const view = renderStages(over);
+    const text = within(within(screen.getByRole("region", { name: "실행" })).getByRole("list", { name: "실행 단계" })).getAllByRole("listitem")[0].textContent;
+    view.unmount();
+    return text;
+  };
+  const confirmed = { from_state: "ConfirmPending", to_state: "Executing", at: "2026-10-08T03:15:00Z" };
+  const before = { preflight: "pod/a", preview: "pod/b" };
+  // 재점검을 내기 전에 기다리는 중: 「시작 대기」가 아니라 무엇을 기다리는지
+  const waiting = row({ state: "Executing", phase_refs: before, path_hold_at: "2026-10-08T03:15:03Z", transitions: [confirmed] as never });
+  expect(waiting).toContain("앞선 작업 대기 중 · ");
+  expect(waiting).not.toContain("시작 대기");
+  // 기다린 뒤 재점검 중: 시작 = 컨펌 + 기다린 시간
+  const recheck = row({ state: "Executing", phase_refs: { ...before, exec_preflight: "pod/c" }, path_hold_seconds: 300, transitions: [confirmed] as never });
+  expect(recheck).toContain("12:20:00 시작 · ");
+  expect(recheck).toContain("앞선 작업 대기 5분");
+  // 재점검까지 마쳤다
+  const done = row({ state: "Executing", phase_refs: ALL_REFS, path_hold_seconds: 300, exec_submitted_at: "2026-10-08T03:20:10Z",
+    transitions: [confirmed, { from_state: "Executing", to_state: "Executing", at: "2026-10-08T03:20:10Z" }] as never });
+  expect(done).toContain("소요 5분 10초(앞선 작업 대기 5분 포함)");
+  // 기다리다 끝났거나 기다린 뒤 재점검을 내지 못했다: 돈 단계가 없어 「소요」는 없지만 기다린 시간은 말한다
+  const end = (state: string, at: string) => [confirmed, { from_state: "Executing", to_state: state, at }] as never;
+  const cancelled = row({ state: "Cancelled", phase_refs: before, path_hold_at: "2026-10-08T03:15:03Z", transitions: end("Cancelled", "2026-10-08T03:20:03Z") });
+  expect(cancelled).toContain("시작 전 취소됨");
+  expect(cancelled).toContain("앞선 작업 대기 5분");
+  expect(cancelled).not.toContain("소요");
+  expect(row({ state: "Failed", reason_code: "previous_work_still_running", phase_refs: before, path_hold_at: "2026-10-08T03:15:03Z",
+    transitions: end("Failed", "2026-10-08T03:45:03Z") })).toContain("앞선 작업 대기 30분");
+  expect(row({ state: "Failed", reason_code: "execution_recheck_submit_failed", phase_refs: before, path_hold_seconds: 300,
+    transitions: end("Failed", "2026-10-08T03:20:10Z") })).toMatch(/시작 못 함\(제출 실패\).*앞선 작업 대기 5분/);
+  // 재점검을 마치고 실행 앞에서 기다리다 끝났다
+  expect(row({ state: "Failed", reason_code: "previous_work_still_running", phase_refs: { ...before, exec_preflight: "pod/c" }, path_hold_at: "2026-10-08T03:15:20Z",
+    transitions: end("Failed", "2026-10-08T03:45:20Z") })).toContain("앞선 작업 대기 30분");
+  // 기다린 적 없으면 아무 말도 하지 않는다
+  expect(row({ state: "Executing", phase_refs: ALL_REFS, exec_submitted_at: "2026-10-08T03:20:10Z",
+    transitions: [confirmed, { from_state: "Executing", to_state: "Executing", at: "2026-10-08T03:20:10Z" }] as never })).not.toContain("앞선 작업");
+});
+
+test("scan 이 앞선 작업을 기다리는 동안 실행 구획도 「사전 점검이 끝나면」이라고 하지 않는다", () => {
+  server.use(http.get("/api/user/jobs/j1/artifacts", () => HttpResponse.json({ entries: [], truncated: false })));
+  const scan = { operation: "scan", state: "Preflight", phase_refs: { preflight: "pod/a" },
+    transitions: [{ from_state: "Pending", to_state: "Preflight", at: "2026-10-08T03:15:00Z" }] as never };
+  const view = renderStages(scan);
+  expect(screen.getByText("사전 점검이 끝나면 바로 실행됩니다.")).toBeInTheDocument();
+  view.unmount();
+  renderStages({ ...scan, path_hold_at: "2026-10-08T03:15:10Z" });
+  expect(screen.getByText("앞선 작업이 끝나면 바로 실행됩니다.")).toBeInTheDocument();
+  expect(screen.queryByText(/사전 점검이 끝나면/)).toBeNull();
+});
+
 test("주석: 이 잡의 phase 이벤트만 그 단계 행에(행마다 3건 + 「외 N건」), job_id 없는 이벤트는 잡이 1개일 때만", async () => {
   server.use(http.get("/api/user/jobs/j1/artifacts", () => HttpResponse.json({ entries: [], truncated: false })));
   const ev = (id: number, payload: unknown, message: string) => ({

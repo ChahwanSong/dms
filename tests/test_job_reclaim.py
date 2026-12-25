@@ -691,5 +691,32 @@ def test_ended_between_is_newest_first_and_bounded(db):
     _job(repos, db, at=iso_plus(NOW, -20), state=DataJobState.EXECUTING)
     got = repos.data_jobs.ended_between(iso_plus(NOW, -100), iso_plus(NOW, -9))
     assert [(r["job_id"], r["state"]) for r in got] == [(new, "Cancelled"), (failed, "Failed"), (edge, "Cancelled"), (old, "Cancelled")]
-    assert set(got[0]) == {"job_id", "request_id", "state", "updated_at"}
+    assert set(got[0]) == {"job_id", "request_id", "state", "updated_at", "exec_unsettled_at"}
     assert [r["job_id"] for r in repos.data_jobs.ended_between(iso_plus(NOW, -99), iso_plus(NOW, -10))] == [failed, edge]
+
+
+@pytest.mark.parametrize("sent, seen_at", [(NOW, 90), (None, 960)])
+def test_a_job_whose_submit_got_no_answer_is_looked_at_again_soon(db, sent, seen_at):
+    # 답 없이 끊긴 create 는 회수가 「남은 것 없음」을 본 뒤에 뜰 수 있다. 겹치는 새 작업이 기다리고 있으니 15분 뒤가 아니라 30초 뒤에 다시 본다.
+    repos, k8s = Repositories(db), _StrictK8s()
+    _, jid = _job(repos, db)
+    db.execute("UPDATE data_jobs SET exec_unsettled_at = :t WHERE job_id = :j", {"t": sent, "j": jid})
+    net = _Net(repos, k8s)
+    net.at(60)
+    name = _obj(k8s, jid)
+    for t in range(70, 1100, 10):
+        net.at(t)
+        if ("Job", name) not in k8s.objs:
+            break
+    assert t == pytest.approx(seen_at, abs=30)
+
+
+def test_looking_every_30_seconds_ends_when_the_submit_can_no_longer_appear(db):
+    repos, k8s = Repositories(db), _StrictK8s()
+    _, jid = _job(repos, db)
+    db.execute("UPDATE data_jobs SET exec_unsettled_at = :t WHERE job_id = :j", {"t": NOW, "j": jid})
+    net = _Net(repos, k8s)
+    for t in range(40, 900, 10):
+        net.at(t)
+    vcjob_looks = [sel for kind, sel in k8s.lists if kind == "Job"]
+    assert 5 <= len(vcjob_looks) <= 7

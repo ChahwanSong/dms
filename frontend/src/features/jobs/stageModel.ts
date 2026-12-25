@@ -45,6 +45,9 @@ export interface StepModel {
   // 소요로 세지 않는다.
   queued: boolean;
   schedWaitSec: number | null;                                      // execution 만. null=모름, 0=정상값
+  // 실행 관문에서 겹치는 앞선 작업을 기다린 시간(2026-12-25) -- 관문이 든 단계(재점검, scan 은 사전 점검)의 소요에 들어 있다.
+  pathWaitSec: number | null;                                       // null = 기다린 적 없음, 또는 아직 기다리는 중
+  pathWaitSince: string | null;                                     // 지금 기다리는 중이면 시작한 시각
 }
 export interface StageModel {
   id: StageId; steps: StepModel[]; status: StepStatus;
@@ -200,6 +203,19 @@ function fold(step: StepId, flow: Flow): StepId {
 function stageOfStep(id: StepId): StageId | "gate" {
   return id === "confirm" ? "gate" : STAGE_OF_PHASE[id];
 }
+
+// 관문이 든 단계에서 앞선 작업을 기다린 시간(배치 소요 시간의 「앞선 작업 대기」와 같은 칸 -- batches/timingModel). end = 그 단계의 끝(없으면 잡이 끝난
+// 때 -- 단계를 마치고 다음 제출 앞에서 기다리다 끝난 잡).
+function pathWaitOf(job: DataJob, end: string | null, live: boolean): Pick<StepModel, "pathWaitSec" | "pathWaitSince"> {
+  const since = typeof job.path_hold_at === "string" && !Number.isNaN(Date.parse(job.path_hold_at)) ? job.path_hold_at : null;
+  if (since !== null && live) return { pathWaitSec: null, pathWaitSince: since };
+  const last = since === null || end === null ? 0 : Math.max(0, Math.round((Date.parse(end) - Date.parse(since)) / 1000));
+  const total = (finiteOrNull(job.path_hold_seconds) ?? 0) + last;
+  return { pathWaitSec: total > 0 ? total : null, pathWaitSince: null };
+}
+
+/** 실행 관문에서 겹치는 앞선 작업을 기다리는 중인가. */
+export const isPathWaiting = (m: JobStagesModel): boolean => m.steps.some((s) => s.pathWaitSince !== null);
 
 interface LocateCtx {
   execQueued: boolean;               // 실행 vcjob 이 제출됐지만 RUNNING 관측 전(sched_wait_seconds 가 아직 null)
@@ -407,6 +423,8 @@ export function deriveJobStages(job: DataJob): JobStagesModel {
       submitFailed: isSubmitFailed, notStarted: isNotStarted,
       queued: (id === "execution" && queuedNow) || (failure?.queued === true && failure.step === id),
       schedWaitSec: id === "execution" ? finiteOrNull(job.sched_wait_seconds) : null,
+      ...(id === (flow === "scan" ? "preflight" : "exec_preflight") ? pathWaitOf(job, end ?? (terminal ? atOf(terminalT) : null), !terminal)
+        : { pathWaitSec: null, pathWaitSince: null }),
     };
   });
 

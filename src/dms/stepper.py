@@ -16,8 +16,8 @@ steppable 잡을 (updated_at, job_id) 순 _CLAIM_LIMIT(10)건 집는데, 상태 
 updated_at 은 컨트롤러 시계가 그 값을 지날 때까지 순환된 행 뒤에 선다 -- rotate_claimed docstring). 비포화 틱은 모든 행이
 이미 집혔으니 쓰지 않는다(updated_at 의미 종전 그대로, 폴링 자체는 여전히 updated_at 을 쓰지 않는다).
 되돌리지 말 것: 폴링·step_error 를 「포화여도 updated_at 불변」으로 돌리면 사고가 재발하고, 상한을 키우는 것은 해법이 아니다
-(어떤 유한 상한이든 장기 잡이 그만큼이면 같은 사고이고, 틱 시간이 상한에 선형이라 리스 30s 불변식을 깎는다 -- 데이터 경로 k8s
-create 에 요청 타임아웃이 없다). JSON 이 깨진 행은 claim 이 건너뛰고 보고한다(claim_row_unreadable, 감속) -- 예전엔 그런 한 행이
+(어떤 유한 상한이든 장기 잡이 그만큼이면 같은 사고이고, 틱 시간이 상한에 선형이라 리스 30s 불변식을 깎는다 -- 답하지 않는 apiserver
+앞에서는 create 하나가 최대 60초다). JSON 이 깨진 행은 claim 이 건너뛰고 보고한다(claim_row_unreadable, 감속) -- 예전엔 그런 한 행이
 claim 을 예외로 죽여 stepper 전체가 멈췄다. 진단 이벤트 감속 표식은 프로세스 메모리다(_summary_deferrals 선례 -- 위의 「틱을 넘는
 메모리 상태」 예외는 둘 다 진단·시계용이고 정확성은 DB 가 정한다).
 
@@ -39,7 +39,7 @@ from .batch_cancel import _event, stop_reached, stop_reason
 from .db import iso_epoch, iso_plus, utc_now_iso
 from .domain import (DataJobState, DomainValidationError, TERMINAL_DATA_JOB_STATES, chown_problem,
                      destructive_operation, managed_abs_path, overlap_sides, path_conflict, skip_previewable)
-from .execution import ExecStatus, ExecutionError, JobSpec, SubmitUndecided
+from .execution import (SUBMIT_SETTLE_SECONDS, ExecStatus, ExecutionError, JobSpec, SubmitUndecided, submit_unsettled)
 from .execution_manifests import (TOOL_FAILURE_REASONS, parse_execution_reason, parse_preflight_reason, parse_pv_owner,
                                   processes_per_node, summary_failure_reason, valid_owner, worker_pod_count)
 from .identity import PRIVILEGE_NEVER, privilege_policy
@@ -63,7 +63,7 @@ SUMMARY_DEFER_MAX_SECONDS = 20 * 60
 _summary_deferrals: dict = {}      # job_id -> 처음 미룬 monotonic
 _summary_defer_warned: set = set()  # 경고 이벤트를 이미 남긴 job_id(잡마다 1회)
 # claim 상한(2026-12-07 claim 순환 -- 모듈 docstring). 역사적 값이고 **올리지 않는다**: 한 틱의 스텝 수가 이 값에 선형이고
-# (데이터 경로 k8s 호출 create·read_pod_log 에 요청 타임아웃이 없다) 틱 시간 불변식(한 틱 < 컴포넌트 리스 30s)을
+# (답하지 않는 apiserver 앞에서 create 하나가 최대 60초이고 read_pod_log 에는 시한이 없다) 틱 시간 불변식(한 틱 < 컴포넌트 리스 30s)을
 # 깎는다. 공정성은 상한이 아니라 포화 틱 순환이 준다.
 _CLAIM_LIMIT = 10
 # 진단 이벤트 감속(claim_row_unreadable·stepper_rotation_failed): 같은 키는 10분에 한 번. 매 틱(5s) 같은 실패가 events 를
@@ -386,13 +386,17 @@ def _order_key(commit_order, request_id) -> tuple:
     return (1, commit_order, str(request_id))
 
 
+class _JobMoved(Exception):
+    """집힌 뒤 잡이 끝났거나 지워져 실행을 내지 않았다(_submit_phase)."""
+
+
 class JobStepper:
     def __init__(self, repos, execution_adapter, *, settings, monotonic=None):
         self._repos = repos
         self._exec = execution_adapter
         self._settings = settings
         self._monotonic = monotonic or time.monotonic  # 느린 틱 측정 시계(테스트 주입용)
-        # _leftovers 의 이번 틱(이 객체는 틱마다 새로 만들어진다): 집힌 잡들, {물어본 잡: 남은 객체 | None}, 조회 실패의 까닭
+        # _leftovers 의 이번 틱(이 객체는 틱마다 새로 만들어진다): 집힌 잡들, {물어본 잡: (남은 객체 | None, 뒤늦게 뜰 수 있나)}, 조회 실패의 까닭
         self._claimed, self._leftover_seen, self._leftover_error = (), {}, None
 
     def run_once(self) -> dict:
@@ -1103,15 +1107,26 @@ class JobStepper:
         """단계 제출(네 제출 지점 공용). 어댑터의 SubmitUndecided(결과 모름 -- 잡은 이전 상태, 다음 틱 재시도)는 그대로 올리되,
         다음 틱에 새로 내려면 먼저 치워야 하는 이 잡의 객체(exc.strays -- 이미 끝난 실행 전 재점검 파드, 2026-11-03 리뷰 2회차
         [3])는 여기서 지운다. _fail_submit 과 같은 순서: 다른 stepper 가 이 단계를 이미 기록했으면(_phase_taken -- 그 파드는 그쪽이
-        추적하는 결과다) 지우지 않는다. 회수는 unrecorded_reclaimed 이벤트로 남긴다(파드가 사라진 이유)."""
+        추적하는 결과다) 지우지 않는다. 회수는 unrecorded_reclaimed 이벤트로 남긴다(파드가 사라진 이유).
+
+        데이터를 바꾸는 실행은 보내기 전에 적는다(begin_exec_submit): 답 없이 끊긴 create 는 잡이 끝난 뒤에 뜰 수 있고, 그때는 아무 데도 흔적이
+        없다. 집힌 뒤 끝난 잡이면 보내지 않는다(_JobMoved)."""
+        spec, sent = self._build_spec(job, phase, dryrun=dryrun), None
+        if phase == "execution":
+            sent = self._repos.data_jobs.begin_exec_submit(job["job_id"], expected_state=job["state"])
+            if sent is None:
+                raise _JobMoved
         try:
-            return self._exec.submit(self._build_spec(job, phase, dryrun=dryrun))
+            return self._exec.submit(spec)
         except SubmitUndecided as exc:
             strays = list(getattr(exc, "strays", None) or [])
             if strays and self._phase_taken(job, phase) is None:
                 reclaimed, failed = self._terminate_strays(job, strays)
                 self._report_reclaimed(job, reclaimed, failed, phase=phase, cause=str(exc))
             raise
+        finally:
+            if sent is not None and not getattr(self._exec, "unanswered", False):
+                self._repos.data_jobs.settle_exec_submit(job["job_id"], sent)
 
     def _terminate_strays(self, job, refs) -> tuple:
         """ref 기록 없이 남은 이 잡의 객체를 best-effort 로 지운다 -> (지운 것, 못 지운 것). 지운 것도 로그로 남긴다 -- 파드가
@@ -1357,6 +1372,15 @@ class JobStepper:
             return reclaimed
         return self._advance(job, DataJobState.PREFLIGHT)
 
+    def _gate(self, job, gate, phase) -> "str | None":
+        """실행 관문: phase 를 내도 되면 None, 아니면 이번 틱의 결과. 지나면 기다린 시간을 적는다(data_jobs.leave_gate)."""
+        if self._overlap_hold(job, gate, phase):
+            return "held"
+        stop = self._leftover_hold(job, phase)
+        if stop is None:
+            self._repos.data_jobs.leave_gate(job)
+        return stop
+
     def _overlap_hold(self, job, gate, phase) -> bool:
         """실행 관문(2026-10-27, BACKLOG 「rm 경로의 다른 요청·배치와의 겹침 판정」의 둘째 층): 실행 측 단계(phase =
         exec_preflight·execution)를 내기 직전, 경로가 겹치는(domain.path_conflict -- 한쪽이 rm) 다른 잡이 실행 중이거나 앞서
@@ -1384,7 +1408,7 @@ class JobStepper:
         else:
             req = self._repos.requests.get(job["request_id"])
             if req is None:
-                return False         # 요청이 지워졌다 -- 제출 경로의 record_phase_ref "gone" 이 회수한다(_record_ref)
+                return False         # 요청이 지워졌다 -- 제출 경로가 멈춘다(실행은 begin_exec_submit, 재점검은 _record_ref 의 "gone")
             my_key = _order_key(req["commit_order"], job["request_id"])
         blocker = None
         for row in sorted(rows, key=lambda r: _order_key(r["commit_order"], r["request_id"])):
@@ -1427,7 +1451,7 @@ class JobStepper:
                          "side": mine_side[0], "storage": mine_side[1], "path": mine_side[2]},
                 request_id=job.get("request_id"))
         # 비포화 틱의 순서 장치이자 결정 지점 표기 -- 포화 틱에서는 run_once 순환이 이미 뒤로 보냈다(같은 초 재기록, 무해).
-        self._repos.data_jobs.touch_held(job["job_id"], expected_state=job["state"])
+        self._repos.data_jobs.touch_held(job["job_id"], expected_state=job["state"], at_gate=True)
         return True
 
     def _leftover_rows(self, job) -> dict:
@@ -1437,13 +1461,15 @@ class JobStepper:
                 if _leftover_conflict(job, r)}
 
     def _leftovers(self, rows) -> "dict | None":
-        """rows 가운데 실행이 클러스터에 남아 있는 것 {job_id: 그 객체}. None = 모름(조회 실패 -- 이 틱엔 다시 묻지 않는다: 호출 하나가 약 40초일 수 있다).
+        """rows 가운데 실행이 클러스터에 남아 있는 것 {job_id: 그 객체} -- 지금은 없지만 뒤늦게 뜰 수 있는 것(submit_unsettled)은 None 을 값으로 든다.
+        None = 모름(조회 실패 -- 이 틱엔 다시 묻지 않는다: 호출 하나가 약 40초일 수 있다).
 
         조회는 이번 틱에 집힌 잡들이 나눠 쓴다: 묻는 잡이, 관문에 올 수 있는 잡 전부의 상대를 함께 묻는다(기다리던 잡은 그 상대만, 그것이 사라졌으면
         다른 후보까지 -- 그래서 한 틱에 많아야 두 번, 그 사이에 끝난 상대가 있으면 그 몫만 더). 잡마다 따로 물으면 느린 apiserver 앞에서 한 틱이
-        컴포넌트 리스(30초)를 넘기고, 그렇다고 시간으로 끊으면 뒤의 잡이 굶는다. 끝난 잡의 「없음」은 틱 안에서 바뀌지 않아 다시 써도 된다 -- 이번
-        틱에 실행을 낸 잡만 빼고(_submit_execution 이 지운다)."""
-        ask = {j: r["operation"] for j, r in rows.items() if j not in self._leftover_seen}
+        컴포넌트 리스(30초)를 넘기고, 그렇다고 시간으로 끊으면 뒤의 잡이 굶는다. 끝난 잡은 실행을 내지 못하니(begin_exec_submit) 「없음」은 틱 안에서
+        다시 써도 된다. 뒤늦게 뜰 수 있는가는 **물을 때** 정해 함께 둔다(행 → 시각 → 클러스터 순으로 읽는다): 나중에 정하면 느린 틱이 창 안에서 본 「없음」을
+        창 밖에서 쓰고, 그 사이 답을 받아 표시를 지운 다른 컨트롤러의 vcjob 을 놓친다."""
+        ask = {j: r for j, r in rows.items() if j not in self._leftover_seen}
         if ask and self._leftover_error is None:
             for other in self._claimed:
                 refs = other["phase_refs"] or {}
@@ -1451,18 +1477,20 @@ class JobStepper:
                     continue                     # 깨진 행은 제 차례에 스스로 드러난다
                 if other["state"] == DataJobState.EXECUTING.value or other["state"] == DataJobState.PREFLIGHT.value and other["operation"] == "scan":
                     held, _ = _leftover_marker(other["worker_pool"])
-                    gone = held is None or self._leftover_seen.get(held["job_id"], held) is None
+                    gone = held is None or self._leftover_seen.get(held["job_id"], (held,))[0] is None
                     theirs = self._leftover_rows(other) if gone else {held["job_id"]: held}
-                    ask.update({j: r["operation"] for j, r in theirs.items() if j not in self._leftover_seen})
+                    ask.update({j: r for j, r in theirs.items() if j not in self._leftover_seen})
+            asked = utc_now_iso()
             try:
-                found = self._exec.unfinished_executions(ask)
-                self._leftover_seen.update({j: found.get(j) for j in ask})
+                found = self._exec.unfinished_executions({j: r["operation"] for j, r in ask.items()})
+                self._leftover_seen.update({j: (found.get(j), submit_unsettled(r.get("exec_unsettled_at"), asked)) for j, r in ask.items()})
             except Exception as exc:  # noqa: BLE001 -- 모름 = 기다린다
                 self._leftover_error = _why(exc)
                 logger.warning("leftover lookup failed: %s", self._leftover_error)
         if any(j not in self._leftover_seen for j in rows):
             return None
-        return {j: self._leftover_seen[j] for j in rows if self._leftover_seen[j] is not None}
+        seen = {j: self._leftover_seen[j] for j in rows}
+        return {j: obj for j, (obj, late) in seen.items() if obj is not None or late}
 
     def _leftover_hold(self, job, phase) -> "str | None":
         """실행 관문의 둘째 물음(2026-12-25, _overlap_hold 다음): 이미 **끝난 것으로 적힌** 작업(취소·실패 등)의 실행이 클러스터에 아직 남아 있고
@@ -1471,9 +1499,10 @@ class JobStepper:
         것은 job_reclaim, 지운 요청이면 request_purger 다 -- 여기는 기다리기만 하고, 그 정리를 줄의 맨 앞으로 옮긴다(expedite).
         점검·미리보기는 쓰지 않으므로 막지 않는다. None = 막지 않는다, 그 밖 = 이번 틱의 결과.
 
-        - 남아 있음: 기다린다. 표식(worker_pool.leftover_hold -- 상대, 마지막으로 본 시각 seen, 확인한 시간의 합 waited)을 남기고 상대가 바뀔 때만
-          이벤트를 쓴다. 표식의 잡은 후보에서 빠져도(7일 창이 지났거나 요청이 지워졌다) 클러스터에서 사라질 때까지 본다. waited 가
-          LEFTOVER_HOLD_SECONDS 에 닿으면 시작하지 않고 끝낸다(previous_work_still_running) -- 어떤 경우에도 옛 작업과 함께 시작하지 않는다.
+        - 남아 있음, 또는 답 없이 끊긴 create 가 뒤늦게 반영될 수 있음(submit_unsettled -- 많아야 SUBMIT_SETTLE_SECONDS): 기다린다.
+          표식(worker_pool.leftover_hold -- 상대, 마지막으로 본 시각 seen, 확인한 시간의 합 waited)을 남기고 상대가 바뀔 때만 이벤트를 쓴다.
+          표식의 잡은 후보에서 빠져도(7일 창이 지났거나 요청이 지워졌다) 클러스터에서 사라질 때까지 본다. waited 가 LEFTOVER_HOLD_SECONDS 에
+          닿으면 시작하지 않고 끝낸다(previous_work_still_running) -- 어떤 경우에도 옛 작업과 함께 시작하지 않는다.
         - 모름(조회 실패): 기다리되 끝내지 않는다."""
         if not isinstance(job["worker_pool"], dict):
             return None                          # 변조 행 -- 곧 _build_spec 이 끊는다(_overlap_hold 와 같다)
@@ -1490,14 +1519,14 @@ class JobStepper:
                    message=(f"실행 보류 — 앞서 끝난 작업이 클러스터에 남아 있는지 확인하지 못했습니다. 확인되면 자동으로 이어집니다"
                             f"({phase} 제출 전): {self._leftover_error}"),
                    payload={"job_id": job["job_id"], "phase": phase}, now=now)
-            self._repos.data_jobs.touch_held(job["job_id"], expected_state=job["state"])
+            self._repos.data_jobs.touch_held(job["job_id"], expected_state=job["state"], at_gate=True)
             return "held"
         if not left:
             if held is not None:
                 self._set_leftover_marker(job, None)
                 self._repos.observability.record_event(
                     component="stepper", severity="info", event_type="previous_work_released",
-                    message=f"앞서 끝난 작업(요청 {held['request_id'][:8]})이 클러스터에서 사라져 이어서 진행합니다({phase} 제출)",
+                    message=f"앞서 끝난 작업(요청 {held['request_id'][:8]})의 실행이 클러스터에 없어 이어서 진행합니다({phase} 제출)",
                     payload={"job_id": job["job_id"], "phase": phase, "previous_request_id": held["request_id"],
                              "previous_job_id": held["job_id"]}, request_id=job.get("request_id"))
             return None
@@ -1520,15 +1549,21 @@ class JobStepper:
                 payload=payload, request_id=job.get("request_id"))
             return self._fail_closed(job, reason_code="previous_work_still_running") or "overlap"
         self._repos.request_purges.expedite(rid)
-        self._set_leftover_marker(job, {"request_id": rid, "job_id": prev, "operation": rows[prev]["operation"], "seen": now, "waited": waited})
-        if not same:
+        # 상대의 기록이 지워져도 같은 판정을 하게 제출 시각도 싣는다. late = 아직 뜨지 않았다(뜨면 이벤트를 다시 쓴다).
+        self._set_leftover_marker(job, {"request_id": rid, "job_id": prev, "operation": rows[prev]["operation"], "seen": now, "waited": waited,
+                                        "exec_unsettled_at": rows[prev].get("exec_unsettled_at"), "late": what is None})
+        if not same or held.get("late") and what is not None:
+            purge = self._repos.request_purges.get(rid)          # 표식에는 지웠는지가 없고, 기다리는 동안 지워지기도 한다
+            deleted = "지운 " if purge is not None and purge["kind"] is None else ""
+            state = (f"그 실행의 제출이 응답 없이 끊겨 지금은 클러스터에 없어도 뒤늦게 나타날 수 있습니다. {SUBMIT_SETTLE_SECONDS // 60}분 안에 "
+                     f"나타나지 않으면 자동으로 이어집니다({phase} 제출 전)" if what is None else
+                     f"그 실행이 클러스터에 아직 남아 있습니다: {what}. 사라지면 자동으로 이어집니다({phase} 제출 전). "
+                     f"{LEFTOVER_HOLD_SECONDS // 60}분 안에 사라지지 않으면 시작하지 않고 끝냅니다")
             self._repos.observability.record_event(
                 component="stepper", severity="warning", event_type="previous_work_hold",
-                message=(f"실행 보류 — 경로가 겹치는 앞선 작업({'지운 ' if rows[prev]['deleted'] else ''}요청 {rid[:8]})은 끝났지만 그 실행이 "
-                         f"클러스터에 아직 남아 있습니다: {what}. 사라지면 자동으로 이어집니다({phase} 제출 전). "
-                         f"{LEFTOVER_HOLD_SECONDS // 60}분 안에 사라지지 않으면 시작하지 않고 끝냅니다"),
+                message=f"실행 보류 — 경로가 겹치는 앞선 작업({deleted}요청 {rid[:8]})은 끝났지만 {state}",
                 payload=payload, request_id=job.get("request_id"))
-        self._repos.data_jobs.touch_held(job["job_id"], expected_state=job["state"])
+        self._repos.data_jobs.touch_held(job["job_id"], expected_state=job["state"], at_gate=True)
         return "held"
 
     def _set_leftover_marker(self, job, marker) -> None:
@@ -1663,9 +1698,7 @@ class JobStepper:
             if job["operation"] == "scan":
                 # 실행 관문(_overlap_hold) -- 겹치는 rm 이 돌거나 앞서 있으면 Preflight 에 머문다(preflight 파드는 성공 상태로
                 # 남아 다음 틱도 SUCCEEDED 로 읽힌다).
-                if self._overlap_hold(job, GATE_START, "execution"):
-                    return "held"
-                if (stop := self._leftover_hold(job, "execution")) is not None:
+                if (stop := self._gate(job, GATE_START, "execution")) is not None:
                     return stop
                 return self._submit_execution(job, DataJobState.RUNNING)
             stop = self._record_pv_owner(job, "preflight", ref)
@@ -1747,9 +1780,11 @@ class JobStepper:
 
     def _submit_execution(self, job, running_state):
         jid = job["job_id"]
-        self._leftover_seen.pop(jid, None)       # 집힌 뒤 취소된 잡이면 곧 「끝났는데 남은 실행」이 된다 -- 앞의 「없음」을 다시 쓰지 않게
         try:
             ref = self._submit_phase(job, "execution", dryrun=False)
+        except _JobMoved:
+            current = self._repos.data_jobs.get_job(jid)
+            return "gone" if current is None else current["state"]
         except ExecutionError as exc:
             return self._fail_submit(job, "execution", exc, DataJobState.FAILED, "execution_submit_failed")
         stop = self._record_ref(job, "execution", ref)
@@ -1929,9 +1964,7 @@ class JobStepper:
             if self._stop_for_batch(job):
                 return "Cancelled"
             # 첫 실행 관문(_overlap_hold) -- 겹치는 작업이 돌거나 앞서 있으면 아무것도 내지 않고 Executing 에 머문다.
-            if self._overlap_hold(job, GATE_START, "exec_preflight"):
-                return "held"
-            if (stop := self._leftover_hold(job, "exec_preflight")) is not None:
+            if (stop := self._gate(job, GATE_START, "exec_preflight")) is not None:
                 return stop
             try:
                 ref = self._submit_phase(job, "exec_preflight", dryrun=False)
@@ -1957,9 +1990,7 @@ class JobStepper:
             # 여기서 오래 기다린 잡의 exec_preflight 재검증은 보류 전 시점의 것이다(정상 흐름에선 첫 관문이 이 상황을 만들지
             # 않는다 -- 남는 한계). 소유자 측정(_record_pv_owner -- 파드 로그 읽기)보다 먼저 본다: 보류 중 매 틱 로그를 다시
             # 읽지 않게.
-            if self._overlap_hold(job, GATE_EXECUTION, "execution"):
-                return "held"
-            if (stop := self._leftover_hold(job, "execution")) is not None:
+            if (stop := self._gate(job, GATE_EXECUTION, "execution")) is not None:
                 return stop
             stop = self._record_pv_owner(job, "exec_preflight", refs["exec_preflight"])
             if stop is not None:

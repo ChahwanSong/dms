@@ -7,9 +7,9 @@
 import { isTerminal, REQUEST_TERMINAL_STATES } from "../../lib/jobState";
 import type { DataJob } from "../../lib/types";
 import { msText } from "../jobs/format";
-import { normTransitions } from "../jobs/stageModel";
+import { normRefs, normTransitions } from "../jobs/stageModel";
 
-export type PhaseKey = "start_wait" | "preflight" | "preview" | "confirm" | "exec_preflight" | "sched_wait" | "execution";
+export type PhaseKey = "start_wait" | "preflight" | "preview" | "confirm" | "path_wait" | "exec_preflight" | "sched_wait" | "execution";
 export interface PhaseInfo {
   label: string;
   // 무엇에 쓴 시간인지 한 줄(툴팁·표).
@@ -26,6 +26,8 @@ export const PHASE_INFO: Record<PhaseKey, PhaseInfo> = {
   preview: { label: "미리보기", fill: "bg-phase-preview", work: true, help: "실제로 바꾸지 않고 바뀔 내용을 계산한 시간 — 미리보기를 시작하려고 클러스터에 자리가 나기를 기다린 시간도 들어갑니다" },
   confirm: { label: "확인·차례 대기", fill: "bg-phase-wait", work: false,
              help: "미리보기를 마치고 배치 확인이나 실행 차례를 기다린 시간 — 다른 항목의 미리보기가 끝나기를 기다린 시간도 들어갑니다" },
+  path_wait: { label: "앞선 작업 대기", fill: "bg-phase-wait", work: false,
+               help: "경로가 겹치는 다른 작업이 끝나고 클러스터에서 사라지기를(남아 있는지 모를 때는 확인되기를) 기다린 시간" },
   exec_preflight: { label: "실행 직전 재점검", fill: "bg-phase-check", work: true, help: "실행하기 바로 전에 대상을 다시 확인한 시간" },
   sched_wait: { label: "Volcano 대기", fill: "bg-phase-wait", work: false,
                 help: "실행을 요청하고 클러스터에 자리가 나서 파드가 돌기까지 기다린 시간" },
@@ -48,7 +50,23 @@ export interface Segment { phase: PhaseKey; start: number; end: number }       /
 export interface AttemptTiming { segments: Segment[]; live: boolean; unsplit: boolean }
 export interface AttemptInput {
   requestCreatedAt: unknown; requestState: unknown; requestEndedAt: unknown;
-  job: Pick<DataJob, "state"> & { reason_code?: unknown; exec_submitted_at?: unknown; sched_wait_seconds?: unknown; transitions?: unknown } | null;
+  job: Pick<DataJob, "state"> & { reason_code?: unknown; exec_submitted_at?: unknown; sched_wait_seconds?: unknown; transitions?: unknown;
+                                  path_hold_at?: unknown; path_hold_seconds?: unknown; phase_refs?: unknown } | null;
+}
+const secOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null);
+/** 실행 제출 바로 앞의 구간에서 앞선 작업을 기다린 시간을 떼어 낸다(서버 _split_path_wait). */
+function splitPathWait(seg: Segment, job: NonNullable<AttemptInput["job"]>, submitted: boolean, live: boolean): Segment[] {
+  const { phase, start, end } = seg;
+  const since = epochSec(job.path_hold_at);
+  const past = secOrNull(job.path_hold_seconds) ?? 0;
+  if ((phase !== "preflight" && phase !== "exec_preflight") || (since === null && past === 0)) return [seg];
+  if (since !== null && phase === "exec_preflight" && normRefs(job.phase_refs).exec_preflight === undefined) {
+    return [{ phase: "path_wait", start, end }];
+  }
+  const waited = Math.min(past + (since === null ? 0 : Math.max(0, end - since)), end - start);
+  return since !== null || (phase === "preflight" && (submitted || !live))
+    ? [{ phase, start, end: end - waited }, { phase: "path_wait", start: end - waited, end }]
+    : [{ phase: "path_wait", start, end: start + waited }, { phase, start: start + waited, end }];
 }
 // 실행을 요청했지만 첫 실행을 못 보고 끝난 잡이 자리를 기다리다 끝난 것인가(서버 _ended_in_queue: 취소 + 대기 중에만 거는 두 관문 -- 이
 // 둘은 상태가 Failed 다).
@@ -104,8 +122,12 @@ export function segmentsOf(input: AttemptInput, nowSec: number): AttemptTiming |
   }
   const segments: Segment[] = bounds.map((b, i) => ({ phase: b.phase, start: b.at, end: bounds[i + 1]?.at ?? end }));
   const last = segments[segments.length - 1];
-  const raw = submittedAt === null ? null : job?.sched_wait_seconds;
-  const wait = typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : null;
+  if (job !== null) {
+    const submitted = last.phase === "execution";
+    const gate = segments.length - (submitted ? 2 : 1);
+    segments.splice(gate, 1, ...splitPathWait(segments[gate], job, submitted, live));
+  }
+  const wait = submittedAt === null ? null : secOrNull(job?.sched_wait_seconds);
   if (job !== null && submittedAt !== null) {
     if (wait !== null) {
       const cut = Math.min(last.start + wait, last.end);
@@ -136,6 +158,7 @@ export interface PhaseTiming {
 }
 export interface SlowItem {
   seq: number; index: number; request_id: string; live: boolean; unsplit: boolean; work_s: number; total_s: number;
+  phase: PhaseKey | null;               // 지금(끝났으면 마지막에) 있는 단계. 옛 서버는 싣지 않는다(null)
   phases: Partial<Record<PhaseKey, number>>; payload: Record<string, unknown> | null;
 }
 export interface BatchTimingView {
@@ -163,7 +186,7 @@ function slowOf(v: unknown): SlowItem[] {
   if (!isObj(v) || !Number.isInteger(v.seq) || !isSec(v.index) || typeof v.request_id !== "string" || !isSec(v.work_s)
       || !isSec(v.total_s) || !isObj(v.phases)) return [];
   return [{ seq: v.seq as number, index: v.index, request_id: v.request_id, live: v.live === true, unsplit: v.unsplit === true,
-            work_s: v.work_s, total_s: v.total_s,
+            work_s: v.work_s, total_s: v.total_s, phase: isPhase(v.phase) ? v.phase : null,
             phases: Object.fromEntries(Object.entries(v.phases).filter(([k, n]) => isPhase(k) && isSec(n))),
             payload: isObj(v.payload) ? v.payload : null }];
 }
@@ -187,8 +210,8 @@ export const TICK_CAP_S = 60;
 export const steadySkew = (prev: number | null, measured: number): number =>
   (prev === null || measured > prev || prev - measured > 5000 ? measured : prev);
 
-/** 시도가 지금(끝났으면 마지막에) 있는 단계 = 흐름 순으로 마지막에 있는 단계. */
-const lastPhase = (s: SlowItem): PhaseKey | undefined => [...PHASES].reverse().find((p) => s.phases[p] !== undefined);
+/** 시도가 지금(끝났으면 마지막에) 있는 단계. 서버가 말하지 않으면(옛 서버) 흐름 순으로 마지막 단계다 -- 앞선 작업 대기는 점검 앞에도 뒤에도 온다. */
+const lastPhase = (s: SlowItem): PhaseKey | undefined => s.phase ?? [...PHASES].reverse().find((p) => s.phases[p] !== undefined);
 /** 그 단계가 일하는 단계인가(기다림이 아니라) -- 일한 시간이 늘고 있는지를 가른다. */
 export const isWorking = (s: SlowItem): boolean => {
   const p = lastPhase(s);

@@ -73,15 +73,17 @@ class BuildWatcher:
     def _pf_ref(self, build):
         return f"{BUILD_REF_PREFIX}/{build_probe_pod_name(build['build_id'])}"
 
-    def _reclaim(self, build_id, ref, *, reason_code, also=()):
+    def _reclaim(self, build_id, ref, *, reason_code, also=(), note=None):
         """로그 박제 -> 파드 삭제 -> Failed 박제. 타임아웃 계열 회수의 공통 순서:
-        terminate 를 먼저 하면 유일한 증거(파드 로그)가 함께 사라진다."""
+        terminate 를 먼저 하면 유일한 증거(파드 로그)가 함께 사라진다. note = 로그 끝에 덧붙일 까닭(파드 로그에 없는 것)."""
         try:
             log_text = self._runner.read_log(ref)
         except ExecutionError:
             # 로그 조회 실패로 회수 자체를 막으면 다시 갇힌다 -- None 은 finish 의
             # COALESCE 라 기존 log_text 를 지우지 않는다.
             log_text = None
+        if note:
+            log_text = f"{log_text or ''}{note}"
         for r in (ref, *also):
             try:
                 self._runner.terminate(r)
@@ -102,9 +104,11 @@ class BuildWatcher:
             # 않는다. 프로브가 스케줄조차 안 되는 경우(노드 다운)의 유일한
             # 탈출구다: 프로브의 activeDeadlineSeconds 는 스케줄 후에만 발화한다.
             if pf_cutoff is not None and build["created_at"] < pf_cutoff:
-                # 제출 결과를 모른 채(SubmitUndecided) 시한에 닿았으면 빌드 파드가 떠 있을 수 있다 -- 없으면 삭제는 no-op 이다
-                self._reclaim(build_id, pf_ref, also=(self._ref(build),),
-                              reason_code="build_preflight_timeout")
+                # 제출 결과를 모른 채(SubmitUndecided) 시한에 닿았으면 빌드 파드가 떠 있을 수 있다 -- 없으면 삭제는 no-op 이다. 그때의 사유는
+                # 적합성 확인이 아니라 제출이다(note_undecided 가 적은 까닭) -- 멀쩡한 노드·마운트를 뒤지게 하지 않는다.
+                note = build["log_text"]
+                self._reclaim(build_id, pf_ref, also=(self._ref(build),), note=note,
+                              reason_code="submit_failed" if note else "build_preflight_timeout")
                 finished += 1
                 continue
             try:
@@ -144,6 +148,7 @@ class BuildWatcher:
                     self._runner.submit(build)
                 except SubmitUndecided as exc:
                     logger.warning("build submit undecided build_id=%s: %s", build_id, exc)
+                    self._repos.builds.note_undecided(build_id, f"build pod submit undecided: {exc}\n")
                     continue
                 except ExecutionError as exc:
                     # 빌드 파드 제출 실패는 그대로 Failed -- 단 상세(k8s 오류 문구)를

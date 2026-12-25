@@ -77,7 +77,7 @@ function noteFor(e: QueueWaitEntry, control: QueueControl | null): { text: strin
     case "pickup":
     case "preflight":
       if (control?.drain) return { text: "드레인 중 — 잡이 진행하지 않습니다", tone: "bad" };
-      return d.exec_preflight ? { text: "실행 전 재점검", tone: "none" } : { text: "—", tone: "none" };
+      return { text: d.path_hold ? "앞선 작업 대기" : d.exec_preflight ? "실행 전 재점검" : "—", tone: "none" };
     case "volcano_wait": {
       if (d.unpicked) {
         return { text: `${PHASE_REF_LABEL[d.phase_ref ?? ""] ?? "작업"} vcjob · Volcano 가 아직 집지 않음`,

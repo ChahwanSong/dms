@@ -449,6 +449,20 @@ test("V8 스케줄 대기: 비종단은 「실행 대기열」, 대기 중 관�
   expect(ran.next?.text).toContain("이미 삭제됐을 수 있습니다");
 });
 
+test("앞선 작업을 기다리는 동안은 「점검 중」이라고 하지 않는다", () => {
+  const sync = { state: "Executing" as const, phase_refs: { preflight: "a", preview: "b" }, transitions: TO_EXEC };
+  const scan = { operation: "scan", state: "Preflight" as const, phase_refs: { preflight: "a" }, transitions: TO_EXEC.slice(0, 1) };
+  expect(outcome({ state: "Planned" }, [job(sync)]).title).toBe("실행 직전 재점검 중입니다");
+  for (const j of [sync, scan]) {
+    const o = outcome({ state: "Planned", operation: j === scan ? "scan" : "sync" }, [job({ ...j, path_hold_at: "2026-10-08T03:15:20Z" })]);
+    expect([o.tone, o.icon, o.title]).toEqual(["busy", "clock", "앞선 작업이 끝나기를 기다리고 있습니다"]);
+    expect(o.next?.text).toContain("자동으로 이어집니다");
+    expect(o.next?.text).not.toContain("점검");
+  }
+  // 기다림이 끝났으면(합만 남는다) 다시 점검이라고 한다
+  expect(outcome({ state: "Planned" }, [job({ ...sync, path_hold_seconds: 300 })]).title).toBe("실행 직전 재점검 중입니다");
+});
+
 test("점검 파드 시한 초과(TimedOut preflight_timed_out·execution_recheck_timed_out)는 그 점검 단계지만 「실패한 검사」를 가리키지 않는다", () => {
   // 2026-11-04 결함 #5: 점검 파드의 고정 시한 초과는 Rejected preflight_failed 가 아니라 TimedOut 이다 -- 죽은 점검 파드엔 실패한
   // 검사(마커)가 없으므로 「실패한 검사를 고쳐라」·「경로나 권한이 바뀌었을 수 있다」는 사유 문구와 어긋난다.

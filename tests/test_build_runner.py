@@ -1,6 +1,7 @@
 import pytest
 from dms.build_runner import BUILD_REF_PREFIX, BuildRunner, StubBuildRunner
 from dms.execution import ExecStatus, ExecutionError, SubmitUndecided
+from dms.execution_volcano import K8sTransient
 
 
 class _FakeK8s:
@@ -184,6 +185,17 @@ def test_submit_is_undecided_when_the_pod_cannot_be_checked(monkeypatch):
     def unreadable(*args):
         raise TimeoutError("read timed out")
     monkeypatch.setattr(k8s, "get", unreadable)
+    with pytest.raises(SubmitUndecided):
+        _runner(k8s).submit(BUILD)
+
+
+def test_submit_is_undecided_when_the_create_got_no_answer(monkeypatch):
+    # 지금 없어도 뒤늦게 반영될 수 있다 -- Failed 로 끝내면 같은 태그의 다음 빌드와 함께 push 한다.
+    k8s = _FakeK8s()
+
+    def unanswered(manifest):
+        raise K8sTransient("read timed out")
+    monkeypatch.setattr(k8s, "create", unanswered)
     with pytest.raises(SubmitUndecided):
         _runner(k8s).submit(BUILD)
 

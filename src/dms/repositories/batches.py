@@ -591,9 +591,11 @@ class BatchesRepository:
             if r["request_id"] is not None}
         jobs = {}
         for j in self._query_in("""SELECT request_id, job_id, state AS job_state, reason_code AS job_reason, exec_submitted_at,
-                                          sched_wait_seconds
+                                          sched_wait_seconds, path_hold_at, path_hold_seconds,
+                                          CASE WHEN path_hold_at IS NULL THEN NULL ELSE phase_refs END AS phase_refs
                                      FROM data_jobs WHERE request_id IN ({}) ORDER BY created_at, job_id""",
                                 [r["request_id"] for r in rows]):
+            j["phase_refs"] = _payload_or_none(j["phase_refs"])
             jobs[j["request_id"]] = j
         ended = ", ".join(f"'{s.value}'" for s in TERMINAL_DATA_JOB_STATES)
         # 고를 때부터 시각 모양(batch_timing._ts 가 읽는 「20YY-MM-DDTHH:MM:SSZ」)인 글자만 -- 「0001-…」 한 칸이 MIN 을 차지하면 정상 시각이 있는

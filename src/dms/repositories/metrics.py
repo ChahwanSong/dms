@@ -412,7 +412,7 @@ class MetricsRepository:
             by_state[_CONFIRM] = {"count": sum(g["n"] for g in groups),
                                   "oldest_at": min(olds) if olds else None,
                                   "soonest_expiry": min(exps) if exps else None}
-        cols = f"""j.job_id, j.request_id, j.operation, j.priority, j.state, j.preview_expires_at,
+        cols = f"""j.job_id, j.request_id, j.operation, j.priority, j.state, j.preview_expires_at, j.path_hold_at,
                    r.requester_id, r.batch_id, {_ENTERED_AT} AS entered_at"""
         waiting = {}
         singles = sum(g["n"] for g in groups if g["batch_id"] is None)

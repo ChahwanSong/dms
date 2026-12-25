@@ -59,6 +59,9 @@ def volume_name(mount_path: str) -> str:
 # **주의**(2026-12-25 실측): 이것은 시도 하나의 상한이다. 클라이언트가 retries 를 정하지 않아 urllib3 기본(3번 더)이 걸리므로, 연결은 받고 답하지 않는
 # apiserver 앞에서는 호출 하나가 약 40초다 -- 위 20초 계산은 그때 맞지 않는다(BACKLOG).
 ROLLOUT_REQUEST_TIMEOUT_SECONDS = 10
+# create 의 (연결, 읽기) 시한(2026-12-25). 읽기는 apiserver 의 create 처리 상한(34초 -- k8s 1.34 requestTimeoutUpperBound)보다 길게 둔다: 살아 있는
+# apiserver 의 답은 다 받고, 답이 없을 때만 「반영됐는지 모름」(K8sTransient)으로 끊는다. 연결만 되풀이(최대 4번)되니 하나가 많아야 60초다.
+CREATE_REQUEST_TIMEOUT_SECONDS = (5, 40)
 
 
 def _deadline_exceeded(obj) -> bool:
@@ -105,7 +108,8 @@ class K8sTransient(Exception):
     """create 가 「반영됐는지 모르게」 끊겼다(2026-11-03 B3 리뷰) -- 연결 끊김·타임아웃(상태 코드 없음)·status 0·429·5xx.
     요청이 etcd 에 반영되고 응답만 잃었을 수 있으므로 어댑터는 이름으로 다시 읽어 판정하고(있으면 409 와 같은 채택 판정),
     없으면 다음 틱에 다시 낸다(SubmitUndecided). 4xx(403·422 …)는 apiserver 가 판정을 내린 것이라 여기 오지 않고 원문 그대로
-    submit_failed 다(2026-09-15 교훈). K8sAlreadyExists 처럼 Exception 하위라 다른 호출자는 일반 예외로 받는다."""
+    submit_failed 다(2026-09-15 교훈). K8sAlreadyExists 처럼 Exception 하위라 purge_runner 는 일반 예외로 받고, build_runner 는 어댑터처럼
+    「모름」으로 가른다(2026-12-25)."""
 
 
 # 다시 읽어 보니 객체가 **없거나 삭제 중인** 제출(409·create 결과 모름 뒤)을 다음 틱으로 미루는 상한(초, 이름별 첫 관측부터). 넘기면 종전
@@ -339,6 +343,8 @@ class VolcanoExecutionAdapter:
         self._no_status = ("", "")  # (ref, 만든 시각): 마지막 vcjob poll 에 상태가 없었다(no_status_since)
         # 객체 이름 -> 「create 결과 모름 + 다시 읽으니 없음」의 첫 관측 시각(SUBMIT_UNDECIDED_WINDOW_SECONDS). 판정이 나면 지운다.
         self._undecided_since = {}
+        # 지금(또는 마지막) submit 의 create 가 답을 받지 못했다 -- 다시 읽어 없었어도 나중에 뜰 수 있다(stepper._submit_phase 가 읽는다).
+        self.unanswered = False
 
     def _volumes(self, spec, *, role=None):
         # 데이터 스토리지 mount_path + 아티팩트 base 를 수집해 hostPath 볼륨으로.
@@ -430,13 +436,18 @@ class VolcanoExecutionAdapter:
         통째로 자르면 ApiException 의 긴 헤더(Audit-Id 등)가 판정 문구를 밀어내 「무엇을 왜 실패로 접었나」가 사라진다. 원문 보존
         (2026-09-15 교훈)은 그대로다 -- 판정이 원문을 자르지 않는다."""
         name = manifest["metadata"]["name"]
+        self.unanswered = True               # 보내는 도중에 프로세스가 끝나도 「답 없음」이다
         try:
             self._k8s.create(manifest)
-        except K8sAlreadyExists:
-            head, origin, via = f"AlreadyExists {name}", "", "exists"
         except K8sTransient as exc:
             head, origin, via = f"create 결과 모름 {name}", f" -- 원문: {str(exc)[:160]}", "transient"
+        except Exception as exc:
+            self.unanswered = False
+            if not isinstance(exc, K8sAlreadyExists):
+                raise
+            head, origin, via = f"AlreadyExists {name}", "", "exists"
         else:
+            self.unanswered = False
             self._undecided_since.pop(name, None)
             return
         try:
@@ -593,7 +604,7 @@ class VolcanoExecutionAdapter:
         return left
 
     def submit(self, spec) -> str:
-        adopted = []
+        adopted, self.unanswered = [], False
         try:
             if spec.phase in self._PREFLIGHT_PHASES:
                 # nsync = disjoint source/destination pools ("primary" 없음). 소스
@@ -864,11 +875,11 @@ class KubernetesClient:  # pragma: no cover - 실증 대상
         self._ensure()
         try:
             if manifest["kind"] == "Pod":
-                self._core.create_namespaced_pod(self._namespace, manifest)
+                self._core.create_namespaced_pod(self._namespace, manifest, _request_timeout=CREATE_REQUEST_TIMEOUT_SECONDS)
             else:
                 self._custom.create_namespaced_custom_object(
                     self._VC["group"], self._VC["version"], self._namespace,
-                    self._VC["plural"], manifest)
+                    self._VC["plural"], manifest, _request_timeout=CREATE_REQUEST_TIMEOUT_SECONDS)
         except Exception as exc:
             # 409·일시 오류만 갈라 올린다(2026-11-03 B3 -- K8sAlreadyExists·K8sTransient, create_error_class). 원래 예외는
             # __cause__ 로 남는다.

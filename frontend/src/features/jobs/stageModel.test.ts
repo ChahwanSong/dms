@@ -575,3 +575,22 @@ test("statusLabel·stageAnnouncement: 배치 일시중단으로 꺼진 잡의 �
   expect(stageAnnouncement(prev, next, "previewed", { stopped: true })).toBe("실행 단계: 멈춤");
   expect(stageAnnouncement(prev, next, "previewed")).toBe("실행 단계: 취소됨");
 });
+
+test("앞선 작업을 기다린 시간은 관문이 든 단계에만 붙는다(재점검, scan 은 사전 점검) -- 끝난 작업은 끝까지 센다", () => {
+  const waits = (j: DataJob) => deriveJobStages(j).steps.map((s) => [s.id, s.pathWaitSec, s.pathWaitSince]).filter(([, a, b]) => a !== null || b !== null);
+  const sync = job({ state: "Executing", phase_refs: { preflight: "pod/a", preview: "pod/b" }, transitions: SYNC_OK_TR.slice(0, 5) });
+  expect(waits(sync)).toEqual([]);
+  expect(waits({ ...sync, path_hold_at: "2026-10-08T03:15:20Z", path_hold_seconds: 9 })).toEqual([["exec_preflight", null, "2026-10-08T03:15:20Z"]]);
+  expect(waits({ ...sync, path_hold_seconds: 9 })).toEqual([["exec_preflight", 9, null]]);
+  expect(waits({ ...sync, state: "Cancelled", path_hold_at: "2026-10-08T03:15:20Z", path_hold_seconds: 9,
+    transitions: [...SYNC_OK_TR.slice(0, 5), t("Executing", "Cancelled", 37)] })).toEqual([["exec_preflight", 26, null]]);
+  expect(waits({ ...sync, path_hold_at: "어제", path_hold_seconds: 0 })).toEqual([]);
+  const scan = job({ operation: "scan", state: "Preflight", phase_refs: { preflight: "pod/a" }, transitions: [t("Pending", "Preflight", 1)] });
+  expect(waits({ ...scan, path_hold_at: "2026-10-08T03:15:05Z" })).toEqual([["preflight", null, "2026-10-08T03:15:05Z"]]);
+  // 그 단계를 마치고 다음 제출 앞에서 기다리다 끝났다: 단계의 끝은 모르지만 기다림은 잡이 끝난 때까지다
+  expect(waits({ ...scan, state: "Rejected", reason_code: "previous_work_still_running", path_hold_at: "2026-10-08T03:15:05Z",
+    transitions: [t("Pending", "Preflight", 1), t("Preflight", "Rejected", 0, { at: "2026-10-08T03:45:05Z" })] })).toEqual([["preflight", 1800, null]]);
+  expect(waits({ ...sync, state: "Failed", reason_code: "previous_work_still_running", path_hold_at: "2026-10-08T03:15:25Z", path_hold_seconds: 9,
+    phase_refs: { ...sync.phase_refs, exec_preflight: "pod/c" }, transitions: [...SYNC_OK_TR.slice(0, 5), t("Executing", "Failed", 0, { at: "2026-10-08T03:45:25Z" })] }))
+    .toEqual([["exec_preflight", 1809, null]]);
+});

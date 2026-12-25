@@ -2,7 +2,7 @@
 SQL 로 읽은 시각을 화면 모양으로 접는다.
 
 왜(2026-12-15 사용자 요청 「포탈에서 배치 작업이 얼마나 시간이 걸렸는지 요소별로 (프리뷰, 실제 수행, 등등) 보고 싶어」): 시각은 이미 다
-남아 있다(state_transitions · data_jobs.exec_submitted_at · sched_wait_seconds). 배치 단위로 모아 말하는 곳만 없었다.
+남아 있다(state_transitions · data_jobs.exec_submitted_at · sched_wait_seconds · path_hold_*). 배치 단위로 모아 말하는 곳만 없었다.
 
 **시도(attempt)** = 자식 요청 하나 + 그 최신 잡(list_items_detail 과 같은 「최신 잡 하나」). 대상은 **이번 회차**의 시도 전부다 --
 실패분 재실행·일시중단 뒤 재시작으로 앞서 돌았던 시도도 그만큼 시간을 썼으므로 센다. 앞 회차(전체 재실행 이전)는 세지 않는다.
@@ -13,10 +13,17 @@ SQL 로 읽은 시각을 화면 모양으로 접는다.
   preview         미리보기(dry-run) -- 미리보기 잡이 Volcano 큐에서 기다린 시간도 들어 있다(제출 순간 PreviewRunning 이 되고 첫 실행
                   관측을 따로 남기지 않는다 -- 화면 설명도 그렇게 말한다, 가르는 일은 BACKLOG)
   confirm         미리보기 완료 → 실행 시작(배치 확인 · 다른 항목의 미리보기 · 동시 실행 차례를 기다린 시간)
+  path_wait       경로가 겹치는 앞선 작업이 끝나기를(클러스터에서 사라지기를) 기다린 시간(stepper 실행 관문 -- 2026-12-25)
   exec_preflight  실행 직전 재점검                    sched_wait     실행 잡 제출 → 첫 실행 관측(Volcano 대기)
   execution       실행
 scan 은 preflight → sched_wait → execution, 미리보기 생략 배치는 preflight → exec_preflight 로 건너뛴다(없는 단계는 구간이 없다 --
 0초가 아니다).
+
+**앞선 작업 대기(path_wait)**는 관문이 든 구간(실행 제출 바로 앞 -- sync·rm 은 exec_preflight, scan 은 preflight)에서 떼어 낸다. 남아 있는 것은
+기다린 길이(path_hold_seconds)와 지금(또는 끝날 때) 기다리기 시작한 시각(path_hold_at)뿐이라 자리는 규칙으로 정한다:
+  기다리는 중·기다리다 끝남   구간의 끝. 재점검을 아직 내지 않았으면(phase_refs 에 없다) 구간 전체가 기다림이다 -- 하지 않은 점검을 세지 않는다
+  기다림이 끝남               앞. scan 은 점검을 마치고 기다리므로 끝이다 -- 아직 제출하지 못한 진행 중인 scan 만 앞(지금은 기다리는 중이 아니다)
+길이는 구간을 넘지 않는다. 재점검을 마친 뒤 기다린 드문 sync·rm 은 길이는 맞지만, 다 기다린 뒤에는 재점검이 기다린 시간만큼 뒤에 그려진다.
 
 **대기와 실행을 못 가른 실행(unsplit)**: sched_wait_seconds 는 stepper 가 「도는 중」을 한 번이라도 봐야 남는다. 큐에서 오래 기다린 작은
 잡이 두 확인 사이에 돌고 끝나면 제출부터 끝까지가 한 덩어리로 남고, 얼마가 대기인지 모른다(모름 ≠ 0). 확인 간격만 한 짧은 것
@@ -36,7 +43,7 @@ from datetime import datetime, timezone
 
 from .domain import TERMINAL_DATA_JOB_STATES, TERMINAL_REQUEST_STATES
 
-PHASES = ("start_wait", "preflight", "preview", "confirm", "exec_preflight", "sched_wait", "execution")
+PHASES = ("start_wait", "preflight", "preview", "confirm", "path_wait", "exec_preflight", "sched_wait", "execution")
 # 도구·점검이 실제로 돈 단계(나머지는 기다린 시간) -- 「오래 걸린 항목」의 순위 기준이다.
 WORK_PHASES = ("preflight", "preview", "exec_preflight", "execution")
 # 단계마다 싣는 구간 수 상한. 넘으면 가장 좁은 틈부터 메운다 -- 화면 막대는 수백 px 라 그 틈은 보이지 않는다(wall_s 는 합치기 전 값).
@@ -77,12 +84,32 @@ def _seconds(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def _split_path_wait(segments: list, row: dict, *, submitted: bool, live: bool) -> None:
+    """실행 제출 바로 앞의 구간에서 앞선 작업을 기다린 시간을 떼어 낸다 -- 자리의 규칙은 모듈 docstring."""
+    at = len(segments) - (2 if submitted else 1)
+    phase, s, e = segments[at]
+    since, waited = _ts(row.get("path_hold_at")), _seconds(row.get("path_hold_seconds")) or 0
+    if phase not in ("preflight", "exec_preflight") or since is None and waited == 0:
+        return
+    ref = (row.get("phase_refs") or {}).get("exec_preflight")
+    if since is not None and phase == "exec_preflight" and not (isinstance(ref, str) and ref):
+        segments[at] = ("path_wait", s, e)
+        return
+    if since is not None:
+        waited += max(0, e - since)
+    waited = min(waited, e - s)
+    if since is not None or phase == "preflight" and (submitted or not live):
+        segments[at:at + 1] = [(phase, s, e - waited), ("path_wait", e - waited, e)]
+    else:
+        segments[at:at + 1] = [("path_wait", s, s + waited), (phase, s + waited, e)]
+
+
 def attempt_segments(row: dict, now: int) -> "tuple[list, bool, bool] | None":
     """시도 하나 → ([(단계, 시작, 끝)], 진행 중인가, unsplit(모듈 docstring)) 또는 None(시작 시각을 모른다). 진행 중이면 마지막 구간의
     끝이 now 다.
 
     row: request_created_at · request_state · request_ended_at · job_state(None = 잡 없음) · job_reason · exec_submitted_at ·
-    sched_wait_seconds 와 각 상태에 처음 들어간 시각 preflight_at · preview_at · confirm_at · executing_at · running_at, 종단 시각 ended_at."""
+    sched_wait_seconds · path_hold_at · path_hold_seconds · phase_refs(기다리는 잡만) 와 각 상태에 처음 들어간 시각 preflight_at · preview_at · confirm_at · executing_at · running_at, 종단 시각 ended_at."""
     start = _ts(row.get("request_created_at"))
     if start is None:
         return None
@@ -116,6 +143,7 @@ def attempt_segments(row: dict, now: int) -> "tuple[list, bool, bool] | None":
         at = min(max(at, t), end)
         bounds.append((phase, at))
     segments = [(phase, s, bounds[i + 1][1] if i + 1 < len(bounds) else end) for i, (phase, s) in enumerate(bounds)]
+    _split_path_wait(segments, row, submitted=exec_at is not None, live=live)
     wait = _seconds(row.get("sched_wait_seconds")) if submitted else None
     if submitted:
         _, s, e = segments.pop()
@@ -181,7 +209,7 @@ def overview(rows, *, as_of: str, round_info: dict, items: dict) -> dict:
                       null), max_live, first_s, last_s, spans: [[시작, 끝]]} -- *_s 자리는 started_at 부터의 초. median_s·max_s 는
                       unsplit 을 빼고 재며, 잴 것이 없으면 null 이다
       slowest         작업 시간(WORK_PHASES, unsplit 실행 제외)이 긴 순 {seq, index, request_id, live, unsplit, work_s, total_s,
-                      phases: {단계: 초}}"""
+                      phase(지금 또는 마지막 단계), phases: {단계: 초}}"""
     now = _ts(as_of)
     per: dict = {p: [] for p in PHASES}          # 단계 → [(시작, 끝, 진행 중, request_id, unsplit)]
     whole, ranked = [], []
@@ -205,7 +233,7 @@ def overview(rows, *, as_of: str, round_info: dict, items: dict) -> dict:
             if work > 0:
                 ranked.append((-work, item["seq"], {
                     "seq": item["seq"], "index": item["index"], "request_id": rid, "live": live, "unsplit": unsplit,
-                    "work_s": work, "total_s": segments[-1][2] - segments[0][1], "phases": times}))
+                    "work_s": work, "total_s": segments[-1][2] - segments[0][1], "phase": segments[-1][0], "phases": times}))
     out = {"as_of": as_of, "round": round_info, "attempts": len(rows),
            "retries": sum(1 for r in rows if r["request_id"] not in items), "live": live_total, "unknown": unknown,
            "started_at": None, "ended_at": None, "wall_s": 0, "span_s": 0, "wait_s": 0, "phases": [], "slowest": []}

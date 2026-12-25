@@ -33,7 +33,7 @@ _ROW_COLUMNS_SANS_DIAG = (
     "artifact_uri, result_summary, files_count, bytes_count, worker_pool, "
     "precondition, confirmed_fingerprint, phase_refs, submit_wait_seconds, "
     "exec_submitted_at, sched_wait_seconds, pods_gc_at, artifacts_expired_at, skip_preview_grant, "
-    "created_at, updated_at")
+    "exec_unsettled_at, path_hold_at, path_hold_seconds, created_at, updated_at")
 
 
 # 사용량 분석의 IN 목록 한 문장 상한(recent_scans_for_targets·jobs_by_ids) -- scan_digests._CHUNK 와 같은 값. 라우트도
@@ -706,7 +706,7 @@ class DataJobsRepository:
         그 행을 「돌고 있을 수 있음」으로 보고 겹치는 잡을 계속 보류시킨다, fail-closed).
 
         limit 10 은 역사적 값이다 -- 틱 시간 불변식(한 틱 < 컴포넌트 리스 30s, docs/ARCHITECTURE.md 「stepper claim 순환」)상
-        올리지 않는다. 한 틱의 스텝 수가 limit 에 선형이고 데이터 경로 k8s create 에는 요청 타임아웃이 없다."""
+        올리지 않는다. 한 틱의 스텝 수가 limit 에 선형이고 답하지 않는 apiserver 앞에서는 create 하나가 최대 60초다."""
         placeholders = ", ".join(f":s{i}" for i in range(len(self._STEPPABLE_STATES)))
         params = {f"s{i}": v for i, v in enumerate(self._STEPPABLE_STATES)}
         params["n"] = limit
@@ -852,6 +852,32 @@ class DataJobsRepository:
                 {"p": dump_json(refs), "now": now, "j": job_id})
         return "recorded" if changed == 1 else "gone"
 
+    def begin_exec_submit(self, job_id, *, expected_state) -> "tuple[str, str | None] | None":
+        """실행 vcjob 의 create 를 보내기 **직전**에 「결과를 모르는 create 가 있다」고 적는다(exec_unsettled_at) -> (적은 값, 앞의 값). 답을 받으면
+        settle_exec_submit 이 되돌린다. 답이 없거나 보내는 도중에 컨트롤러가 죽으면 남아서, 잡이 끝난 뒤에도 겹치는 새 작업이 그 실행이 뒤늦게
+        뜰 수 있는 동안 기다린다(execution.submit_unsettled).
+
+        None = 그 사이 잡이 끝났거나(취소) 지워졌다 -- 보내지 않는다. 취소·삭제와 이 쓰기 가운데 하나가 반드시 먼저이므로, 보낸 create 는 늘 끝난
+        잡의 행(지워졌으면 purged_jobs)에 적혀 있다."""
+        now = utc_now_iso()
+        lock = " FOR UPDATE" if self._db.dialect == "postgresql" else ""
+        with self._db.transaction():
+            row = self._db.query_one(
+                f"SELECT exec_unsettled_at FROM data_jobs WHERE job_id = :j AND state = :s{lock}", {"j": job_id, "s": expected_state})
+            if row is None:
+                return None
+            prior = row["exec_unsettled_at"]
+            mine = iso_plus(now, 1) if prior == now else now     # 같은 초의 두 create(겹친 컨트롤러)가 서로의 표시를 지우지 않게
+            self._db.execute("UPDATE data_jobs SET exec_unsettled_at = :t WHERE job_id = :j", {"t": mine, "j": job_id})
+        return mine, prior
+
+    def settle_exec_submit(self, job_id, sent) -> None:
+        """begin_exec_submit 의 create 가 답을 받았다(만들었다·이미 있다·거절) -- 표시를 앞의 값으로 되돌린다. 앞의 값은 그 전에 답 없이 끊긴
+        create 의 것일 수 있어 비우지 않는다."""
+        mine, prior = sent
+        self._db.execute("UPDATE data_jobs SET exec_unsettled_at = :p WHERE job_id = :j AND exec_unsettled_at = :m",
+                         {"p": prior, "j": job_id, "m": mine})
+
     def set_worker_pool(self, job_id, worker_pool: dict, *, expected_state) -> bool:
         """stepper 의 노드 CPU 재클램프(2026-10-16, stepper._clamp_to_node_cpu)가 줄인 worker_pool 을 다시 쓴다. 조건부
         UPDATE(state = expected_state)라 그 사이 취소·종단된 잡은 no-op(False). updated_at 은 건드리지 않는다
@@ -861,8 +887,8 @@ class DataJobsRepository:
             "UPDATE data_jobs SET worker_pool = :wp WHERE job_id = :j AND state = :s",
             {"wp": dump_json(worker_pool), "j": job_id, "s": expected_state}) == 1
 
-    def touch_held(self, job_id, *, expected_state) -> bool:
-        """실행 관문에서 보류한 잡(2026-10-27, stepper._overlap_hold)의 updated_at 만 지금으로 -- claim_steppable 이
+    def touch_held(self, job_id, *, expected_state, at_gate=False) -> bool:
+        """실행 관문에서 보류한 잡(2026-10-27, stepper._overlap_hold·_leftover_hold)의 updated_at 만 지금으로 -- claim_steppable 이
         updated_at 오름차순 LIMIT 이라, 시각이 그대로인 보류 잡이 앞자리를 차지하면 그 보류를 풀어 줄 잡(실행 중인 상대)이
         클레임되지 못해 영영 풀리지 않는다(보류 잡 10건이면 교착). 조건부(state = expected_state) -- 그 사이 취소·종단된 잡은
         no-op. 비종단 잡의 updated_at 은 클레임 순서 말고 쓰는 곳이 없다(GC·만료·삭제의 나이는 종단 뒤 값이다). 요약 확정을
@@ -870,10 +896,28 @@ class DataJobsRepository:
 
         2026-12-07 부터 「집힌 잡은 큐 뒤로」의 일반 장치는 run_once 의 포화 틱 순환(rotate_claimed)이다 -- 이 두 처방은 증상별
         이라 일반 폴링 기아를 덮지 못했다. 이 touch 는 비포화 틱(모든 steppable 행이 매 틱 집힘)의 다음 틱 처리 순서와 결정 지점
-        표기로 남는다 -- 포화 틱에서는 순환이 같은 초를 이미 찍었으니 다시 써도 무해하다."""
+        표기로 남는다 -- 포화 틱에서는 순환이 같은 초를 이미 찍었으니 다시 써도 무해하다.
+
+        at_gate = 실행 관문의 보류: 기다리기 시작한 시각(path_hold_at)도 찍는다(이미 기다리던 중이면 그대로 -- 지나면 leave_gate 가 합에 더한다).
+        배치 소요 시간이 이 시간을 작업 시간이 아니라 「앞선 작업 대기」로 센다(batch_timing)."""
+        hold = ", path_hold_at = COALESCE(path_hold_at, :now)" if at_gate else ""
         return self._db.execute_count(
-            "UPDATE data_jobs SET updated_at = :now WHERE job_id = :j AND state = :s",
+            f"UPDATE data_jobs SET updated_at = :now{hold} WHERE job_id = :j AND state = :s",
             {"now": utc_now_iso(), "j": job_id, "s": expected_state}) == 1
+
+    def leave_gate(self, job) -> None:
+        """관문을 지났다 -- 기다린 시간을 합에 더하고 시작 시각을 비운다. 기다리다 끝난 잡(취소·시한)은 비우지 않는다: 읽는 쪽이 끝난 때까지로
+        센다. 못 읽는 시각(변조)은 0초다."""
+        since = job.get("path_hold_at")
+        if since is None:
+            return
+        try:
+            waited = max(0, int(iso_epoch(utc_now_iso()) - iso_epoch(since)))
+        except (TypeError, ValueError):
+            waited = 0
+        self._db.execute(
+            """UPDATE data_jobs SET path_hold_seconds = COALESCE(path_hold_seconds, 0) + :w, path_hold_at = NULL
+               WHERE job_id = :j AND path_hold_at = :t""", {"w": waited, "j": job["job_id"], "t": since})
 
     def mark_exec_submitted(self, job_id) -> None:
         """execution vcjob 제출 직후의 앵커 시각(슬라이스 20 설계 §2.2, 플랜 D1).
@@ -1036,11 +1080,11 @@ class DataJobsRepository:
         return [self._hydrate(r) for r in rows]
 
     def ended_between(self, since: str, before: str) -> list[dict]:
-        """since 이상 before 미만에 마지막으로 바뀐 **성공 아닌** 종단 잡 {job_id, request_id, state, updated_at}, 최근 것부터(job_reclaim 의
+        """since 이상 before 미만에 마지막으로 바뀐 **성공 아닌** 종단 잡 {job_id, request_id, state, updated_at, exec_unsettled_at}, 최근 것부터(job_reclaim 의
         후보 -- idx_data_jobs_state, 20만 행에 0.3초). JSON 칸은 읽지 않는다: 깨진 행 하나가 그물 전체를 멈추지 않게."""
         states = sorted(s.value for s in TERMINAL_DATA_JOB_STATES - {DataJobState.SUCCEEDED})
         return self._db.query(
-            f"""SELECT job_id, request_id, state, updated_at FROM data_jobs
+            f"""SELECT job_id, request_id, state, updated_at, exec_unsettled_at FROM data_jobs
                 WHERE state IN ({", ".join(f":s{i}" for i in range(len(states)))}) AND updated_at >= :since AND updated_at < :before
                 ORDER BY updated_at DESC, job_id""",
             {**{f"s{i}": v for i, v in enumerate(states)}, "since": since, "before": before})
@@ -1051,8 +1095,8 @@ class DataJobsRepository:
         SQL 로 거른다. 저장된 경로가 정규화된 모양(domain.validate_relative_path)이라고 보고 비교한다 -- '..' 같은 변조 행은 실행 vcjob 을 내기 전에
         stepper 가 끊으므로 남은 작업이 있을 수 없다. JSON 칸은 읽지 않는다(깨진 행 하나가 다른 잡을 막지 않게).
 
-        기록이 지워진 잡(deleted = 1, purged_jobs)도 같은 조건으로 본다 -- 정리 루프가 클러스터에 남은 것이 없음을 확인할 때까지(stage 'k8s'). 한
-        문장으로 읽으므로 그 사이에 커밋된 삭제가 잡을 양쪽 모두에서 숨기지 못한다."""
+        기록이 지워진 잡(purged_jobs -- 실행이 남아 있을 수 있는 것만 담긴다)은 상태를 가리지 않고 본다 -- 정리 루프가 클러스터에 남은
+        것이 없음을 확인할 때까지(stage 'k8s'). 한 문장으로 읽으므로 그 사이에 커밋된 삭제가 잡을 양쪽 모두에서 숨기지 못한다."""
         states = sorted(s.value for s in TERMINAL_DATA_JOB_STATES - {DataJobState.SUCCEEDED})
         params, conds = {f"t{i}": v for i, v in enumerate(states)}, []
         for i, (_, storage, path) in enumerate(sides):
@@ -1068,12 +1112,13 @@ class DataJobsRepository:
                 ("storage_name", "target"), ("source_storage", "source"), ("destination_storage", "destination"))]
         if not conds:
             return []
-        cols = "job_id, request_id, operation, tool, state, storage_name, target, source_storage, source, destination_storage, destination, updated_at"
-        where = f"""state IN ({", ".join(f":t{i}" for i in range(len(states)))}) AND updated_at >= :since AND ({" OR ".join(conds)})"""
+        cols = ("job_id, request_id, operation, tool, state, storage_name, target, source_storage, source, destination_storage, destination, "
+                "updated_at, exec_unsettled_at")
+        where = f"""updated_at >= :since AND ({" OR ".join(conds)})"""
         return self._db.query(
-            f"""SELECT {cols}, 0 AS deleted FROM data_jobs WHERE {where}
+            f"""SELECT {cols} FROM data_jobs WHERE state IN ({", ".join(f":t{i}" for i in range(len(states)))}) AND {where}
                 UNION ALL
-                SELECT {cols}, 1 AS deleted FROM purged_jobs
+                SELECT {cols} FROM purged_jobs
                 WHERE {where} AND request_id IN (SELECT request_id FROM request_purges WHERE stage = 'k8s')
                 ORDER BY updated_at, job_id""", {**params, "since": since})
 

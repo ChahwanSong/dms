@@ -185,7 +185,7 @@ _JOB_COLUMNS = ("job_id, request_id, tool, operation, state, reason_code, storag
                 "destination_storage, source, destination, target, worker_pool, files_count, bytes_count, "
                 "artifact_uri, phase_refs, created_at, updated_at")
 _PURGED_JOB_COLUMNS = ("job_id, request_id, operation, tool, storage_name, target, source_storage, source, "
-                       "destination_storage, destination, state, updated_at")
+                       "destination_storage, destination, state, updated_at, exec_unsettled_at")
 _ROW_COLUMNS = ("request_id, jobs, artifact_base, stage, outcomes, attempts, last_error, next_attempt_at, "
                 "requested_by, requested_at, updated_at, kind, purge_group")
 # 아웃박스 행 종류(request_purges.kind): NULL = 요청 삭제(원래 의미), EXPIRY_KIND = 결과 파일 자동 만료(모듈 docstring).
@@ -553,9 +553,10 @@ class RequestPurgesRepository:
             self._in("DELETE FROM state_transitions WHERE entity_kind = :k AND entity_id IN ({})",
                      ids, {"k": kind})
         self._in("DELETE FROM scan_report_digests WHERE job_id IN ({})", job_ids)
-        # 성공 아닌 잡은 종단이어도 그 실행이 클러스터에 남아 있을 수 있다 -- 겹치는 새 작업이 기다리게 경로를 남긴다(ended_overlapping).
+        # 성공 아닌 잡은 종단이어도 그 실행이 클러스터에 남아 있을 수 있다 -- 겹치는 새 작업이 기다리게 경로를 남긴다(ended_overlapping). 성공한 잡도
+        # 답 없이 끊긴 create 가 앞서 있었으면 남긴다: 끝난 vcjob 이 이름을 쥐고 있는 동안은 409 로 막히지만, 지우면 그것이 새로 뜬다.
         self._in(f"INSERT INTO purged_jobs ({_PURGED_JOB_COLUMNS}) SELECT {_PURGED_JOB_COLUMNS} FROM data_jobs "
-                 "WHERE request_id IN ({}) AND state <> :ok ON CONFLICT (job_id) DO NOTHING", rids,
+                 "WHERE request_id IN ({}) AND (state <> :ok OR exec_unsettled_at IS NOT NULL) ON CONFLICT (job_id) DO NOTHING", rids,
                  {"ok": DataJobState.SUCCEEDED.value})
         self._in("DELETE FROM data_jobs WHERE request_id IN ({})", rids)
         self._in("DELETE FROM plans WHERE request_id IN ({})", rids)
@@ -1904,6 +1905,11 @@ class RequestPurgesRepository:
         self._db.execute(
             """UPDATE request_purges SET next_attempt_at = '1' || substr(next_attempt_at, 2)
                WHERE request_id = :r AND stage = 'k8s' AND next_attempt_at <= :now""", {"r": request_id, "now": now or utc_now_iso()})
+
+    def unsettled_submits(self, request_id) -> list:
+        """지운 요청의 잡들이 답을 받지 못한 실행 create 를 보낸 시각들(purged_jobs.exec_unsettled_at -- execution.submit_unsettled 의 재료)."""
+        return [r["exec_unsettled_at"] for r in self._db.query(
+            "SELECT exec_unsettled_at FROM purged_jobs WHERE request_id = :r AND exec_unsettled_at IS NOT NULL", {"r": request_id})]
 
     def in_stage(self, stage) -> list[dict]:
         rows = self._db.query(

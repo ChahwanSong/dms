@@ -180,11 +180,14 @@ test("배치 대기의 미리보기 마친 자식(held)·실행 전 재점검을
                         expires_at: "2026-10-17T00:00:00Z", expires_in_seconds: 3000 } }),
       entry({ stage: "preflight", request_id: "req-xpf-000000000004", job_id: "j4", wait_seconds: 120,
               detail: { exec_preflight: true } }),
+      entry({ stage: "preflight", request_id: "req-xpf-000000000005", job_id: "j5", wait_seconds: 90,
+              detail: { exec_preflight: true, path_hold: true } }),
     ] });
   const strip = await screen.findByTestId("queue-stage-batch");
   expect(within(strip).getByText("미리보기 마친 항목 996")).toBeInTheDocument();
   expect(screen.getByText("확인됨 · 실행 차례 996건 · 동시 실행 상한 4 · 만료까지 50분")).toBeInTheDocument();
   expect(screen.getByText("실행 전 재점검")).toBeInTheDocument();
+  expect(screen.getByText("앞선 작업 대기")).toBeInTheDocument();
 });
 
 test("일시중단한 배치의 자식은 확인·실행 차례 대기가 아니라 「배치 일시중단 중」으로 말한다 (2026-12-12)", async () => {

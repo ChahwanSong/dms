@@ -47,10 +47,11 @@ def _job(repos, db, rid, job, *, created):
     jid = repos.data_jobs.create_job(rid, "p", operation="sync", priority="mid", options={}, tool="dsync", worker_pool={},
                                      precondition={}, actor="t")
     db.execute("DELETE FROM state_transitions WHERE entity_id = :j", {"j": jid})
-    db.execute("""UPDATE data_jobs SET state = :s, reason_code = :r, created_at = :c, exec_submitted_at = :e, sched_wait_seconds = :w
-                   WHERE job_id = :j""",
+    db.execute("""UPDATE data_jobs SET state = :s, reason_code = :r, created_at = :c, exec_submitted_at = :e, sched_wait_seconds = :w,
+                          path_hold_at = :ha, path_hold_seconds = :hs, phase_refs = :refs WHERE job_id = :j""",
                {"j": jid, "s": job["state"], "r": job.get("reason_code"), "c": created, "e": job["exec_submitted_at"],
-                "w": job["sched_wait_seconds"]})
+                "w": job["sched_wait_seconds"], "ha": job.get("path_hold_at"), "hs": job.get("path_hold_seconds"),
+                "refs": json.dumps(job.get("phase_refs"))})
     for t in job["transitions"]:
         db.execute("""INSERT INTO state_transitions (entity_kind, entity_id, from_state, to_state, actor, at)
                       VALUES ('data_job', :j, NULL, :s, 't', :a)""", {"j": jid, "s": t["to_state"], "a": t["at"]})
@@ -98,14 +99,16 @@ def test_shared_cases_through_the_database(repos, db, monkeypatch, case):
     if case["expect"] is None:
         assert (got["attempts"], got["unknown"], got["phases"], got["started_at"]) == (1, 1, [], None)
         return
-    # 시도가 하나면 단계마다 구간이 하나다 -- 그대로 segments 다.
+    # 시도가 하나면 단계마다 구간이 하나다 -- 흐름 순으로 늘어놓은 segments 다(앞선 작업 대기만 점검 뒤에 올 수 있다).
     segments = [[p["key"], *p["spans"][0]] for p in got["phases"]]
-    assert segments == case["expect"]["segments"]
+    want = case["expect"]["segments"]
+    assert segments == sorted(want, key=lambda s: SHARED["phases"].index(s[0]))
     assert [p["key"] for p in got["phases"] if p["unsplit"]] == (["execution"] if case["expect"]["unsplit"] else [])
     assert got["live"] == int(case["expect"]["live"]) and (got["ended_at"] is None) == case["expect"]["live"]
     # 겹침도 빈틈도 없다: 합 = 전체 시간
-    assert sum(e - s for _, s, e in segments) == got["wall_s"] == got["span_s"] == segments[-1][2]
-    assert [p["live"] for p in got["phases"]] == [0] * (len(segments) - 1) + [int(case["expect"]["live"])]
+    assert sum(e - s for _, s, e in segments) == got["wall_s"] == got["span_s"] == want[-1][2]
+    assert [p["key"] for p in got["phases"] if p["live"]] == ([want[-1][0]] if case["expect"]["live"] else [])
+    assert [s["phase"] for s in got["slowest"]] in ([], [want[-1][0]])
 
 
 def test_wall_is_the_union_and_sum_is_the_total(repos, db, monkeypatch):
@@ -304,3 +307,13 @@ def test_items_carry_the_request_created_at(repos, db):
     bid = _batch(repos, 2)
     _child(repos, db, bid, 0, created=at(7))
     assert [i["request_created_at"] for i in repos.batches.list_items_detail(bid)] == [at(7), None]
+
+
+def test_one_unreadable_phase_refs_does_not_take_the_whole_batch_down(repos, db):
+    bid = _batch(repos, 1)
+    rid = _child(repos, db, bid, 0, created=at(0), job={"state": "Executing", "exec_submitted_at": None, "sched_wait_seconds": None,
+                 "path_hold_at": at(20), "transitions": [{"to_state": "Preflight", "at": at(3)}, {"to_state": "Executing", "at": at(18)},
+                                                                                 {"to_state": "Cancelled", "at": at(100)}]}, state="Cancelled")
+    db.execute("UPDATE data_jobs SET state = 'Cancelled', phase_refs = '{broken' WHERE request_id = :r", {"r": rid})
+    got = repos.batches.timing_overview(bid, created_at=at(0))
+    assert _phase(got, "path_wait")["wall_s"] == 82

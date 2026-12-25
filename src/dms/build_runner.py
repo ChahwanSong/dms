@@ -4,6 +4,7 @@ import logging
 
 from .build_manifests import build_build_pod, build_probe_pod
 from .execution import ExecStatus, ExecutionError, SubmitUndecided
+from .execution_volcano import K8sTransient
 from .repositories.builds import (build_pod_name, build_probe_pod_name,
                                   effective_tag)
 
@@ -76,6 +77,8 @@ class BuildRunner:
                 # 모름을 「없음」으로 접으면 빌드는 Failed 인데 파드는 돌며 이미지를 push 한다(2026-12-25) -- 다음 틱이 같은 이름으로 다시 낸다
                 raise SubmitUndecided(f"{str(exc)[:200]} / {str(unread)[:200]}") from exc
             if not exists:
+                if isinstance(exc, K8sTransient):      # 답 없이 끊긴 create 는 뒤늦게 반영될 수 있다 -- 역시 모름이다(워처의 시한 뒤에 뜨는 것은 막지 못한다)
+                    raise SubmitUndecided(str(exc)[:200]) from exc
                 raise ExecutionError("submit_failed", str(exc)[:200]) from exc
         return ref
 

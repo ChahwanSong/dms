@@ -258,6 +258,10 @@ export interface DataJob {
   exec_submitted_at?: string | null;
   sched_wait_seconds?: number | null;
   submit_wait_seconds?: number | null;
+  // 실행 관문에서 겹치는 앞선 작업을 기다린 시간(2026-12-25): path_hold_seconds = 끝난 기다림의 합(초), path_hold_at = 지금(또는 끝날 때)
+  // 기다리기 시작한 시각. null = 기다린 적 없음(또는 이 칸 이전 잡).
+  path_hold_at?: string | null;
+  path_hold_seconds?: number | null;
   // 결과 파일 자동 만료(2026-10-26, DMS_ARTIFACT_RETENTION_DAYS): 결과 파일 정리를 맡긴 시각. null = 만료 전. 값이 있으면
   // 파일 열람은 410 artifact_expired 이고 목록은 빈 목록 + expired_at 이다 -- 잡의 나머지(상태·요약·전이)는 그대로다.
   artifacts_expired_at?: string | null;
@@ -1116,6 +1120,7 @@ export interface QueueWaitDetail {
   queued?: number; max_concurrency?: number | null;                             // batch
   held?: number | null;                 // batch: 굴러가는 배치의 미리보기 마친 자식 수
   exec_preflight?: boolean;             // preflight: 확인 뒤 실행 전 재점검(실행 vcjob 제출 전)
+  path_hold?: boolean;                  // preflight: 경로가 겹치는 앞선 작업을 기다리는 중
 }
 export interface QueueWaitEntry {
   stage: QueueWaitStage;

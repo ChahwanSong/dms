@@ -200,7 +200,7 @@ test("긴 쉼은 줄여 그리고 그 길이를 적는다", async () => {
   const p = timing(DONE).phases;
   renderCard(timing({ ...DONE, wall_s: 480 + day, span_s: 480 + day, ended_at: "2026-12-16T06:08:00Z", phases: [
     { ...p[1], spans: [[0, 180]] }, { ...p[2], wall_s: day, spans: [[180, 180 + day]] }, { ...p[3], spans: [[180 + day, 480 + day]] }] }), "Completed");
-  expect(await screen.findByText("끊긴 자리(//)는 확인·차례를 기다리거나 쉰 시간(20시간)을 줄여 그린 것입니다.")).toBeInTheDocument();
+  expect(await screen.findByText("끊긴 자리(//)는 확인·차례나 앞선 작업을 기다리거나 쉰 시간(20시간)을 줄여 그린 것입니다.")).toBeInTheDocument();
   expect(screen.getByText("2026-12-15 19:00:00 시작 → 12-16 15:08:00 끝")).toBeInTheDocument();       // 날이 넘어가면 날짜도
 });
 

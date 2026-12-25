@@ -52,6 +52,7 @@ from .artifact_base import (PROCESS_RUNNER, availability_check, identity_job_ids
 from .artifact_files import JOB_ID_RE
 from .artifact_trash import TrashError
 from .db import iso_epoch, utc_now_iso
+from .execution import submit_unsettled
 from .purge_runner import MAX_PURGE_NAMES, PurgeError
 from .repositories.node_exclusions import blocked_nodes, k8s_unschedulable
 from .repositories.request_purges import EXPIRY_KIND, STAGES
@@ -218,6 +219,7 @@ class RequestPurger:
 
     def _step_k8s(self, row) -> str:
         rid = row["request_id"]
+        asked = self._clock()                  # 느린 스윕이 창 안에서 본 「없음」을 창 밖의 시각으로 재지 않게(submit_unsettled)
         deleted = remaining = 0
         rejected = []
         for job in row["jobs"]:
@@ -255,6 +257,11 @@ class RequestPurger:
         if waited is None:
             outcomes[K8S_SINCE] = now
             waited = 0
+        if remaining == 0 and any(submit_unsettled(t, asked) for t in self._purges.unsettled_submits(rid)):
+            # 답 없이 끊긴 실행 create 가 뒤늦게 뜰 수 있다 -- 이 단계를 떠나면 그것을 지울 사람도, 겹치는 새 작업을 기다리게 할 기록도 없다.
+            outcomes.pop(K8S_SINCE, None)
+            self._purges.defer(rid, seconds=self._interval, reason_code=None, outcomes=outcomes, now=now)
+            return "k8s"
         if remaining == 0:
             outcomes.pop(K8S_SINCE, None)  # 스탬프는 k8s 단계에 있는 동안만 -- 다시 k8s 로 오면 새로 잰다
             if rejected:

@@ -363,6 +363,35 @@ def test_undecided_submit_is_retried_next_tick_not_failed(repos):
     assert repos.builds.get(bid)["state"] == "Running"
 
 
+def test_a_submit_that_stays_undecided_ends_as_a_submit_failure_with_its_cause(repos):
+    # 적합성 확인은 통과했는데 create 가 계속 500 으로 거절된다(admission webhook 장애 등). 시한 회수가 「적합성 확인 시간 초과」라고 하면 운영자는
+    # 멀쩡한 노드와 마운트를 뒤진다.
+    bid = _mk(repos)
+    runner = _Runner()
+
+    def undecided(build):
+        raise SubmitUndecided("500 failed calling webhook")
+    runner.submit = undecided
+    at = lambda sec: iso_plus(repos.builds.get(bid)["created_at"], sec)
+    watch = lambda sec: BuildWatcher(repos, runner, preflight_timeout_seconds=180).run_once(now_iso=at(sec))
+    watch(10), watch(20)
+    assert repos.builds.get(bid)["state"] == "Pending"
+    watch(181)
+    row = repos.builds.get(bid)
+    assert (row["state"], row["reason_code"]) == ("Failed", "submit_failed")
+    assert "DMS_PREFLIGHT_OK" in row["log_text"] and row["log_text"].count("500 failed calling webhook") == 1
+    assert f"{BUILD_REF_PREFIX}/dms-build-{bid[:12]}" in runner.terminated
+
+
+def test_the_undecided_note_goes_away_once_the_build_runs(repos):
+    bid = _mk(repos)
+    repos.builds.note_undecided(bid, "read timed out")
+    BuildWatcher(repos, _Runner(status=ExecStatus.RUNNING)).run_once()
+    assert (repos.builds.get(bid)["state"], repos.builds.get(bid)["log_text"]) == ("Running", None)
+    repos.builds.note_undecided(bid, "late")                         # 대기 중이 아니면 쓰지 않는다
+    assert repos.builds.get(bid)["log_text"] is None
+
+
 def test_probe_submit_failure_is_retried_next_tick_not_failed(repos):
     # 2026-09-08 d121 실측: 프로브 create 의 일시 오류(파드는 생겼는데 응답만 잃음)
     # 를 즉시 Failed 로 못박아, 실제 프로브가 찍은 build_proxy_unreachable 대신

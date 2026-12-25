@@ -341,6 +341,13 @@ def _apply_migrations(db: Database) -> None:
             -- -- DataJobsRepository.enter_execution_skipping_preview). JSON {batch_id, by, at, round_seq, env_listed}. NULL = 생략
             -- 승인 없음(미리보기·확인을 거친 잡·단건·scan). confirmed_fingerprint(사람이 본 미리보기 지문)와 다른 칸이다.
             skip_preview_grant TEXT,
+            -- 2026-12-25 결과를 모르는 실행 create 를 마지막으로 보낸 시각(stepper._submit_phase -- 보내기 전에 적고, 답을 받으면 되돌린다).
+            -- 그 vcjob 은 잡이 끝난 뒤에 뜰 수 있다 -- 겹치는 새 작업이 SUBMIT_SETTLE_SECONDS 동안 기다린다. NULL = 없음.
+            exec_unsettled_at TEXT,
+            -- 2026-12-25 실행 관문에서 겹치는 작업을 기다린 시간(배치 소요 시간): path_hold_at = 지금(또는 끝날 때) 기다리기 시작한 시각,
+            -- path_hold_seconds = 끝난 기다림의 합(초). NULL = 기다린 적 없음(또는 이 칸 이전 잡 -- 백필할 원천이 없다).
+            path_hold_at TEXT,
+            path_hold_seconds BIGINT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL)""",
         "CREATE INDEX IF NOT EXISTS idx_data_jobs_state ON data_jobs (state, updated_at)",
@@ -536,7 +543,7 @@ def _apply_migrations(db: Database) -> None:
             updated_at TEXT NOT NULL,
             kind TEXT,
             purge_group TEXT)""",
-        # 지운 요청의 잡 가운데 성공 아닌 종단의 경로(2026-12-25). 지울 때 그 실행이 클러스터에 아직 남아 있을 수 있어, 정리 루프가 없어진 것을
+        # 지운 요청의 잡 가운데 성공 아닌 종단(답 없이 끊긴 실행 create 가 있었으면 성공도)의 경로(2026-12-25). 지울 때 그 실행이 클러스터에 아직 남아 있을 수 있어, 정리 루프가 없어진 것을
         # 확인할 때까지 겹치는 새 작업이 기다리게 한다(data_jobs.ended_overlapping). 아웃박스 행과 함께 지워진다(finish).
         """CREATE TABLE IF NOT EXISTS purged_jobs (
             job_id TEXT PRIMARY KEY,
@@ -550,7 +557,8 @@ def _apply_migrations(db: Database) -> None:
             destination_storage TEXT,
             destination TEXT,
             state TEXT NOT NULL,
-            updated_at TEXT NOT NULL)""",
+            updated_at TEXT NOT NULL,
+            exec_unsettled_at TEXT)""",
         # 배치 단위 삭제의 묘비·진행 장부(2026-11-19 -- repositories/request_purges.py 「백그라운드 경로」). 행 = 컨트롤러
         # batch-delete 루프가 청크로 지우는 중인 배치(배치 행이 없는 dangling 묶음도 이 행이 묘비다). 배치 행이 있으면 그 상태도
         # 'Deleting' 이다(이중 표지). 마무리 트랜잭션이 배치 행·항목과 함께 지운다. batch_id 컬럼이라 BATCH_DELETE_TABLES 에 있다.
@@ -1062,6 +1070,11 @@ def _ensure_columns(db):
         ("data_jobs", "artifacts_expired_at", "TEXT"),
         # 2026-12-08 미리보기 생략 승인 -- 이중 경로 규약. 기배포 행은 NULL = 승인 없음(종전 동작). 백필하지 않는다.
         ("data_jobs", "skip_preview_grant", "TEXT"),
+        # 2026-12-25 늦게 뜨는 실행·관문에서 기다린 시간 -- 이중 경로 규약. 기배포 행은 NULL = 없음(종전 동작).
+        ("data_jobs", "exec_unsettled_at", "TEXT"),
+        ("purged_jobs", "exec_unsettled_at", "TEXT"),
+        ("data_jobs", "path_hold_at", "TEXT"),
+        ("data_jobs", "path_hold_seconds", "BIGINT"),
         ("request_purges", "kind", "TEXT"),
         # 2026-11-19 정리 아웃박스 레인(청크 삭제가 넣은 행 = 그 batch_id, 나머지 NULL -- due() 공평성) -- 이중 경로 규약.
         ("request_purges", "purge_group", "TEXT"),

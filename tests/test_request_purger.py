@@ -1204,3 +1204,35 @@ def test_controller_wires_the_loop_only_with_a_runner(env):
              if l.name == "request-purge"]
     assert run_all_once(loops, e.repos, holder="h1") == {"request-purge": "ok"}
     assert _row(e, rid) is None
+
+
+def test_k8s_stage_stays_while_an_unanswered_submit_may_still_appear(env):
+    # 객체가 없다고 바로 떠나면, 답 없이 끊긴 create 가 뒤늦게 반영됐을 때 지울 사람도 겹치는 새 작업을 기다리게 할 기록도 없다.
+    rid, [jid] = _deleted(env, k8s=False)
+    env.db.execute("""INSERT INTO purged_jobs (job_id, request_id, operation, state, updated_at, exec_unsettled_at)
+                      VALUES (:j, :r, 'scan', 'Failed', '-', :t)""", {"j": jid, "r": rid, "t": utc_now_iso()})
+    assert env.tick()[rid] == "k8s"
+    row = env.repos.request_purges.get(rid)
+    assert (row["stage"], row["last_error"], row["attempts"]) == ("k8s", None, 0)
+    env.k8s.add_vcjob("dms-scan-execution-late", {"dms.io/job-id": jid})
+    env.clock.offset += 60
+    env.tick()
+    assert env.k8s.vcjobs == {}
+    env.clock.offset += 200
+    assert env.tick()[rid] != "k8s"
+
+
+def test_a_slow_sweep_does_not_outlive_the_window_it_looked_in(env, monkeypatch):
+    rid, [jid] = _deleted(env, k8s=False)
+    env.db.execute("""INSERT INTO purged_jobs (job_id, request_id, operation, state, updated_at, exec_unsettled_at)
+                      VALUES (:j, :r, 'scan', 'Failed', '-', :t)""", {"j": jid, "r": rid, "t": utc_now_iso()})
+    sweep = PurgeRunner.sweep
+
+    def slow(*args):
+        out = sweep(*args)
+        env.clock.offset += 200
+        return out
+    monkeypatch.setattr(PurgeRunner, "sweep", slow)
+    assert env.tick()[rid] == "k8s"
+    env.clock.offset += 60
+    assert env.tick()[rid] != "k8s"
