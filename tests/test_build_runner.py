@@ -1,6 +1,6 @@
 import pytest
 from dms.build_runner import BUILD_REF_PREFIX, BuildRunner, StubBuildRunner
-from dms.execution import ExecStatus, ExecutionError
+from dms.execution import ExecStatus, ExecutionError, SubmitUndecided
 
 
 class _FakeK8s:
@@ -174,6 +174,18 @@ def test_submit_failure_with_no_existing_pod_is_still_submit_failed():
     with pytest.raises(ExecutionError) as e:
         _runner(k8s).submit(BUILD)
     assert e.value.reason_code == "submit_failed"
+
+
+def test_submit_is_undecided_when_the_pod_cannot_be_checked(monkeypatch):
+    # 「없음」으로 접으면 빌드는 Failed 인데 파드는 돌며 이미지를 push 한다.
+    k8s = _FakeK8s()
+    k8s.fail_create = True
+
+    def unreadable(*args):
+        raise TimeoutError("read timed out")
+    monkeypatch.setattr(k8s, "get", unreadable)
+    with pytest.raises(SubmitUndecided):
+        _runner(k8s).submit(BUILD)
 
 
 def test_stub_runner_runs_without_a_cluster():

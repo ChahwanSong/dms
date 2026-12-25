@@ -329,7 +329,9 @@ class _FakeQueueReader:
     나오는지 -- 뭉개짐 금지(설계 §4) -- 를 고정한다."""
     _UNSET = object()
 
-    def __init__(self, queue=_UNSET, podgroups=_UNSET):
+    def __init__(self, queue=_UNSET, podgroups=_UNSET, unpicked=()):
+        self._unpicked = unpicked
+        self.asked = []
         self._queue = ({"name": "dms-data", "state": "Open"}
                        if queue is self._UNSET else queue)
         self._podgroups = [] if podgroups is self._UNSET else podgroups
@@ -344,6 +346,10 @@ class _FakeQueueReader:
 
     def read_podgroups(self):
         return self._resolve(self._podgroups)
+
+    def read_unpicked(self, vcjobs):
+        self.asked.append(dict(vcjobs))
+        return list(self._resolve(self._unpicked))
 
 
 def _legacy(body):
@@ -434,7 +440,8 @@ def test_metrics_queue_empty_list_is_not_null(client):
     client.app.state.queue_reader = _FakeQueueReader(queue=None, podgroups=[])
     body = client.get("/api/admin/metrics/queue", headers=ADMIN).json()
     assert _legacy(body) == {"queue": None, "podgroups": []}
-    assert body["pipeline"]["volcano_wait"] == {"count": 0, "oldest_seconds": None}
+    assert body["pipeline"]["volcano_wait"] == {"count": 0, "oldest_seconds": None,
+                                                "unpicked": 0, "unpicked_oldest_seconds": None}
 
 
 def test_metrics_queue_403_on_queue_axis_keeps_podgroups(client):
@@ -557,6 +564,41 @@ def test_metrics_queue_pipeline_counts_and_oldest_ages(client, db):
     assert 7197 <= p["confirm"]["soonest_expiry_seconds"] <= 7200
     assert p["batch"]["count"] == 3 and _near(p["batch"]["oldest_seconds"], 1800)
     assert (p["batch"]["batches"], p["batch"]["preview_ready_batches"]) == (1, 0)
+
+
+def test_metrics_queue_counts_work_volcano_has_not_picked_up(client, db):
+    # 2026-12-25: volcano-controllers 가 멈추면 새 vcjob 은 status 도 PodGroup 도 없다. 예전엔 그 잡이 「Volcano 실행 중」에 세어지고
+    # 대기 표에는 없어, 큐가 멈춘 것을 이 화면으로 알 수 없었다. 이제 Volcano 대기에 세고 그 수를 따로 말한다.
+    repos = Repositories(db)
+    now = utc_now_iso()
+    rid, stuck = _q_job(db, repos, state="Executing", entered_at=iso_plus(now, -400), phase_refs={
+        "preview": "vcjob/dms-sync-preview-aaaaaaaaaaaa", "execution": "vcjob/dms-sync-execution-aaaaaaaaaaaa"})
+    _, moving = _q_job(db, repos, state="PreviewRunning", entered_at=iso_plus(now, -30),
+                       phase_refs={"preview": "vcjob/dms-sync-preview-bbbbbbbbbbbb"})
+    _q_job(db, repos, state="Executing", entered_at=iso_plus(now, -20),        # 실행 전 재점검 -- 물을 vcjob 이 없다
+           phase_refs={"preview": "vcjob/dms-sync-preview-cccccccccccc", "exec_preflight": "pod/x"})
+    pods = [{"name": "p", "phase": "Running", "min_member": 2, "created_at": iso_plus(now, -25),
+             "vcjob": "dms-sync-preview-bbbbbbbbbbbb"}]
+    fresh = [{"vcjob": "dms-sync-execution-aaaaaaaaaaaa", "job_id": stuck, "created_at": iso_plus(now, -390)}]
+    reader = client.app.state.queue_reader = _FakeQueueReader(podgroups=pods, unpicked=fresh)
+    body = _queue(client)
+    p = body["pipeline"]
+    assert reader.asked == [{stuck: "dms-sync-execution-aaaaaaaaaaaa"}]                       # PodGroup 이 있는 잡과 vcjob 이 아직 없는 잡은 묻지 않는다
+    assert (p["volcano_wait"]["count"], p["volcano_wait"]["unpicked"]) == (1, 1)
+    assert _near(p["volcano_wait"]["oldest_seconds"], 390) and _near(p["volcano_wait"]["unpicked_oldest_seconds"], 390)
+    assert p["running"]["count"] == 1 and p["preflight"]["count"] == 1
+    row = next(e for e in body["waiting"] if e["stage"] == "volcano_wait")
+    assert (row["request_id"], row["job_id"]) == (rid, stuck)
+    assert row["detail"] == {"unpicked": True, "vcjob": "dms-sync-execution-aaaaaaaaaaaa", "phase_ref": "execution"}
+    # 못 읽으면 그 수만 모름이다 -- 0 으로 접지 않고, 그 잡은 전처럼 실행 중에 남는다
+    client.app.state.queue_reader = _FakeQueueReader(podgroups=pods, unpicked=RuntimeError("403"))
+    p = _queue(client)["pipeline"]
+    assert (p["volcano_wait"]["count"], p["volcano_wait"]["unpicked"]) == (0, None)
+    assert p["volcano_wait"]["unpicked_oldest_seconds"] is None and p["running"]["count"] == 2
+    # PodGroup 을 못 읽었으면 물을 대상을 알 수 없다 -- 묻지 않고 단계가 통째로 모름이다
+    reader = client.app.state.queue_reader = _FakeQueueReader(podgroups=None, unpicked=fresh)
+    p = _queue(client)["pipeline"]
+    assert p["volcano_wait"] is None and reader.asked == [] and p["running"]["includes_volcano_wait"] is True
 
 
 def test_metrics_queue_waiting_lists_stages_with_request_links(client, db):

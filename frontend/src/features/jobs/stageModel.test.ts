@@ -367,6 +367,18 @@ test("V6 B: 재점검 파드 통과 뒤 실행 제출 관문(Executing→Failed,
   expect(amb.failure).toMatchObject({ step: "exec_preflight", evidence: "gate_ambiguous" });
 });
 
+test("앞선 작업이 클러스터에 남아 시작하지 못했다(previous_work_still_running) = 다음 제출 앞에서 멈췄다, 통과한 단계를 실패로 칠하지 않는다", () => {
+  const base = { state: "Failed", reason_code: "previous_work_still_running", transitions: [...TO_EXEC, t("Executing", "Failed", 1900)] };
+  const refs = { preflight: "pod/a", preview: "vcjob/b" };
+  expect(deriveJobStages(job({ ...base, phase_refs: refs })).failure).toMatchObject({ step: "exec_preflight", evidence: "gate", notStarted: true });
+  const after = job({ ...base, phase_refs: { ...refs, exec_preflight: "pod/c" } });
+  expect(deriveJobStages(after).failure).toMatchObject({ step: "execution", evidence: "gate", notStarted: true });
+  expect(statuses(after)).toMatchObject({ exec_preflight: "done", execution: "failed" });
+  const scan = job({ operation: "scan", state: "Rejected", reason_code: "previous_work_still_running", phase_refs: { preflight: "pod/p" },
+    transitions: [...PRE_TR, t("Preflight", "Rejected", 1900)] });
+  expect(deriveJobStages(scan).failure).toMatchObject({ step: "execution", notStarted: true });
+});
+
 test("V7 C: 컨펌 직후 재점검 파드를 만들기 전 관문(refs 에 exec_preflight 없음) = 재점검 시작 전, 소요 없음", () => {
   const j = job({ state: "Failed", reason_code: "privilege_not_requested", phase_refs: { preflight: "pod/a", preview: "vcjob/b" },
     transitions: [...TO_EXEC, t("Executing", "Failed", 22)] });

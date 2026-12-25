@@ -2,7 +2,7 @@ import pytest
 from dms.build_runner import BUILD_REF_PREFIX, StubBuildRunner
 from dms.build_watcher import BuildWatcher, parse_commit_sha, parse_preflight_reason
 from dms.db import Database, iso_plus, utc_now_iso
-from dms.execution import ExecStatus, ExecutionError
+from dms.execution import ExecStatus, ExecutionError, SubmitUndecided
 from dms.migrations import migrate
 from dms.repositories import Repositories
 
@@ -348,6 +348,21 @@ def test_probe_success_without_ok_marker_waits_for_next_tick(repos):
     assert out == {"submitted": 0, "finished": 0}
 
 
+def test_undecided_submit_is_retried_next_tick_not_failed(repos):
+    bid = _mk(repos)
+    runner = _Runner(status=ExecStatus.RUNNING)
+    real = runner.submit
+
+    def undecided(build):
+        raise SubmitUndecided("read timed out")
+    runner.submit = undecided
+    assert BuildWatcher(repos, runner).run_once() == {"submitted": 0, "finished": 0}
+    assert repos.builds.get(bid)["state"] == "Pending"
+    runner.submit = real
+    BuildWatcher(repos, runner).run_once()
+    assert repos.builds.get(bid)["state"] == "Running"
+
+
 def test_probe_submit_failure_is_retried_next_tick_not_failed(repos):
     # 2026-09-08 d121 실측: 프로브 create 의 일시 오류(파드는 생겼는데 응답만 잃음)
     # 를 즉시 Failed 로 못박아, 실제 프로브가 찍은 build_proxy_unreachable 대신
@@ -390,7 +405,8 @@ def test_pending_build_past_preflight_deadline_is_reclaimed(repos):
     row = repos.builds.get(bid)
     assert (row["state"], row["reason_code"]) == ("Failed", "build_preflight_timeout")
     assert row["log_text"] == "scheduling...\n"    # 회수 전에 로그부터 박제
-    assert runner.terminated == [f"{BUILD_REF_PREFIX}/dms-build-pf-{bid[:12]}"]
+    # 빌드 파드도: 제출 결과를 모른 채(SubmitUndecided) 시한에 닿았으면 떠 있을 수 있다
+    assert runner.terminated == [f"{BUILD_REF_PREFIX}/dms-build-pf-{bid[:12]}", f"{BUILD_REF_PREFIX}/dms-build-{bid[:12]}"]
     assert runner.probe_submitted == []            # 회수 틱에 새 프로브를 만들지 않는다
     assert out["finished"] == 1
 

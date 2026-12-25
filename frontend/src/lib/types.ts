@@ -289,7 +289,8 @@ export interface JobLogs {
     // 얻을 수 없음)은 다른 사실이라 optional 로 뭉개지 않는다.
     pod: string; log: string | null;
     waiting_reason?: string | null;   // live 전용 -- 로그가 없는 "이유"의 별 채널
-    truncated?: boolean;              // archived 전용 -- 파드당 16KB 꼬리 잘림
+    truncated?: boolean;              // 박제 사본 전용 -- 파드당 16KB 꼬리 잘림
+    archived?: boolean;               // source "live" 안에서 이 파드만 사라져 박제 사본으로 채움(2026-12-25)
   }[];
 }
 // sync 진행률(2026-11-26, GET /api/user/jobs/{job_id}/progress?phase=execution|preview): 러너가 실행 중 <phase>/progress.json
@@ -1088,7 +1089,8 @@ export interface QueuePipeline {
   planning: QueueStageStat | null;
   pickup: QueueStageStat | null;
   preflight: QueueStageStat | null;
-  volcano_wait: QueueStageStat | null;
+  // unpicked: Volcano 가 아직 집지 않은 작업 수(count 에 들어 있다, 2026-12-25). null = 못 읽음 -- 0 과 다르다. 옛 응답은 undefined.
+  volcano_wait: (QueueStageStat & { unpicked?: number | null; unpicked_oldest_seconds?: number | null }) | null;
   // includes_volcano_wait: PodGroup 을 못 읽어 Volcano 대기를 빼지 못한 수(화면이 그 사실을 표기한다)
   running: (QueueStageStat & { includes_volcano_wait: boolean }) | null;
   confirm: (QueueStageStat & {
@@ -1107,6 +1109,7 @@ export interface QueueWaitDetail {
   message?: string | null;              // planning: 그 이벤트 message / volcano_wait: condition message
   podgroup?: string | null; phase?: string | null; min_member?: number | null;   // volcano_wait
   reason?: string | null; priority_class?: string | null; phase_ref?: string | null;
+  unpicked?: boolean; vcjob?: string | null;                                     // volcano_wait: 아직 집지 않은 작업(PodGroup 없음)
   expires_at?: string | null; expires_in_seconds?: number | null;              // confirm
   jobs?: number;                        // confirm(배치 묶음): 확인 대기 자식 수
   batch_status?: string | null; batch_name?: string | null;                    // confirm(배치 묶음)·batch

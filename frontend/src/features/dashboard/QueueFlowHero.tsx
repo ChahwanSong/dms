@@ -4,7 +4,7 @@ import { HelpTip } from "../../components/ui/HelpTip";
 import type {
   QueueControl, QueueFlow, QueueFlowEdge, QueueFlowExitStage, QueuePipeline, QueueStage,
 } from "../../lib/types";
-import { STAGE_HELP, STAGE_LABEL, waitText, waitTone, type Tone } from "./queueStage";
+import { STAGE_HELP, STAGE_LABEL, unpickedStuck, waitText, waitTone, type Tone } from "./queueStage";
 
 // 큐 흐름 히어로(2026-10-16, 사용자 지시 「큐 대기가 일종의 파이프라인 이잖아? 계획 대기부터 잡 픽업하고 사전점검하고 ... 이
 // 흐름을 단순히 숫자만 카드형태로 보여쥬는게 아니라, 시각적으로 흐름 형식으로 애니메이션화해서 예쁘고 직관적으로」 + 「대시보드의
@@ -251,10 +251,13 @@ type Lines = { stat: { count: number; oldest_seconds: number | null } | null; to
 
 function stationLines(stage: QueueStage, pipeline: QueuePipeline | null): Lines {
   const stat = pipeline?.[stage] ?? null;
-  const tone = stat && stat.count > 0 ? waitTone(stage, stat.oldest_seconds) : "none";
+  let tone = stat && stat.count > 0 ? waitTone(stage, stat.oldest_seconds) : "none";
   // 0 건이면 「없음」, 모르면 「알 수 없음」 -- 둘을 같은 「—」로 접지 않는다(null ≠ 0).
+  // 집지 않은 작업 수를 못 읽었으면(null) 그 작업은 「실행 중」에 섞여 있다 -- 0 이어도 「대기 없음」이 아니다.
+  const unpickedUnknown = stage === "volcano_wait" && pipeline?.volcano_wait?.unpicked === null;
   let sub: string;
   if (stat === null) sub = "알 수 없음";
+  else if (stat.count === 0 && unpickedUnknown) sub = "집지 않은 작업 수 모름";
   else if (stat.count === 0) sub = stage === "running" ? "없음" : "대기 없음";
   else sub = `${stage === "running" ? "가장 긴" : "가장 오래"} ${waitText(stat.oldest_seconds)}`;
   const extra: string[] = [];
@@ -268,6 +271,13 @@ function stationLines(stage: QueueStage, pipeline: QueuePipeline | null): Lines 
   }
   if (pipeline?.batch && stage === "batch" && pipeline.batch.preview_ready_batches > 0) {
     extra.push(`확인 대기 배치 ${pipeline.batch.preview_ready_batches}`);
+  }
+  const vw = pipeline?.volcano_wait;
+  if (vw && stage === "volcano_wait" && unpickedStuck(vw.unpicked_oldest_seconds)) {
+    extra.push(`집지 않은 작업 ${vw.unpicked}`);
+    if (tone === "none") tone = "attn";
+  } else if (unpickedUnknown && sub !== "집지 않은 작업 수 모름") {
+    extra.push("집지 않은 작업 수 모름");
   }
   if (pipeline?.running && stage === "running" && pipeline.running.includes_volcano_wait) {
     extra.push("Volcano 대기 포함");
@@ -436,7 +446,7 @@ function DoneStation({ flow }: { flow: QueueFlow | null }) {
 }
 
 /** 머리줄 요약 「대기 N · 실행 M · 최근 5분 완료 K」 -- 한 텍스트 노드(대시보드의 정확 일치 「대기」·「실행 중」 타일과 겹치지
- *  않게). 모르는 단계가 섞이면 대기는 하한(+), 흐름을 모르면 완료를 뺀다. 아무것도 모르면 null. PodGroup 을 못 읽어 실행 수에
+ *  않게). 모르는 단계가 섞이거나 Volcano 가 집지 않은 작업 수를 못 읽었으면 대기는 하한(+), 흐름을 모르면 완료를 뺀다. 아무것도 모르면 null. PodGroup 을 못 읽어 실행 수에
  *  Volcano 대기가 섞였으면(includes_volcano_wait) 그 사실을 실행 수 옆에 적는다 -- 역 안의 같은 표기만으로는 맨 위 요약이
  *  과대값을 확정값처럼 말했다(2026-10-16 리뷰). */
 export function flowSummary(pipeline: QueuePipeline | null, flow: QueueFlow | null): string | null {
@@ -444,7 +454,8 @@ export function flowSummary(pipeline: QueuePipeline | null, flow: QueueFlow | nu
   const known = WAIT_STAGES.map((s) => pipeline?.[s] ?? null).filter((s) => s !== null);
   if (known.length > 0) {
     const n = known.reduce((a, s) => a + s.count, 0);
-    parts.push(`대기 ${n}${known.length < WAIT_STAGES.length ? "+" : ""}`);
+    const floor = known.length < WAIT_STAGES.length || pipeline?.volcano_wait?.unpicked === null;
+    parts.push(`대기 ${n}${floor ? "+" : ""}`);
   }
   if (pipeline?.running) {
     parts.push(`실행 ${pipeline.running.count}${pipeline.running.includes_volcano_wait ? "(Volcano 대기 포함)" : ""}`);

@@ -435,8 +435,12 @@ def _launcher_env(spec):
     return env
 
 
+def vcjob_name(operation, phase, job_id) -> str:
+    return f"dms-{operation}-{phase}-{job_id[:12]}"
+
+
 def _job_name(spec):
-    return f"dms-{spec.operation}-{spec.phase}-{spec.job_id[:12]}"
+    return vcjob_name(spec.operation, spec.phase, spec.job_id)
 
 
 def _apply_task_deadlines(spec, tasks):

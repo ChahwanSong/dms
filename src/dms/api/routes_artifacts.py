@@ -223,7 +223,7 @@ def _archived_entries(request, job, phase, tail):
     추가 쿼리가 없다.
 
     "깨짐"에는 모양 불일치도 포함한다(entries 가 리스트가 아님·항목이 dict 가
-    아님·log 이 문자열도 null 도 아님): 그대로 렌더하려 들면 TypeError 로 500 이
+    아님·pod 가 문자열이 아님·log 이 문자열도 null 도 아님): 그대로 렌더하려 들면 TypeError 로 500 이
     되어 **라이브 열람까지 같이 죽는다** -- 폴백 실패가 본 기능을 무너뜨리면
     안 된다."""
     raw = job.get("diag_logs")
@@ -234,7 +234,7 @@ def _archived_entries(request, job, phase, tail):
         entries = doc["entries"]
         archived_phase = doc["phase"]
         if not isinstance(entries, list) or not all(
-                isinstance(e, dict)
+                isinstance(e, dict) and isinstance(e.get("pod"), str)
                 and (e.get("log") is None or isinstance(e.get("log"), str))
                 for e in entries):
             raise TypeError("diag_logs entries shape")
@@ -275,13 +275,22 @@ def get_job_logs(job_id: str, request: Request, phase: str = Query(default="pref
     # 3-튜플 (pod, log, waiting_reason) 계약(슬라이스 25 Task 2).
     live = [{"pod": pod, "log": _render_log(log, tail), "waiting_reason": wr}
             for pod, log, wr in entries]
-    # 슬라이스 25 §2.5: 라이브 우선, 박제 폴백. 폴백 조건은 "빈 목록 또는 전 항목
+    # 슬라이스 25 §2.5: 라이브 우선, 박제 폴백. 통째로 갈아 끼우는 조건은 "빈 목록 또는 전 항목
     # log=None" -- 빈 문자열은 정상값이라 폴백 조건이 아니다(truthy 검사 금지).
     # 종단 잡 로그는 불변이라 두 소스의 내용 충돌은 없다.
-    exhausted = not live or all(e["log"] is None for e in live)
-    if exhausted:
+    missing = [e for e in live if e["log"] is None]
+    if not live or missing:
         archived = _archived_entries(request, job, phase, tail)
         if archived is not None:
-            return {"phase": phase, "ref": ref, "source": "archived",
-                    "entries": archived}
+            if len(missing) == len(live):
+                return {"phase": phase, "ref": ref, "source": "archived",
+                        "entries": archived}
+            # 일부만 사라졌다(2026-12-25): nsync 점검은 파드가 둘(pods/<소스>,<목적지>)이라 한쪽이 실패해 잡이 끝나면 아직
+            # 돌던 다른 쪽을 job_reclaim 이 지운다. 읽히는 파드는 라이브 그대로 두고, 얻을 수 없는 항목만 **같은 이름**의
+            # 박제본으로 채운다. 채운 항목은 archived 로 표시한다 -- 응답의 source 는 "live" 라 항목이 스스로 말해야 한다.
+            saved = {a["pod"]: a for a in archived if a["log"] is not None}
+            for e in missing:
+                copy = saved.get(e["pod"])
+                if copy is not None:
+                    e.update(log=copy["log"], truncated=copy["truncated"], archived=True)
     return {"phase": phase, "ref": ref, "source": "live", "entries": live}

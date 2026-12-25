@@ -147,6 +147,7 @@ describe("합·문구 헬퍼", () => {
   test("isPreToolReason: 도구 시작 전 사유·제출 실패 접두만 참, 도구 실패 사유·일반 실패는 거짓", () => {
     for (const c of ["workers_unreachable", "destination_path_redirected", "source_path_redirected",
       "target_path_redirected", "unknown_tool", "execution_submit_failed:422", "preview_submit_failed:x", "node_excluded_at_step",
+      "previous_work_still_running",
       // dms-k8s 고유: 결과 소유·PV 관문·잡 행 chown 변조(stepper·k8s_access) -- 전부 도구 시작 전
       "chown_not_allowed", "pv_owner_unknown", "pv_owner_changed", "storage_owner_changed", "invalid_storage_owner",
       "pv_moved", "pv_target_outside", "k8s_access_denied", "privileged_not_authorized"]) {

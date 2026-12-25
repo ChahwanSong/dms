@@ -8,7 +8,7 @@ import type {
   QueueControl, QueueFlow, QueuePipeline, QueuePodgroup, QueueStage, QueueWaitEntry, QueueWaitStage,
 } from "../../lib/types";
 import { FlowLegend, QueueFlowHero, flowSummary } from "./QueueFlowHero";
-import { STAGE_LABEL, TEXT_TONE, waitText, waitTone, type Tone } from "./queueStage";
+import { STAGE_LABEL, TEXT_TONE, unpickedStuck, waitText, waitTone, type Tone } from "./queueStage";
 
 // 단계 어휘·색 문턱은 queueStage 로 옮겼다(흐름 히어로와 함께 쓴다) -- 옛 import 경로를 그대로 둔다.
 export { STAGE_LABEL, waitText, waitTone };
@@ -61,7 +61,7 @@ function RequestCell({ e }: { e: QueueWaitEntry }) {
   }
   if (batchLink) return batchLink;
   // 대조되지 않은 PodGroup -- 요청을 지어내지 않고 PodGroup 이름을 그대로 보인다.
-  return <span className="font-mono text-xs text-muted break-all">{e.detail.podgroup ?? "—"}</span>;
+  return <span className="font-mono text-xs text-muted break-all">{e.detail.podgroup ?? e.detail.vcjob ?? "—"}</span>;
 }
 
 // 일시중단한 배치(2026-12-12)의 자식이 아직 남아 보일 때 -- 확인·실행 차례를 기다리는 것이 아니다.
@@ -79,6 +79,10 @@ function noteFor(e: QueueWaitEntry, control: QueueControl | null): { text: strin
       if (control?.drain) return { text: "드레인 중 — 잡이 진행하지 않습니다", tone: "bad" };
       return d.exec_preflight ? { text: "실행 전 재점검", tone: "none" } : { text: "—", tone: "none" };
     case "volcano_wait": {
+      if (d.unpicked) {
+        return { text: `${PHASE_REF_LABEL[d.phase_ref ?? ""] ?? "작업"} vcjob · Volcano 가 아직 집지 않음`,
+                 tone: unpickedStuck(e.wait_seconds) ? "attn" : "none" };
+      }
       const head = [
         d.phase_ref ? `${PHASE_REF_LABEL[d.phase_ref] ?? d.phase_ref} vcjob` : null,
         d.phase, d.min_member != null ? `gang ${d.min_member}` : null, d.reason,
@@ -156,6 +160,8 @@ export function QueueSection() {
   const summary = flowSummary(pipeline, flow);
   const truncated = new Set(Array.isArray(q.data?.waiting_truncated) ? q.data.waiting_truncated : []);
   const state = q.data?.queue?.state ?? null;
+  const unpicked = pipeline?.volcano_wait?.unpicked;
+  const unpickedAge = pipeline?.volcano_wait?.unpicked_oldest_seconds;
 
   const counts = { Pending: 0, Inqueue: 0, Running: 0 };
   for (const pg of pods ?? []) {
@@ -216,6 +222,14 @@ export function QueueSection() {
           {pods !== null && (
             <p className="mt-2.5 text-xs text-muted tabular-nums">
               {`Volcano PodGroup — Pending ${counts.Pending} · Inqueue ${counts.Inqueue} · Running ${counts.Running}`}
+              {/* 집히기 전엔 PodGroup 이 없어 위 셋에 들지 않는다. 0 건(평소)이면 적지 않고, 못 읽었으면(null) 모른다고 적는다. */}
+              {unpicked === null ? " · 아직 집지 않은 작업 수를 읽지 못했습니다"
+                : unpicked !== undefined && unpicked > 0 ? ` · 아직 집지 않은 작업 ${unpicked}` : ""}
+            </p>
+          )}
+          {unpickedStuck(unpickedAge) && (
+            <p role="status" className="mt-1.5 text-sm text-attn break-keep">
+              {`Volcano 가 새 작업 ${unpicked}건을 집지 않고 있습니다(가장 오래 ${waitText(unpickedAge ?? null)}) — volcano-controllers 가 도는지 확인하세요. 작업은 실패하지 않고 기다립니다.`}
             </p>
           )}
           {/* KPI 타일의 「대기」는 잡 Pending 의 무윈도 DB 집계(2026-11-11 -- 예전엔 24h 창), 이 카드는 단계별 라이브 --
@@ -227,7 +241,7 @@ export function QueueSection() {
                 <button type="button" aria-pressed={filter === "all"} className={chipCls(filter === "all")}
                         onClick={() => setFilter("all")}>{`전체 ${waiting.length}`}</button>
                 {WAIT_STAGES.map((s) => {
-                  const n = pipeline?.[s] == null ? "—" : `${byStage(s).length}${truncated.has(s) ? "+" : ""}`;
+                  const n = pipeline?.[s] == null ? "—" : `${byStage(s).length}${truncated.has(s) || (s === "volcano_wait" && unpicked === null) ? "+" : ""}`;
                   return (
                     <button key={s} type="button" aria-pressed={filter === s} className={chipCls(filter === s)}
                             onClick={() => setFilter(s)}>{`${STAGE_LABEL[s]} ${n}`}</button>
@@ -252,7 +266,9 @@ export function QueueSection() {
               )}
               {rows.length === 0 ? (
                 <p className="text-muted text-sm">
-                  {filter === "all" ? "대기 중인 잡이 없습니다."
+                  {unpicked === null && (filter === "all" || filter === "volcano_wait")
+                    ? "읽은 범위에는 대기 중인 잡이 없습니다 — Volcano 가 아직 집지 않은 작업은 빠져 있을 수 있습니다."
+                    : filter === "all" ? "대기 중인 잡이 없습니다."
                     : pipeline?.[filter] == null ? `${STAGE_LABEL[filter]} 정보를 알 수 없습니다.`
                     : `${STAGE_LABEL[filter]} 단계에 대기 중인 항목이 없습니다.`}
                 </p>
@@ -274,7 +290,7 @@ export function QueueSection() {
                       {rows.map((e) => {
                         const note = noteFor(e, control);
                         const tone = waitTone(e.stage, e.wait_seconds);
-                        const key = `${e.stage}:${e.job_id ?? e.request_id ?? e.batch_id ?? e.detail.podgroup}`;
+                        const key = `${e.stage}:${e.job_id ?? e.request_id ?? e.batch_id ?? e.detail.podgroup ?? e.detail.vcjob}`;
                         return (
                           <tr key={key} className="border-t border-black/5 align-top">
                             <td className="py-1 pr-3 whitespace-nowrap text-xs">{STAGE_LABEL[e.stage]}</td>

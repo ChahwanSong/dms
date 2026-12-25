@@ -12,7 +12,7 @@ import logging
 
 from .build_runner import BUILD_REF_PREFIX
 from .db import iso_plus, utc_now_iso
-from .execution import ExecStatus, ExecutionError
+from .execution import ExecStatus, ExecutionError, SubmitUndecided
 from .repositories.builds import build_pod_name, build_probe_pod_name
 
 logger = logging.getLogger(__name__)
@@ -73,7 +73,7 @@ class BuildWatcher:
     def _pf_ref(self, build):
         return f"{BUILD_REF_PREFIX}/{build_probe_pod_name(build['build_id'])}"
 
-    def _reclaim(self, build_id, ref, *, reason_code):
+    def _reclaim(self, build_id, ref, *, reason_code, also=()):
         """로그 박제 -> 파드 삭제 -> Failed 박제. 타임아웃 계열 회수의 공통 순서:
         terminate 를 먼저 하면 유일한 증거(파드 로그)가 함께 사라진다."""
         try:
@@ -82,10 +82,11 @@ class BuildWatcher:
             # 로그 조회 실패로 회수 자체를 막으면 다시 갇힌다 -- None 은 finish 의
             # COALESCE 라 기존 log_text 를 지우지 않는다.
             log_text = None
-        try:
-            self._runner.terminate(ref)
-        except ExecutionError:
-            pass  # best-effort -- 타임아웃 판정 자체는 지켜야 한다
+        for r in (ref, *also):
+            try:
+                self._runner.terminate(r)
+            except ExecutionError:
+                pass  # best-effort -- 타임아웃 판정 자체는 지켜야 한다
         self._repos.builds.finish(build_id, state="Failed",
                                   reason_code=reason_code, log_text=log_text)
 
@@ -101,7 +102,8 @@ class BuildWatcher:
             # 않는다. 프로브가 스케줄조차 안 되는 경우(노드 다운)의 유일한
             # 탈출구다: 프로브의 activeDeadlineSeconds 는 스케줄 후에만 발화한다.
             if pf_cutoff is not None and build["created_at"] < pf_cutoff:
-                self._reclaim(build_id, pf_ref,
+                # 제출 결과를 모른 채(SubmitUndecided) 시한에 닿았으면 빌드 파드가 떠 있을 수 있다 -- 없으면 삭제는 no-op 이다
+                self._reclaim(build_id, pf_ref, also=(self._ref(build),),
                               reason_code="build_preflight_timeout")
                 finished += 1
                 continue
@@ -140,6 +142,9 @@ class BuildWatcher:
                     continue
                 try:
                     self._runner.submit(build)
+                except SubmitUndecided as exc:
+                    logger.warning("build submit undecided build_id=%s: %s", build_id, exc)
+                    continue
                 except ExecutionError as exc:
                     # 빌드 파드 제출 실패는 그대로 Failed -- 단 상세(k8s 오류 문구)를
                     # 로그로 박제해 포탈 /log 에서 "왜"가 보이게 한다(사유 코드만으론

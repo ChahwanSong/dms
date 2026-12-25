@@ -78,7 +78,8 @@ def test_waiting_sort_puts_unknown_ages_last_and_zero_is_a_real_age():
     view = build_queue_view(NOW, pods=pods, planning=None, jobs=None, batches=None)
     assert [e["detail"]["podgroup"] for e in view["waiting"]] == ["pg-old", "pg-zero", "pg-unknown"]
     assert [e["wait_seconds"] for e in view["waiting"]] == [3600, 0, None]
-    assert view["pipeline"]["volcano_wait"] == {"count": 3, "oldest_seconds": 3600}
+    assert view["pipeline"]["volcano_wait"] == {"count": 3, "oldest_seconds": 3600,
+                                                "unpicked": None, "unpicked_oldest_seconds": None}   # 묻지 않음 = 모름
     # 잡 축을 못 읽었으니 「실행 중」은 모름(Volcano 만 읽힘)
     assert view["pipeline"]["running"] is None
 

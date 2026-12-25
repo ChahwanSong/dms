@@ -3,7 +3,7 @@
 import logging
 
 from .build_manifests import build_build_pod, build_probe_pod
-from .execution import ExecStatus, ExecutionError
+from .execution import ExecStatus, ExecutionError, SubmitUndecided
 from .repositories.builds import (build_pod_name, build_probe_pod_name,
                                   effective_tag)
 
@@ -72,8 +72,9 @@ class BuildRunner:
             # Failed로 오기록하지 않는다.
             try:
                 exists = self._k8s.get("Pod", name, self._ns) is not None
-            except Exception:
-                exists = False  # 존재 확인 자체가 실패하면 원래 실패로 폴백
+            except Exception as unread:
+                # 모름을 「없음」으로 접으면 빌드는 Failed 인데 파드는 돌며 이미지를 push 한다(2026-12-25) -- 다음 틱이 같은 이름으로 다시 낸다
+                raise SubmitUndecided(f"{str(exc)[:200]} / {str(unread)[:200]}") from exc
             if not exists:
                 raise ExecutionError("submit_failed", str(exc)[:200]) from exc
         return ref

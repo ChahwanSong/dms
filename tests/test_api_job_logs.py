@@ -225,7 +225,7 @@ def test_partial_live_logs_win_over_archive(client):
     # 실전의 vcjob 은 로그가 있는 launcher 와 이미 사라진 워커 파드가 섞인다 --
     # 폴백 조건은 "전 항목 null"이지 "한 항목이라도 null"이 아니다. 후자면 파드
     # 하나가 없다는 이유로 살아 있는 launcher 라이브 로그가 통째로 박제 사본에
-    # 가려진다. 섞인 목록은 라이브가 이기고, null 항목은 null 로 남는다.
+    # 가려진다. 섞인 목록은 라이브가 이기고, 박제에 같은 이름이 없는 null 항목은 null 로 남는다.
     repos = client.app.state.repos
     rid, jid = _confirmpending_job(repos)
     repos.data_jobs.set_phase_ref(jid, "execution", "vcjob/j1")
@@ -240,6 +240,58 @@ def test_partial_live_logs_win_over_archive(client):
     assert body["entries"] == [
         {"pod": "j-launcher-0", "log": "live tail", "waiting_reason": None},
         {"pod": "j-worker-0", "log": None, "waiting_reason": None}]
+
+
+def test_missing_side_of_a_two_pod_check_is_filled_from_the_archive(client):
+    # 2026-12-25: nsync 점검은 파드가 둘이다. 한쪽이 실패해 잡이 끝나면 아직 돌던 다른 쪽 파드를 job_reclaim 이 지운다 --
+    # 종단 때 그 로그가 박제돼 있는데도 화면은 「더 이상 조회할 수 없습니다」였다. 읽히는 쪽은 라이브 그대로, 사라진 쪽만
+    # 같은 이름의 박제본으로 채우고 그 항목이 사본임을 표시한다.
+    repos = client.app.state.repos
+    rid, jid = _confirmpending_job(repos)
+    ref = "pods/pf-source,pf-destination"
+    repos.data_jobs.set_phase_ref(jid, "preflight", ref)
+    client.app.state.execution_adapter.set_log(
+        ref, [("pf-source", None, None), ("pf-destination", "live side", None)])
+    _archived(client, jid, phase="preflight", entries=[
+        {"pod": "pf-destination", "log": "old copy", "truncated": False},
+        {"pod": "pf-source", "log": "one\ntwo\nthree", "truncated": True}])
+    _login(client, "alice")
+    body = client.get(f"/api/user/jobs/{jid}/logs", params={"phase": "preflight", "tail": 2}).json()
+    assert body["source"] == "live"
+    assert body["entries"] == [
+        {"pod": "pf-source", "log": "two\nthree", "waiting_reason": None, "truncated": True, "archived": True},
+        {"pod": "pf-destination", "log": "live side", "waiting_reason": None}]
+
+
+def test_a_broken_archive_does_not_take_the_live_side_down(client):
+    repos = client.app.state.repos
+    rid, jid = _confirmpending_job(repos)
+    repos.data_jobs.set_phase_ref(jid, "preflight", "pods/a,b")
+    client.app.state.execution_adapter.set_log("pods/a,b", [("a", "live", None), ("b", None, None)])
+    _archived(client, jid, phase="preflight", entries=[{"pod": ["x"], "log": "z", "truncated": False}])
+    _login(client, "alice")
+    r = client.get(f"/api/user/jobs/{jid}/logs", params={"phase": "preflight"})
+    assert r.status_code == 200 and [(e["pod"], e["log"]) for e in r.json()["entries"]] == [("a", "live"), ("b", None)]
+    assert "diag_logs_corrupt" in [e["event_type"] for e in repos.observability.events_for_request(rid)]
+
+
+def test_archived_side_that_was_already_missing_stays_missing(client):
+    # 박제 시점에도 없던 로그(null)와 다른 phase 의 박제는 채우지 않는다. 빈 로그("")는 정상값이라 채운다.
+    repos = client.app.state.repos
+    rid, jid = _confirmpending_job(repos)
+    ref = "pods/a,b,c"
+    for phase in ("preflight", "exec_preflight"):
+        repos.data_jobs.set_phase_ref(jid, phase, ref)
+    client.app.state.execution_adapter.set_log(ref, [("a", "live", None), ("b", None, "ErrImagePull"), ("c", None, None)])
+    _archived(client, jid, phase="preflight", entries=[
+        {"pod": "b", "log": None, "truncated": False}, {"pod": "c", "log": "", "truncated": False}])
+    _login(client, "alice")
+    get = lambda phase: client.get(f"/api/user/jobs/{jid}/logs", params={"phase": phase}).json()["entries"]
+    assert get("preflight") == [
+        {"pod": "a", "log": "live", "waiting_reason": None},
+        {"pod": "b", "log": None, "waiting_reason": "ErrImagePull"},
+        {"pod": "c", "log": "", "waiting_reason": None, "truncated": False, "archived": True}]
+    assert [e["log"] for e in get("exec_preflight")] == ["live", None, None]
 
 
 def test_empty_string_log_is_a_real_value_not_a_fallback_trigger(client):

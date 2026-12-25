@@ -157,6 +157,7 @@ const SUBMIT_GATE = new Set([
   "privilege_not_requested", "chown_name_not_supported", "storage_missing_at_step", "node_excluded_at_step",
   // 노드 CPU 상한(2026-10-16): stepper._clamp_to_node_cpu 가 _build_spec 에서 던진다(제출 직전 관문만 -- 폴링엔 없다).
   "node_cpu_insufficient_at_step",
+  "previous_work_still_running",       // 실행 관문(stepper._leftover_hold) -- 재점검 앞 또는 실행 앞에서 기다리다 끝났다
 ]);
 // 제출된 파드·vcjob 이 아직 스케줄 전(PENDING)일 때 폴링이 던지는 사유(_raise_if_blocked). node_excluded_at_step 은 제출 전
 // 관문과 둘 다라, from_state 만으로는 어느 쪽인지 모른다. identity_changed_at_step 은 이전 버전(큐 대기 LDAP 재확인)의 사유.

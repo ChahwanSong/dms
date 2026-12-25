@@ -163,6 +163,12 @@ function PodHeader({ entry, sticky }: { entry: LogEntry; sticky: boolean }) {
       <span className="font-mono font-medium [overflow-wrap:anywhere]">{entry.pod}</span>
       {entry.pod.includes("-launcher-") && <span className={BADGE}>launcher</span>}
       {entry.pod.startsWith("submit:") && <span className={BADGE}>제출 실패 원문</span>}
+      {/* 다른 파드는 지금 읽은 것인데 이 파드만 사라졌다 -- 전체 머리의 「저장된 사본」이 뜨지 않으므로 여기서 말한다. */}
+      {entry.archived === true && (
+        <span className={BADGE} title="잡 종료 시점에 저장된 사본 — 마지막 16KB">
+          <History className="h-3 w-3" aria-hidden />저장된 사본
+        </span>
+      )}
       {entry.truncated === true && <span className={BADGE}>뒷부분만 표시</span>}
     </div>
   );

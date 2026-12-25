@@ -387,7 +387,8 @@ def test_kubernetes_client_pod_briefs_report_deleting_and_vcjob_briefs():
     class Custom:
         def list_namespaced_custom_object(self, group, version, ns, plural, label_selector, limit, _request_timeout):
             seen["vcjobs"] = (group, version, ns, plural, label_selector)
-            return {"items": [{"metadata": {"name": "v1", "uid": "u-1", "labels": {"dms.io/job-id": "j1"}},
+            return {"items": [{"metadata": {"name": "v1", "uid": "u-1", "labels": {"dms.io/job-id": "j1"},
+                                            "creationTimestamp": "2026-10-07T00:00:00Z"},
                                "status": {"state": {"phase": "Running"}}},
                               {"metadata": {"name": "v2", "deletionTimestamp": "2026-10-08T00:00:00Z"}}]}
 
@@ -396,7 +397,8 @@ def test_kubernetes_client_pod_briefs_report_deleting_and_vcjob_briefs():
     assert [(b["name"], b["deleting"]) for b in briefs] == [("a", False), ("b", True)]
     assert briefs[0]["labels"] == {"dms.io/job-id": "j1"}    # 어느 잡의 파드인지(배치 일시중단의 파드 확인, 2026-12-12)
     assert client.list_vcjob_briefs("dms", "dms.io/job-id=x") == [
-        {"name": "v1", "deleting": False, "uid": "u-1", "labels": {"dms.io/job-id": "j1"}, "phase": "Running"},
-        {"name": "v2", "deleting": True, "uid": None, "labels": {}, "phase": None}]
+        {"name": "v1", "deleting": False, "uid": "u-1", "labels": {"dms.io/job-id": "j1"}, "phase": "Running",
+         "created_at": "2026-10-07T00:00:00Z"},
+        {"name": "v2", "deleting": True, "uid": None, "labels": {}, "phase": None, "created_at": None}]
     assert seen["vcjobs"] == ("batch.volcano.sh", "v1alpha1", "dms", "jobs", "dms.io/job-id=x")
     assert seen["pods"][2] is not None                       # 요청 상한(무제한 블록 금지)

@@ -7,7 +7,7 @@ from ..domain import (DataJobState, RequestState, SKIP_PREVIEW_OPERATIONS, TERMI
 from ..skip_preview import SKIP_PREVIEW_TOOLS, skip_preview_grant
 from .node_exclusions import candidate_nodes
 from .observability import ObservabilityRepository
-from .text_search import contains_pattern
+from .text_search import contains_pattern, prefix_pattern
 
 _JSON_COLUMNS = ("options", "worker_pool", "precondition", "result_summary",
                  "preview_summary", "volcano_job_ref", "phase_refs", "skip_preview_grant")
@@ -706,7 +706,7 @@ class DataJobsRepository:
         그 행을 「돌고 있을 수 있음」으로 보고 겹치는 잡을 계속 보류시킨다, fail-closed).
 
         limit 10 은 역사적 값이다 -- 틱 시간 불변식(한 틱 < 컴포넌트 리스 30s, docs/ARCHITECTURE.md 「stepper claim 순환」)상
-        올리지 않는다. 한 틱의 스텝 수가 limit 에 선형이고 데이터 경로 k8s 호출에는 요청 타임아웃이 없다."""
+        올리지 않는다. 한 틱의 스텝 수가 limit 에 선형이고 데이터 경로 k8s create 에는 요청 타임아웃이 없다."""
         placeholders = ", ".join(f":s{i}" for i in range(len(self._STEPPABLE_STATES)))
         params = {f"s{i}": v for i, v in enumerate(self._STEPPABLE_STATES)}
         params["n"] = limit
@@ -1044,6 +1044,32 @@ class DataJobsRepository:
                 WHERE state IN ({", ".join(f":s{i}" for i in range(len(states)))}) AND updated_at >= :since AND updated_at < :before
                 ORDER BY updated_at DESC, job_id""",
             {**{f"s{i}": v for i, v in enumerate(states)}, "since": since, "before": before})
+
+    def ended_overlapping(self, sides, *, since: str) -> list[dict]:
+        """since 뒤에 끝난 **성공 아닌** 잡 가운데 경로가 sides(domain.overlap_sides 모양 -- (쪽, 스토리지, 경로))의 어느 쪽과든 겹치는 것(같음·조상·
+        자손), 먼저 끝난 것부터(stepper._leftover_hold 의 후보 -- 쪽끼리의 규칙은 호출자가 다시 본다). 취소된 배치의 자식이 수만 건일 수 있어 경로를
+        SQL 로 거른다. 저장된 경로가 정규화된 모양(domain.validate_relative_path)이라고 보고 비교한다 -- '..' 같은 변조 행은 실행 vcjob 을 내기 전에
+        stepper 가 끊으므로 남은 작업이 있을 수 없다. JSON 칸은 읽지 않는다(깨진 행 하나가 다른 잡을 막지 않게)."""
+        states = sorted(s.value for s in TERMINAL_DATA_JOB_STATES - {DataJobState.SUCCEEDED})
+        params, conds = {f"t{i}": v for i, v in enumerate(states)}, []
+        for i, (_, storage, path) in enumerate(sides):
+            params[f"s{i}"] = storage
+            match = ""
+            if path:                             # "" = 스토리지 전체 -- 그 스토리지의 모든 경로와 겹친다
+                parts = path.split("/")
+                above = ["", "."] + ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
+                params.update({f"a{i}_{n}": v for n, v in enumerate(above)})
+                params[f"b{i}"] = prefix_pattern(path + "/")
+                match = f" AND ({{p}} IN ({', '.join(f':a{i}_{n}' for n in range(len(above)))}) OR {{p}} LIKE :b{i} ESCAPE '\\')"
+            conds += [f"({name} = :s{i}{match.format(p=col)})" for name, col in (
+                ("storage_name", "target"), ("source_storage", "source"), ("destination_storage", "destination"))]
+        if not conds:
+            return []
+        return self._db.query(
+            f"""SELECT job_id, request_id, operation, tool, state, storage_name, target, source_storage, source,
+                       destination_storage, destination FROM data_jobs
+                WHERE state IN ({", ".join(f":t{i}" for i in range(len(states)))}) AND updated_at >= :since AND ({" OR ".join(conds)})
+                ORDER BY updated_at, job_id""", {**params, "since": since})
 
     def mark_pods_gc(self, job_id, *, now_iso: str | None = None) -> None:
         """pod_gc 가 이 잡의 파드·vcjob 정리를 마쳤다(다시 보지 않는다). updated_at 은 건드리지 않는다 -- 그 축은 다른 집계·

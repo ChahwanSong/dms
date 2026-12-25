@@ -22,6 +22,8 @@ export const REASON_MESSAGES: Record<string, string> = {
   // 몇 초짜리라 넘겼다면 스토리지·노드 쪽 이상이 먼저다. 점검은 데이터를 바꾸지 않는다.
   preflight_timed_out: "사전 점검이 제한 시간을 넘겼습니다 — 스토리지 응답이 멈췄거나 노드에 이상이 있을 수 있습니다(데이터는 바뀌지 않았습니다). 잠시 뒤 다시 신청하세요",
   execution_recheck_timed_out: "실행 직전 재점검이 제한 시간을 넘겨 실행하지 않았습니다 — 스토리지 응답이 멈췄거나 노드에 이상이 있을 수 있습니다(데이터는 바뀌지 않았습니다)",
+  // 실행 관문(stepper._leftover_hold, 2026-12-25): 앞서 취소·실패한 작업의 실행이 30분 넘게 클러스터에 남아 있다(죽은 노드·멈춘 마운트).
+  previous_work_still_running: "같은 경로를 쓰던 앞선 작업이 클러스터에서 사라지지 않아 시작하지 않았습니다(데이터는 바뀌지 않았습니다) — 관리자가 남은 작업을 정리한 뒤 다시 신청하세요(어느 작업인지는 진단 이벤트에 있습니다)",
   // preflight 스크립트(execution_manifests._preflight_script)가 찍는 마커 사유 —
   // 스테퍼가 화이트리스트(PREFLIGHT_REASONS)로만 잡 사유로 승격한다. 승격이 없던
   // 동안 이 다섯은 전부 preflight_failed 로 뭉개져 화면에서 구분되지 않았다.

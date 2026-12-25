@@ -127,6 +127,10 @@ class StubExecutionAdapter:
         # 스텁의 종료는 즉시다(execution_volcano.jobs_still_in_cluster 의 짝).
         return set()
 
+    def unfinished_executions(self, jobs) -> dict:
+        # 스텁의 종료는 즉시다(execution_volcano.unfinished_executions 의 짝).
+        return {}
+
     def terminate(self, ref: str) -> None:
         if ref in self._fail_terminate_refs:
             raise ExecutionError("terminate_failed", ref)

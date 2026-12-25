@@ -388,3 +388,52 @@ test("고리 점선은 그 다리에 흐름이 있을 때만 흐른다 -- 내려
   expect(dash(confirm)).toHaveLength(0);
   expect(particles(confirm)).toHaveLength(0);
 });
+
+// 2026-12-25: Volcano 가 집지 않은 작업은 PodGroup 이 없어 PodGroup 세 숫자에 들지 않는다.
+const withUnpicked = (unpicked: number | null, age: number | null) => ({
+  ...FULL,
+  pipeline: { ...PIPE, volcano_wait: { count: 3, oldest_seconds: age, unpicked, unpicked_oldest_seconds: age } },
+  waiting: [entry({ stage: "volcano_wait", request_id: "req-stuck-0000000009", job_id: "j9", wait_seconds: age,
+                    detail: { unpicked: true, vcjob: "dms-sync-execution-j9", phase_ref: "execution" } })],
+});
+
+test("Volcano 가 1분 넘게 집지 않은 작업: 수와 나이, 확인할 곳을 말하고 역에 색을 낸다", async () => {
+  renderQueue(withUnpicked(2, 200));
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "Volcano 가 새 작업 2건을 집지 않고 있습니다(가장 오래 3분 20초) — volcano-controllers 가 도는지 확인하세요.");
+  expect(screen.getByText(/^Volcano PodGroup — .* · 아직 집지 않은 작업 2$/)).toBeInTheDocument();
+  const station = screen.getByTestId("queue-stage-volcano_wait");
+  expect(station).toHaveAttribute("data-tone", "attn");
+  expect(within(station).getByText(/집지 않은 작업/)).toHaveTextContent("집지 않은 작업 2");
+  expect(screen.getByText("실행 vcjob · Volcano 가 아직 집지 않음").className).toContain("text-attn");
+});
+
+test("막 낸 작업(몇 초)은 수만 보이고 알리지 않는다 · 0 건이면 적지 않는다", async () => {
+  const { unmount } = renderQueue(withUnpicked(1, 3));
+  expect(await screen.findByText(/아직 집지 않은 작업 1$/)).toBeInTheDocument();
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.getByTestId("queue-stage-volcano_wait")).toHaveAttribute("data-tone", "none");
+  expect(screen.getByText("실행 vcjob · Volcano 가 아직 집지 않음").className).not.toContain("text-attn");
+  unmount();
+  renderQueue(withUnpicked(0, null));
+  expect(await screen.findByText(/^Volcano PodGroup — /)).toHaveTextContent(/Running 1$/);
+  expect(screen.getByText(/^대기 \d+ · 실행/)).toBeInTheDocument();       // 읽었다 -- 하한이 아니다
+});
+
+test("집지 않은 작업 수를 못 읽으면(null) 0 이 아니라 모른다고 말한다 -- 역도, 맨 위 요약도", async () => {
+  const wait = { count: 3, oldest_seconds: null, unpicked: null, unpicked_oldest_seconds: null };
+  const { unmount } = renderQueue({ ...FULL, pipeline: { ...PIPE, volcano_wait: wait } });
+  expect(await screen.findByText(/아직 집지 않은 작업 수를 읽지 못했습니다$/)).toBeInTheDocument();
+  expect(screen.queryByRole("status")).toBeNull();
+  const station = () => within(screen.getByTestId("queue-stage-volcano_wait"));
+  expect(station().getByText("집지 않은 작업 수 모름")).toBeInTheDocument();
+  expect(screen.getByText(/^대기 \d+\+ · 실행/)).toBeInTheDocument();
+  unmount();
+  renderQueue({ ...FULL, pipeline: { ...PIPE, volcano_wait: { ...wait, count: 0 } }, waiting: [] });
+  await screen.findByText(/아직 집지 않은 작업 수를 읽지 못했습니다$/);
+  expect(screen.getByRole("button", { name: "Volcano 대기 0+" })).toBeInTheDocument();
+  expect(screen.queryByText("대기 중인 잡이 없습니다.")).toBeNull();
+  expect(screen.getByText(/아직 집지 않은 작업은 빠져 있을 수 있습니다\.$/)).toBeInTheDocument();
+  expect(station().getByText("집지 않은 작업 수 모름")).toBeInTheDocument();
+  expect(station().queryByText("대기 없음")).toBeNull();
+});

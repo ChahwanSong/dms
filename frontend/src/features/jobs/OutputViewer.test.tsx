@@ -211,3 +211,18 @@ test("splitLines·logSaveText: 끝 줄바꿈은 줄이 아니고, 빈 문자열�
   expect(logSaveText({ phase: "p", ref: null, source: "archived", entries: [{ pod: "x", log: "" }] }))
     .toBe("===== x =====\n");
 });
+
+test("한쪽 파드만 사라진 라이브 로그: 채운 쪽에만 「저장된 사본」, 전체 사본 안내는 없다", async () => {
+  server.use(logsReply([
+    { pod: "pf-source", log: "saved text", waiting_reason: null, truncated: true, archived: true },
+    { pod: "pf-destination", log: "live text", waiting_reason: null },
+  ], "live"));
+  const { container } = renderViewer(LOG);
+  expect(await screen.findByText("saved text")).toBeInTheDocument();
+  const section = (pod: string) => container.querySelector<HTMLElement>(`[data-pod="${pod}"]`)!;
+  expect(within(section("pf-source")).getByText("저장된 사본")).toBeInTheDocument();
+  expect(within(section("pf-source")).getByText("뒷부분만 표시")).toBeInTheDocument();
+  expect(within(section("pf-destination")).queryByText("저장된 사본")).toBeNull();
+  expect(screen.getAllByText("저장된 사본")).toHaveLength(1);
+  expect(screen.queryByText("잡 종료 시점에 저장된 사본 — 파드당 마지막 16KB")).toBeNull();
+});

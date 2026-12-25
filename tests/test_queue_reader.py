@@ -5,10 +5,11 @@
 KubernetesClient 쪽은 test_k8s_read_pod_log.py 와 같은 인스턴스 페이크 주입으로
 kwargs(_request_timeout)와 좌표를 못박는다 -- .venv 에 kubernetes 가 없어 실제
 ApiException 타입은 만들 수 없고, 클라이언트가 보는 것도 status 속성뿐이다."""
+import sys
+
 import pytest
 
-from dms.execution_volcano import (KubernetesClient,
-                                   ROLLOUT_REQUEST_TIMEOUT_SECONDS)
+from dms.execution_volcano import (KubernetesClient, ROLLOUT_REQUEST_TIMEOUT_SECONDS, vcjob_brief)
 from dms.queue_reader import (CONDITION_MESSAGE_MAX, DMS_QUEUE, StubQueueReader,
                               VolcanoQueueReader)
 
@@ -228,3 +229,78 @@ def test_404_folds_to_none_but_403_raises():
         _k8s(_FakeCustom(fail_status=403)).get_queue("dms-data")
     with pytest.raises(RuntimeError):
         _k8s(_FakeCustom(fail_status=403)).list_podgroups("dms")
+
+
+class _VcjobK8s:
+    def __init__(self, items):
+        self.items, self.gets, self.selectors = items, [], []
+
+    def _found(self, want):
+        if isinstance(self.items, Exception):
+            raise self.items
+        return [i for i in self.items if want(i)]
+
+    def get(self, kind, name, namespace):
+        self.gets.append((kind, name, namespace))
+        return next(iter(self._found(lambda i: i["metadata"]["name"] == name)), None)
+
+    def list_vcjob_briefs(self, namespace, selector):
+        self.selectors.append((namespace, selector))
+        return [vcjob_brief(i) for i in self._found(lambda i: "(" not in selector or i["metadata"]["labels"]["dms.io/job-id"] in selector)]
+
+
+def _vc(job_id, phase=None, **meta):
+    return {"metadata": {"name": f"dms-sync-execution-{job_id}", "labels": {"dms.io/job-id": job_id},
+                         "creationTimestamp": "2026-12-25T00:00:00Z", **meta},
+            **({"status": {"state": {"phase": phase}}} if phase else {})}
+
+
+def _names(*job_ids):
+    return {j: f"dms-sync-execution-{j}" for j in job_ids}
+
+
+def test_read_unpicked_returns_only_work_without_a_status():
+    items = [_vc("a1"), _vc("a2", "Pending"), _vc("a3", "Completed"), _vc("a4", deletionTimestamp="2026-12-25T00:00:01Z"),
+             _vc("a6", labels={"dms.io/job-id": "other"})]
+    k8s = _VcjobK8s(items)
+    asked = _names("a4", "a3", "a2", "a1", "a5", "a6", "x,y in (z)")           # a5 = 이미 없다, a6 = 이름만 같은 남의 것
+    want = [{"vcjob": "dms-sync-execution-a1", "job_id": "a1", "created_at": "2026-12-25T00:00:00Z"}]
+    assert VolcanoQueueReader(k8s, namespace="dms").read_unpicked(asked) == want
+    # 몇 개면 이름으로 읽는다 -- 라벨 목록은 하루치 끝난 vcjob 을 apiserver 가 전부 훑게 한다(5초 폴링). 라벨 값이 될 수 없는 id 는 묻지 않는다.
+    assert k8s.selectors == [] and {n for _, n, _ in k8s.gets} == {f"dms-sync-execution-a{i}" for i in range(1, 7)}
+    many = {**asked, **_names(*(f"n{i}" for i in range(20)))}
+    assert VolcanoQueueReader(k8s, namespace="dms").read_unpicked(many) == want
+    assert len(k8s.selectors) == 1 and "x,y" not in k8s.selectors[0][1]
+
+
+@pytest.mark.parametrize("count, lists", [(0, []), (10, []), (11, [11]), (250, [100, 100, 50]), (301, [1])])
+def test_read_unpicked_finds_everything_whatever_the_count(count, lists):
+    ids = [f"j{i:04d}" for i in range(count)]
+    k8s = _VcjobK8s([_vc(i) for i in ids])
+    assert len(VolcanoQueueReader(k8s, namespace="dms").read_unpicked(_names(*ids))) == count
+    assert [sel.count(",") + 1 for _, sel in k8s.selectors] == lists             # 301 = 라벨이 있는 것 전부를 한 번에
+
+
+def test_read_unpicked_raises_when_the_lookup_fails():
+    for count in (1, 20):
+        with pytest.raises(RuntimeError):                  # 모름은 [] 가 아니다 -- 라우트가 null 로 낸다
+            VolcanoQueueReader(_VcjobK8s(RuntimeError("403")), namespace="dms").read_unpicked(_names(*(f"a{i}" for i in range(count))))
+    assert StubQueueReader().read_unpicked(_names("a1")) == []
+
+
+@pytest.mark.parametrize("kind, method", [("Job", "get_namespaced_custom_object"), ("Pod", "read_namespaced_pod_status")])
+def test_reading_one_object_has_a_deadline(monkeypatch, kind, method):
+    # 답하지 않는 apiserver 에 stepper(단일 스레드)와 5초 폴링 라우트가 끝없이 매달리지 않게.
+    seen = {}
+
+    class _Api:
+        def __getattr__(self, name):
+            def call(*args, **kw):
+                seen[name] = kw
+                return type("O", (), {"to_dict": lambda self: {}})()
+            return call
+    k8s = _k8s(_Api())
+    k8s._core = k8s._custom
+    monkeypatch.setitem(sys.modules, "kubernetes", type(sys)("kubernetes"))
+    k8s.get(kind, "x", "dms")
+    assert seen[method]["_request_timeout"] == ROLLOUT_REQUEST_TIMEOUT_SECONDS

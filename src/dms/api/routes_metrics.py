@@ -12,7 +12,7 @@ from ..metrics_series import (SUBMIT_WAIT_BUCKETS, SUBMIT_WAIT_OVERFLOW,
                               bucket_chars_for, build_node_points,
                               clamp_window_hours, duration_histogram,
                               summarize_seconds)
-from ..queue_pipeline import WAITING_PER_STAGE, build_flow, build_queue_view
+from ..queue_pipeline import WAITING_PER_STAGE, build_flow, build_queue_view, jobs_without_podgroup
 from ..repositories.releases import COMPONENTS, ROLLOUT_ORDER
 from ..rollout_status import assess_daemonset, assess_deployment
 from .auth import require_admin
@@ -319,9 +319,17 @@ def metrics_queue(request: Request):
                 pg["wait_seconds"] = None
         # 오래 기다린 잡이 위로 -- 표의 목적이 "무엇이 막혀 있나"이므로.
         pods.sort(key=lambda p: -(p["wait_seconds"] or 0))
+    unpicked = None
+    if pods is not None and db_axes["jobs"] is not None:
+        # Volcano 가 아직 집지 않은 작업(2026-12-25) -- PodGroup 이 없는 진행 중 잡(막 냈거나 막 끝난 몇 건)만 되묻는다. 두 축이 다 있어야
+        # 물을 대상을 알 수 있어 위의 병렬 읽기 뒤에 온다. 실패는 이 수만 null(모름)이다.
+        try:
+            unpicked = reader.read_unpicked(jobs_without_podgroup(pods, db_axes["jobs"]["submitted"]))
+        except Exception as exc:
+            logger.warning("metrics/queue read failed axis=unpicked: %s", exc)
     try:
         view = build_queue_view(iso_epoch(utc_now_iso()), pods=pods, planning=db_axes["planning"],
-                                jobs=db_axes["jobs"], batches=db_axes["batches"])
+                                jobs=db_axes["jobs"], batches=db_axes["batches"], unpicked=unpicked)
     except Exception as exc:
         # 조립(순수 함수)의 결함은 새 세 키만 모름으로 접는다 -- 옛 두 키(queue·podgroups)까지 500 으로 끌고
         # 가지 않는다. 대시보드 자체 버그가 여기로 새므로 로그를 남긴다(metrics_infra assess 와 같은 이유).

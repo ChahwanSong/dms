@@ -31,7 +31,8 @@ export const STAGE_HELP: Record<QueueStage, string> = {
   pickup: "계획된 잡을 stepper 가 집기를 기다립니다(5초 주기). 운영자가 잡 진행을 멈춰 두면 여기서 멈춥니다.",
   preflight: "노드 사전 점검 파드가 도는 중입니다. 확인 뒤 실행 직전의 재점검도 여기로 다시 들어옵니다.",
   volcano_wait: "Volcano 가 gang(필요한 파드 전부)을 아직 올리지 못했습니다(PodGroup Pending·Inqueue). 워커가 프로세스 "
-    + "수만큼 CPU 를 예약하므로 앞선 잡이 노드 CPU 를 쓰는 동안 여기서 차례를 기다리는 것은 정상입니다.",
+    + "수만큼 CPU 를 예약하므로 앞선 잡이 노드 CPU 를 쓰는 동안 여기서 차례를 기다리는 것은 정상입니다. 막 낸 작업을 Volcano 가 "
+    + "집어 가기 전도 여기에 셉니다(보통 몇 초).",
   running: "Volcano 에서 실행 중인 미리보기·실행 잡입니다(대기가 아닙니다).",
   confirm: "미리보기가 끝나 사람의 컨펌(단건) 또는 확인 대기 배치의 「배치 확인」을 기다립니다. 승인되면 실행 직전 재점검을 "
     + "위해 사전 점검으로 돌아갑니다. 유효기간이 지나면 거부됩니다.",
@@ -60,5 +61,12 @@ export function waitTone(stage: QueueStage, seconds: number | null): Tone {
   if (lim === null || seconds === null) return "none";
   if (lim.bad !== null && seconds >= lim.bad) return "bad";
   return seconds >= lim.attn ? "attn" : "none";
+}
+
+// Volcano 가 아직 집지 않은 작업(PodGroup 도 없다, 2026-12-25) -- 보통 몇 초다. 1분을 넘으면 volcano-controllers 가 멈춘 것을 의심한다
+// (stepper 는 5분째에 요청 이벤트를 남긴다). 자원을 기다리는 줄(위 volcano_wait 문턱 1시간)과 원인이 달라 문턱도 따로다.
+export const UNPICKED_ATTN_SECONDS = 60;
+export function unpickedStuck(seconds: number | null | undefined): boolean {
+  return typeof seconds === "number" && seconds >= UNPICKED_ATTN_SECONDS;
 }
 export const TEXT_TONE: Record<Tone, string> = { none: "text-muted", attn: "text-attn", bad: "text-bad" };

@@ -394,6 +394,7 @@ export const PRE_TOOL_REASONS: ReadonlySet<string> = new Set([
   "chown_name_not_supported",
   "node_excluded_at_step",
   "node_cpu_insufficient_at_step",
+  "previous_work_still_running",
   "privilege_not_requested",
   "privileged_not_authorized",
   "artifact_base_not_traversable",

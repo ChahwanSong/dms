@@ -13,7 +13,10 @@
   preflight    잡 Preflight -- 노드 사전 점검 파드. 확인 뒤 실행 전 재점검(Executing 인데 execution ref 가 아직 없는 잡 --
                exec_preflight 파드, vcjob 이 없다)도 여기다(detail.exec_preflight). 예전엔 「Volcano 실행 중」에 들어가
                재점검 파드가 Pending 에 멈춰도 대기로 보이지 않았다(검증 지적).
-  volcano_wait PodGroup Pending/Inqueue -- Volcano 가 gang 을 아직 못 올렸다(유일하게 k8s 에서 오는 단계).
+  volcano_wait PodGroup Pending/Inqueue -- Volcano 가 gang 을 아직 못 올렸다(유일하게 k8s 에서 오는 단계). 2026-12-25: Volcano 가
+               아직 집지 않은 작업(status 없는 vcjob -- PodGroup 도 없다)도 여기다. 그 수가 따로 unpicked 에 실린다: 막 만든 vcjob 이
+               잠깐 그런 것은 정상이지만 오래 가면 volcano-controllers 가 멈춘 것이다. 예전엔 「Volcano 실행 중」에 세어졌다.
+               unpicked 가 None(못 읽음)이면 count 는 그만큼 모자랄 수 있다.
   running      잡 PreviewRunning/Executing/Running 중 Volcano 대기·실행 전 재점검이 아닌 것 -- 대기가 아니라 띠에만 있다.
   confirm      잡 ConfirmPending 중 **사람이 지금 확인할 수 있는 것** -- 단건의 컨펌, 확인 대기(PreviewReady) 배치의 자식
                (배치별 한 줄로 묶는다).
@@ -45,6 +48,8 @@ WAITING_PER_STAGE = 20
 # Volcano PodGroup phase 중 「아직 스케줄 전」. Running·Completed 는 대기가 아니다(옛 카드의 표 규칙 그대로).
 PODGROUP_WAITING_PHASES = frozenset({"Pending", "Inqueue"})
 RUNNING_JOB_STATES = ("PreviewRunning", "Executing", "Running")
+# 잡 상태 → 그 상태에서 도는 vcjob 의 phase_refs 키(jobs_without_podgroup).
+_CURRENT_REF = {"PreviewRunning": "preview", "Executing": "execution", "Running": "execution"}
 # held(배치 대기로 세는 ConfirmPending 자식)의 배치 상태 -- orchestrator 가 실행 쪽으로 굴리는 것만(모듈 docstring 의 batch).
 _HELD_BATCH_STATES = ("Previewing", "Running")
 # 계획 유예·오류 이벤트 message 상한 -- plan_error 는 예외 문자열이라 길이가 정해져 있지 않다.
@@ -132,6 +137,21 @@ def match_podgroup(pg: dict, idx: dict):
     return None if hit is _AMBIGUOUS else hit
 
 
+def jobs_without_podgroup(pods, submitted) -> dict:
+    """지금 단계의 vcjob 을 냈는데 PodGroup 목록에 그 vcjob 의 것이 없는 잡 -- {job_id: vcjob 이름}. Volcano 가 아직 집지 않았거나(그러면 vcjob 에
+    status 가 없다), 방금 끝나 PodGroup 이 정리된 것이다 -- 어느 쪽인지는 리더의 read_unpicked 가 그 vcjob 만 읽어 가른다."""
+    idx = vcjob_index(submitted)
+    hits = [match_podgroup(pg, idx) for pg in pods]
+    seen = {(h[0].get("job_id"), h[1]) for h in hits if h is not None}
+    out = {}
+    for job in submitted:
+        refs, phase = job.get("phase_refs"), _CURRENT_REF.get(job.get("state"))
+        ref = refs.get(phase) if isinstance(refs, dict) else None
+        if isinstance(ref, str) and ref.startswith("vcjob/") and (job.get("job_id"), phase) not in seen:
+            out[job.get("job_id")] = ref[len("vcjob/"):]
+    return out
+
+
 def _entry(stage, now, *, since, request_id=None, job_id=None, operation=None, requester=None,
            priority=None, batch_id=None, detail=None) -> dict:
     return {"stage": stage, "request_id": request_id, "job_id": job_id, "operation": operation,
@@ -151,15 +171,15 @@ def _sort_key(e):
     # 오래 기다린 것이 위(표의 목적은 「무엇이 막혀 있나」). 나이를 모르는 항목은 맨 뒤 -- 0 초로 접어 앞에 끼우지
     # 않는다. 동률은 단계 순서 → 식별자로 고정(5초 폴링마다 행이 뒤섞여 보이지 않게).
     w = e["wait_seconds"]
-    ident = e["request_id"] or e["batch_id"] or e["detail"].get("podgroup") or ""
+    ident = e["request_id"] or e["batch_id"] or e["detail"].get("podgroup") or e["detail"].get("vcjob") or ""
     return (w is None, -w if w is not None else 0, _STAGE_ORDER[e["stage"]], ident)
 
 
-def build_queue_view(now: float, *, pods, planning, jobs, batches,
+def build_queue_view(now: float, *, pods, planning, jobs, batches, unpicked=None,
                      per_stage: int = WAITING_PER_STAGE) -> dict:
     """{"pipeline", "waiting", "waiting_truncated"}. 재료 축(pods·planning·jobs·batches)은 각각 None(못 읽음)일 수
     있고, 그 축에 기대는 단계만 None 이 된다 -- 축 하나의 실패가 다른 단계를 지우지 않는다(라우트의 축별 fail-soft
-    를 단계까지 잇는다). pods 는 리더 모양(read_podgroups), 나머지는 MetricsRepository.queue_* 의 반환 모양이다."""
+    를 단계까지 잇는다). pods·unpicked 는 리더 모양(read_podgroups·read_unpicked), 나머지는 MetricsRepository.queue_* 의 반환 모양이다."""
     pipeline = dict.fromkeys(STAGES)
     lists, totals = {}, {}
     idx = vcjob_index(jobs["submitted"]) if jobs is not None else {}
@@ -195,9 +215,23 @@ def build_queue_view(now: float, *, pods, planning, jobs, batches,
                 # 대기다 -- 목록에서 빼지 않는다. 우선순위는 PriorityClass 이름이 DMS 것일 때만 되돌린다.
                 rows.append(_entry("volcano_wait", now, since=pg.get("created_at"),
                                    priority=_CLASS_PRIORITY.get(pg.get("priority_class")), detail=detail))
-        ages = [e["wait_seconds"] for e in rows if e["wait_seconds"] is not None]
-        pipeline["volcano_wait"] = {"count": len(waiting_pg), "oldest_seconds": max(ages) if ages else None}
-        lists["volcano_wait"], totals["volcano_wait"] = rows, len(waiting_pg)
+        fresh = []
+        by_id = {} if jobs is None else {j.get("job_id"): j for j in jobs["submitted"]}
+        for v in unpicked or ():
+            hit = idx.get(v.get("vcjob"))
+            queued_job_ids.add(v.get("job_id"))
+            fresh.append(_job_entry("volcano_wait", by_id.get(v.get("job_id")) or {}, now, since=v.get("created_at"),
+                                    detail={"unpicked": True, "vcjob": v.get("vcjob"),
+                                            "phase_ref": hit[1] if isinstance(hit, tuple) else None}))
+        rows += fresh
+
+        def oldest_age(entries):
+            return max((e["wait_seconds"] for e in entries if e["wait_seconds"] is not None), default=None)
+
+        pipeline["volcano_wait"] = {"count": len(rows), "oldest_seconds": oldest_age(rows),
+                                    "unpicked": None if unpicked is None else len(fresh),
+                                    "unpicked_oldest_seconds": oldest_age(fresh)}
+        lists["volcano_wait"], totals["volcano_wait"] = rows, len(rows)
 
     held_groups = None
     if jobs is not None:

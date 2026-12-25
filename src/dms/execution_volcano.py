@@ -10,7 +10,7 @@ from typing import Protocol
 from .artifact_base import ARTIFACT_MOUNT, strip_scheme
 from .execution import ExecStatus, ExecutionError, SubmitUndecided
 from .execution_manifests import (ADOPTION_LABELS, SPEC_FINGERPRINT_ANNOTATION, build_preflight_pod,
-                                  build_volcano_job)
+                                  build_volcano_job, vcjob_name)
 
 logger = logging.getLogger(__name__)
 
@@ -257,6 +257,33 @@ _VCJOB_FINISHED = ("Completed", "Failed", "Terminated", "Aborted")
 _POD_UNFINISHED = "status.phase!=Succeeded,status.phase!=Failed"
 # vcjob 목록의 쪽 크기 -- 끝난 vcjob 은 TTL(기본 24시간) 동안 남고 하나가 ~10KB 다. 한 번에 받으면 1만 5천 개에서 호출 하나가 파드 상한(1Gi)에 닿는다.
 _VCJOB_PAGE = 500
+# 아는 vcjob 을 읽는 법(read_vcjobs): 이만큼까지는 이름으로 하나씩, 그 위는 라벨 목록 하나에 이만큼씩, 이보다 많으면 전부.
+_VCJOB_GETS = 10
+_IDS_PER_LIST = 100
+_IDS_BY_LABEL = 300
+
+
+def vcjob_brief(item) -> dict:
+    """Volcano Job 원시 JSON → 요약. 상태가 없으면 phase None(아직 시작 전)이다."""
+    meta = item.get("metadata") or {}
+    return {"name": meta.get("name"), "deleting": meta.get("deletionTimestamp") is not None, "uid": meta.get("uid"),
+            "labels": dict(meta.get("labels") or {}), "phase": ((item.get("status") or {}).get("state") or {}).get("phase"),
+            "created_at": meta.get("creationTimestamp")}
+
+
+def read_vcjobs(k8s, namespace, names) -> list:
+    """names = {job_id: vcjob 이름} 의 vcjob 요약(없는 것은 빠지고, 묻지 않은 것이 섞일 수 있다 -- 호출자가 이름·라벨로 고른다). 끝난 vcjob 이
+    TTL(기본 24시간) 동안 쌓여 있어, 라벨로 고르면 apiserver 가 호출마다 그것을 전부 훑는다 -- 몇 개면 이름으로 읽는다. 조회 실패는 올린다(모름).
+    라벨 값이 될 수 없는 id 는 vcjob 도 만들어질 수 없었다."""
+    names = {j: n for j, n in names.items() if isinstance(j, str) and _LABEL_VALUE_RE.fullmatch(j)}
+    if len(names) <= _VCJOB_GETS:
+        # 이름은 부른 쪽 것을 쓴다 -- 내용이 없는(깨진) 응답도 「있음」이다.
+        return [{**vcjob_brief(obj), "name": n} for n in names.values() if (obj := k8s.get("Job", n, namespace)) is not None]
+    if len(names) > _IDS_BY_LABEL:
+        return k8s.list_vcjob_briefs(namespace, "dms.io/job-id")
+    ids = sorted(names)
+    return [v for i in range(0, len(ids), _IDS_PER_LIST)
+            for v in k8s.list_vcjob_briefs(namespace, f"dms.io/job-id in ({','.join(ids[i:i + _IDS_PER_LIST])})")]
 
 _CONTROL_PLANE_LABELS = ("node-role.kubernetes.io/control-plane",
                          "node-role.kubernetes.io/master")
@@ -545,6 +572,25 @@ class VolcanoExecutionAdapter:
             if v.get("deleting") is not True and v.get("phase") not in _VCJOB_FINISHED:
                 live.update({(v.get("labels") or {}).get("dms.io/job-id")} & wanted)
         return live
+
+    def unfinished_executions(self, jobs) -> "dict[str, str]":
+        """jobs = {job_id: operation} 가운데 **실행** vcjob 이나 그 파드가 아직 끝나지 않은 것 -- {job_id: 그 객체(화면에 보일 이름)}(2026-12-25,
+        stepper._leftover_hold). 데이터를 바꾸는 것은 실행 vcjob 뿐이라 점검 파드·미리보기 vcjob 은 보지 않는다. 삭제 중(Terminating)인 파드는 남은
+        것이다 -- 종료 유예 동안, 죽은 노드에서는 노드가 돌아올 때까지 도구가 계속 쓸 수 있다. 조회 실패는 올린다(모름).
+
+        순서가 계약이다: vcjob 을 먼저, 파드를 나중에 읽는다. 거꾸로면 그 사이에 vcjob 이 파드를 띄우고 지워진 것을 「없음」으로 읽는다."""
+        names = {vcjob_name(op, "execution", jid): jid for jid, op in jobs.items()}
+        if not names:
+            return {}
+        left = {}
+        for v in read_vcjobs(self._k8s, self._namespace, {jid: n for n, jid in names.items()}):
+            if v["name"] in names and v.get("deleting") is not True and v.get("phase") not in _VCJOB_FINISHED:
+                left[names[v["name"]]] = f"vcjob {v['name']}"
+        for p in self._k8s.list_pod_briefs(self._namespace, "volcano.sh/job-name", field_selector=_POD_UNFINISHED):
+            jid = names.get((p.get("labels") or {}).get("volcano.sh/job-name"))
+            if jid is not None:
+                left[jid] = f"파드 {p['name']}" + (f"(노드 {p['node']})" if p.get("node") else "")
+        return left
 
     def submit(self, spec) -> str:
         adopted = []
@@ -838,12 +884,14 @@ class KubernetesClient:  # pragma: no cover - 실증 대상
         self._ensure()
         import kubernetes
         try:
+            # 시한이 없으면 답하지 않는 apiserver 에 stepper(단일 스레드)와 대시보드의 5초 폴링이 끝없이 매달린다(2026-12-25). 시한 초과는 모름이다 --
+            # 연결 실패와 같은 갈래(예외)로 올라가 다음 틱에 다시 읽는다.
             if kind == "Pod":
-                obj = self._core.read_namespaced_pod_status(name, namespace)
+                obj = self._core.read_namespaced_pod_status(name, namespace, _request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS)
                 return obj.to_dict()
             return self._custom.get_namespaced_custom_object(
                 self._VC["group"], self._VC["version"], namespace,
-                self._VC["plural"], name)
+                self._VC["plural"], name, _request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS)
         except kubernetes.client.ApiException as exc:
             if exc.status == 404:
                 return None
@@ -980,7 +1028,7 @@ class KubernetesClient:  # pragma: no cover - 실증 대상
         return briefs
 
     def list_vcjob_briefs(self, namespace, label_selector):
-        """라벨로 Volcano Job 을 나열한다 -- [{"name", "deleting", "uid", "labels", "phase"}](요청 삭제 정리, purge_runner.sweep). custom
+        """라벨로 Volcano Job 을 나열한다 -- [{"name", "deleting", "uid", "labels", "phase", "created_at"}](요청 삭제 정리, purge_runner.sweep). custom
         objects API 는 원시 JSON(camelCase)이라 deletionTimestamp 를 그대로 본다. 404(CRD 부재)는 빈 목록이 아니라
         예외다 -- 「vcjob 없음」으로 접으면 Volcano 가 빠진 클러스터에서 정리가 남은 객체를 못 본 채 파일로 넘어간다.
 
@@ -993,14 +1041,7 @@ class KubernetesClient:  # pragma: no cover - 실증 대상
                 self._VC["group"], self._VC["version"], namespace, self._VC["plural"],
                 label_selector=label_selector, limit=_VCJOB_PAGE, **page,
                 _request_timeout=ROLLOUT_REQUEST_TIMEOUT_SECONDS) or {}
-            for item in resp.get("items") or []:
-                meta = item.get("metadata") or {}
-                out.append({"name": meta.get("name"),
-                            "deleting": meta.get("deletionTimestamp") is not None,
-                            "uid": meta.get("uid"),
-                            # 어느 잡의 vcjob 인가·끝났나(2026-12-12 -- jobs_still_in_cluster). 상태가 없으면 None(아직 시작 전)이다.
-                            "labels": dict(meta.get("labels") or {}),
-                            "phase": ((item.get("status") or {}).get("state") or {}).get("phase")})
+            out.extend(vcjob_brief(item) for item in resp.get("items") or [])
             token = (resp.get("metadata") or {}).get("continue")
             if not token:
                 return out

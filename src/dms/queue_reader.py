@@ -2,6 +2,8 @@
 None = 알 수 없음(403/CRD 부재), [] = 정말 비었음(설계 §4). 여기서 한 번 접히면
 어떤 상위 계층도 되살릴 수 없으므로 리더가 이 구분의 최초 권위다."""
 
+from .execution_volcano import read_vcjobs
+
 # PodGroup condition message 상한(2026-10-16). Volcano 의 Unschedulable message 는 노드마다 사유를 나열해
 # 클러스터 크기에 비례해 길어진다 -- 5초 폴링 응답에 그대로 실으면 PodGroup 수 x 노드 수로 부푼다. 화면은
 # 한두 줄만 보이므로 앞부분이면 충분하다(잘렸다는 표시는 말줄임표).
@@ -72,6 +74,23 @@ class VolcanoQueueReader:
             })
         return out
 
+    def read_unpicked(self, vcjobs):
+        """vcjobs = {job_id: vcjob 이름} 가운데 Volcano 가 **아직 집지 않은** 것(2026-12-25) -- [{"vcjob", "job_id", "created_at"}].
+
+        Volcano 의 잡 컨트롤러가 vcjob 을 집으면 status.state.phase 를 적고 PodGroup 을 만든다. 그 전의 vcjob 은 PodGroup 이 없어 위의
+        목록에 나타나지 않는다 -- 컨트롤러(volcano-controllers)가 멈추면 새 작업이 어디에도 안 보인 채 「실행 중」으로 세어졌다.
+        삭제 중인 것은 뺀다(집힐 일이 없다).
+
+        네임스페이스의 vcjob 전부가 아니라 **PodGroup 이 없는 진행 중 잡**(queue_pipeline.jobs_without_podgroup)의 것만 묻는다: 끝난 vcjob 은
+        TTL(기본 24시간) 동안 남아 5초 폴링으로 전부 읽으면 무겁다. 막 낸 잡과 막 끝난 잡(stepper 가 아직 넘기지 않은)뿐이라 보통 몇 건이고, 그만큼은
+        이름으로 읽는다(read_vcjobs). 조회 실패는 올린다(모름)."""
+        out = []
+        for v in read_vcjobs(self._k8s, self._namespace, vcjobs):
+            jid = (v.get("labels") or {}).get("dms.io/job-id")
+            if v.get("phase") is None and v.get("deleting") is not True and vcjobs.get(jid) == v.get("name"):
+                out.append({"vcjob": v["name"], "job_id": jid, "created_at": v.get("created_at")})
+        return out
+
 
 def _str_or_none(value):
     # k8s 오브젝트는 신뢰 입력이 아니다(다른 컨트롤러·사람이 쓴다) -- 문자열이 아닌 값을 화면까지
@@ -126,4 +145,7 @@ class StubQueueReader:
         return {"name": DMS_QUEUE, "state": "Open"}
 
     def read_podgroups(self):
+        return []
+
+    def read_unpicked(self, job_ids):
         return []
