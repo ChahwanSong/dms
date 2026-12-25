@@ -16,6 +16,7 @@ submit_failed 로 접혀 잡이 FAILED/REJECTED 로 잘못 기록되고 객체�
 """
 import copy
 import datetime
+import re
 
 import pytest
 
@@ -92,19 +93,26 @@ class _StrictK8s:
         self.objs[(kind, name)]["status"] = status
 
     def _select(self, kind, selector):
-        # "k=v,k2" 꼴만(실 셀렉터의 부분집합) -- 값이 있으면 일치, 없으면 키 존재.
+        # 실 셀렉터의 부분집합: "k=v"·"k"(존재)·"k in (a,b)". 모르는 문법은 빈 목록이 아니라 실패다(조용한 「없음」 금지).
         self.lists.append((kind, selector))
+        terms = []
+        for t in re.split(r",(?![^(]*\))", selector):
+            m = re.fullmatch(r"([\w./-]+)(?:=([\w.-]+)| in \(([\w.,-]+)\))?", t)
+            assert m, f"모르는 셀렉터: {t!r}"
+            terms.append((m[1], None if m[2] is None and m[3] is None else {m[2]} if m[2] is not None else set(m[3].split(","))))
         out = []
         for (k, name), obj in self.objs.items():
             labels = obj["metadata"].get("labels") or {}
-            ok = all((labels.get(t.split("=", 1)[0]) == t.split("=", 1)[1]) if "=" in t else (t in labels)
-                     for t in selector.split(","))
-            if k == kind and ok:
-                out.append({"name": name, "deleting": obj["metadata"].get("deletionTimestamp") is not None})
+            if k == kind and all(key in labels and (want is None or labels[key] in want) for key, want in terms):
+                status = obj.get("status") or {}
+                out.append({"name": name, "deleting": obj["metadata"].get("deletionTimestamp") is not None, "labels": dict(labels),
+                            "phase": status.get("phase") or "" if kind == "Pod" else (status.get("state") or {}).get("phase")})
         return out
 
-    def list_pod_briefs(self, namespace, label_selector):
-        return self._select("Pod", label_selector)
+    def list_pod_briefs(self, namespace, label_selector, field_selector=None):
+        assert field_selector in (None, "status.phase!=Succeeded,status.phase!=Failed")
+        return [b for b in self._select("Pod", label_selector)
+                if field_selector is None or b["phase"] not in ("Succeeded", "Failed")]
 
     def list_vcjob_briefs(self, namespace, label_selector):
         return self._select("Job", label_selector)

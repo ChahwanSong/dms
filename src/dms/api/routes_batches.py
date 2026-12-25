@@ -936,7 +936,7 @@ def delete_batch_item(batch_id: str, seq: int, request: Request,
     if not done:
         raise HTTPException(status_code=409, detail="batch_item_not_editable")
     if only_queued and (repo.get(batch_id) or {}).get("status") == "Completed":
-        # 마지막 남은 항목을 지워 일시중단이 끝났다(Paused → Completed) -- 이 뒤로는 재시작도 취소도 그물도 끈 잡을 다시 보지 않는다(cancel_batch
+        # 마지막 남은 항목을 지워 일시중단이 끝났다(Paused → Completed) -- 이 뒤로는 재시작도 취소도 끈 잡을 다시 보지 않는다(cancel_batch
         # 와 같은 한 번 더 보기 -- clear_leftovers).
         clear_leftovers(request.app.state.repos, request.app.state.execution_adapter, batch_id, component="api")
     return {"deleted": seq}
@@ -1253,7 +1253,7 @@ def cancel_batch(batch_id: str, request: Request, body: CancelBatchBody | None =
         raise HTTPException(status_code=409, detail="batch_not_cancelable")    # 그 사이 종단(완료·다른 취소)
     extra = {"schedule_disabled": disabled.get("id")} if want_disable else {}
     pending = stop_children(repos, adapter, batch_id, reason=CANCEL_REASON, actor=identity.actor, component="api")
-    # 일시중단이 끈 자식의 파드·vcjob 이 아직 남았을 수 있다(2026-12-12) -- 취소 뒤엔 그물이 이 잡들을 다시 보지 않으므로 한 번 더 지운다.
+    # 일시중단이 끈 자식의 파드·vcjob 이 아직 남았을 수 있다(2026-12-12) -- 한 번 더 지운다(clear_leftovers).
     # 일시중단한 적이 없는 배치는 끈 잡이 없어 클러스터에 묻지 않는다.
     clear_leftovers(repos, adapter, batch_id, component="api")
     repo.bar_queued_if_cancelling(batch_id)               # 장벽 뒤 경합으로 끼어든 Queued·Stopped -- 그물의 유예를 기다리지 않는다

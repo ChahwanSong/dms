@@ -12,6 +12,8 @@ from .batch_orchestrator import BatchOrchestrator
 from .batch_round_prune import INTERVAL_SECONDS as BATCH_ROUND_PRUNE_INTERVAL_SECONDS, BatchRoundPruner
 from .batch_scheduler import BatchScheduler
 from .build_watcher import BuildWatcher
+from .cancel_reclaim import (COMPONENT as CANCEL_RECLAIM_COMPONENT, INTERVAL_SECONDS as CANCEL_RECLAIM_INTERVAL_SECONDS,
+                             CancelReclaimer)
 from .config import Settings
 from .db import utc_now_iso
 from .domain import DataJobState
@@ -42,6 +44,7 @@ def build_loops(settings: Settings, repos: Repositories, *,
     controller_node = NodeNameResolver(rollout_runner, "app.kubernetes.io/name=dms-controller")
     pod_gc = PodGarbageCollector(repos, adapter, after_seconds=settings.pod_gc_after_seconds,
                                  build_runner=build_runner, vcjob_ttl_seconds=settings.vcjob_ttl_seconds)
+    cancel_reclaimer = CancelReclaimer(repos, adapter)      # 한 번만 만든다 -- 무엇을 봤는지와 백오프를 기억한다
 
     def _stepper_step():
         JobStepper(repos, adapter, settings=settings).run_once()
@@ -111,6 +114,8 @@ def build_loops(settings: Settings, repos: Repositories, *,
         # 루프가 배선될 때 한다). DB 전용 -- 틱 예산 2초 < 리스 max(5*3, 30)=30초.
         Loop(BATCH_DELETE_COMPONENT, BATCH_DELETE_INTERVAL_SECONDS,
              lambda: BatchDeleter(repos, settings=settings).run_once()),
+        # 취소된 잡이 남긴 객체(2026-12-25, cancel_reclaim.py): 취소 직후의 회수가 실패한 rm·sync 를 다시 지운다. 틱 예산 5초.
+        Loop(CANCEL_RECLAIM_COMPONENT, CANCEL_RECLAIM_INTERVAL_SECONDS, cancel_reclaimer.run_once),
         Loop("pod-gc", settings.pod_gc_interval_seconds, pod_gc.run_once),
         # 슬라이스 18(설계 §2.4c): 컨트롤러 관점의 아티팩트 base 검증. 간격은 새
         # 설정 키를 만들지 않고 storage-reconciler 와 같은 값을 쓴다 -- 같은

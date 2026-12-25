@@ -56,6 +56,8 @@ def volume_name(mount_path: str) -> str:
 # 자리)는 observe 앞에서 판정하고 즉시 반환한다. 10초면 최악 20초 < 30초.
 # 설정 키로 빼지 않는다: 운영자가 튜닝할 값이 아니라 리스 TTL 과 맞물린 내부 불변식이고,
 # 노출하면 리스보다 큰 값이 설정돼 이 가드가 그대로 무력화될 수 있다.
+# **주의**(2026-12-25 실측): 이것은 시도 하나의 상한이다. 클라이언트가 retries 를 정하지 않아 urllib3 기본(3번 더)이 걸리므로, 연결은 받고 답하지 않는
+# apiserver 앞에서는 호출 하나가 약 40초다 -- 위 20초 계산은 그때 맞지 않는다(BACKLOG).
 ROLLOUT_REQUEST_TIMEOUT_SECONDS = 10
 
 
@@ -467,7 +469,7 @@ class VolcanoExecutionAdapter:
         """이 잡(라벨 dms.io/job-id = **전체** id)의 살아 있는 객체 중 recorded(phase_refs 값들)에 없는 것의 ref(2026-11-03 B3 리뷰).
 
         ref 기록이 끊긴 틱이 만든 객체는 다음 틱의 같은 제출이 채택해 잇지만, 다음 틱이 제출 **전에** 종단되면(_build_spec 의
-        fail-closed -- 그 사이 노드 cordon·스토리지 결측·CPU 부족, 배치 취소) phase_refs 에 없어 아무도 못 치운다 --
+        fail-closed -- 그 사이 노드 cordon·스토리지 결측·CPU 부족, 배치 취소) phase_refs 에 없어 pod_gc 도 못 치운다 --
         stepper._reclaim_unrecorded 가 이 목록을 terminate 한다. vcjob 은 라벨로, 파드는 preflight 파드만(라벨 dms.io/phase
         가 있는 것 -- vcjob 의 launcher·worker 는 phase 라벨이 없고 vcjob 을 지우면 함께 간다). 삭제 중인 것은 뺀다.
         job_id 가 라벨 값 문법이 아니면 아무것도 고르지 않는다(DB 신뢰 경계 -- 셀렉터가 넓어지지 않게)."""
@@ -490,6 +492,23 @@ class VolcanoExecutionAdapter:
             n = p.get("name")
             if isinstance(n, str) and n and n not in pods and p.get("deleting") is not True:
                 out.append(f"pod/{n}")
+        return out
+
+    def live_refs(self, job_ids) -> "dict[str, list[str]]":
+        """이 잡들의 객체 가운데 **아직 돌고 있거나 앞으로 돌 수 있는** 것의 ref(2026-12-25, cancel_reclaim) -- {job_id: [ref]}, 없는 잡은 키가 없다.
+        고르는 객체는 unrecorded_refs 와 같다(vcjob 과 preflight 파드 -- 라벨의 **전체** id, 삭제 중 제외). 다른 점은 끝난 것을 빼는 것과, 잡 수와
+        무관하게 목록 두 번이라는 것이다(집합 셀렉터). 조회 실패는 올린다(모름). 라벨 값이 될 수 없는 id 는 그런 객체가 있을 수 없으니 묻지 않는다."""
+        ids = sorted({j for j in job_ids if isinstance(j, str) and _LABEL_VALUE_RE.fullmatch(j)})
+        if not ids:
+            return {}
+        sel = f"dms.io/job-id in ({','.join(ids)})"
+        found = [("vcjob", v) for v in self._k8s.list_vcjob_briefs(self._namespace, sel) if v.get("phase") not in _VCJOB_FINISHED]
+        found += [("pod", p) for p in self._k8s.list_pod_briefs(self._namespace, f"{sel},dms.io/phase", field_selector=_POD_UNFINISHED)
+                  if p.get("phase") not in ("Succeeded", "Failed")]
+        out = {}
+        for prefix, brief in found:
+            if brief.get("deleting") is not True:
+                out.setdefault((brief.get("labels") or {}).get("dms.io/job-id"), []).append(f"{prefix}/{brief['name']}")
         return out
 
     def jobs_still_in_cluster(self, job_ids) -> "set[str]":

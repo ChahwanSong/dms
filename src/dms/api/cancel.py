@@ -12,6 +12,9 @@ ref 없이 남은 객체(2026-11-03 B3 리뷰): stepper 가 create 에 성공하
 제출이 채택해 잇는다(execution_volcano._create_or_adopt) -- 그 다음 틱보다 취소가 먼저면 phase_refs 어디에도 없어 위 두 읽기
 모두 못 본다(rm·sync 실행 vcjob 이 Cancelled 잡 밑에서 끝까지 돈다). 그래서 Cancelled 커밋 뒤 라벨(전체 job_id)로 한 번 더
 찾아 끝낸다(_sweep_unrecorded -- 어댑터 unrecorded_refs, stepper._reclaim_unrecorded 와 같은 조회).
+
+이 회수는 한 번뿐이다 -- 그때 삭제나 조회가 실패하면 컨트롤러의 cancel_reclaim 이 라벨로 찾아 지워질 때까지 다시 지운다(2026-12-25). 여기서 남기는
+terminate_failed 이벤트는 그 그물의 입력이 아니라 사람이 읽을 기록이다.
 """
 import logging
 
@@ -33,8 +36,8 @@ def sweep_after_cancel(repos, adapter, snapshot) -> "str | None":
     """Cancelled 를 커밋한 **뒤** 잡을 다시 읽어 지금 상태를 돌려준다(None = 행 없음).
 
     지금 상태가 Cancelled 면 스냅숏에 없던 ref(취소 도중 stepper 가 제출한 단계)를 끝낸다 -- 이미 커밋했으니 실패는 되돌릴
-    수 없어 숨기지 않고 terminate_failed 이벤트(error)로 남긴다. Cancelled 가 아니면(stepper 가 먼저 종단 -- 성공·실패)
-    아무것도 끝내지 않는다: 그 잡의 산출물을 지우지 않고, 호출자가 실제 결과로 요청을 맞추고 409 를 준다(거짓 취소 금지)."""
+    수 없어 숨기지 않고 terminate_failed 이벤트(error)로 남긴다(다시 지우는 것은 cancel_reclaim).
+    Cancelled 가 아니면(stepper 가 먼저 종단 -- 성공·실패) 아무것도 끝내지 않는다: 그 잡의 산출물을 지우지 않고, 호출자가 실제 결과로 요청을 맞추고 409 를 준다(거짓 취소 금지)."""
     cur = repos.data_jobs.get_job(snapshot["job_id"])
     if cur is None:
         return None
@@ -80,7 +83,7 @@ def _sweep_unrecorded(repos, adapter, snapshot, cur) -> None:
         except ExecutionError as exc:
             repos.observability.record_event(
                 component="api", severity="error", event_type="terminate_failed",
-                message=f"{exc.reason_code}: unrecorded {ref} after cancel -- 추적 밖에서 돌 수 있음(확인·정리 필요)"[:500],
+                message=f"{exc.reason_code}: unrecorded {ref} after cancel -- 추적 밖에서 돌 수 있음(컨트롤러가 다시 지운다)"[:500],
                 payload={"job_id": jid, "ref": ref, "after_cancel": True, "unrecorded": True},
                 request_id=snapshot.get("request_id"))
         else:

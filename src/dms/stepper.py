@@ -166,6 +166,10 @@ class StorageMissingAtStep(Exception):
         super().__init__(f"storage {storage_name!r} missing at step time")
 
 
+# 회수하지 못한 객체의 안내(다시 지우는 것은 cancel_reclaim -- 취소된 잡만 본다)
+_UNTRACKED = "추적 밖에서 돌 수 있음(취소된 잡이면 컨트롤러가 다시 지운다, 아니면 확인·정리 필요)"
+
+
 class IdentityMissingAtStep(Exception):
     """worker_pool.identity 가 없거나 모양이 틀렸다(2026-09-09, 제어면 root 전환의
     검토에서 나온 "null ≠ 0" 규칙의 uid 판). execution_manifests 는 uid/gid 부재를
@@ -790,7 +794,7 @@ class JobStepper:
         if reclaimed:
             note += f" -- 남은 객체 회수: {', '.join(reclaimed)}"
         if reclaim_failed:
-            note += f" -- 회수 실패, 추적 밖에서 돌 수 있음(확인·정리 필요): {', '.join(reclaim_failed)}"
+            note += f" -- 회수 실패, {_UNTRACKED}: {', '.join(reclaim_failed)}"
         payload = {"phase": phase, "reason_code": exc.reason_code}
         if reclaimed:
             payload["reclaimed"] = list(reclaimed)
@@ -1097,7 +1101,7 @@ class JobStepper:
         self._repos.observability.record_event(
             component="stepper", severity="error" if failed else "warning", event_type="unrecorded_reclaimed",
             message=(f"ref 기록 없이 남은 이 잡의 객체 회수: {', '.join(reclaimed) or '-'}"
-                     + (f" -- 회수 실패, 추적 밖에서 돌 수 있음(확인·정리 필요): {', '.join(failed)}" if failed else "")
+                     + (f" -- 회수 실패, {_UNTRACKED}: {', '.join(failed)}" if failed else "")
                      + (f" -- {cause}" if cause else ""))[:500],
             payload=payload, request_id=job.get("request_id"))
 
@@ -1139,8 +1143,8 @@ class JobStepper:
         claim_steppable의 스냅샷에는 잠금이 없다 — 커넥션이 autocommit이라
         FOR UPDATE SKIP LOCKED가 곧바로 풀린다. 그 창에서 취소된 잡도 _step_one이
         그대로 제출해 버리고, 뒤따르는 set_job_state는 종단 가드가 삼키므로 클러스터에만
-        고아가 남는다. 그 고아는 아무도 못 치운다 — cancel_job은 종단 잡에 409,
-        terminate_job은 종단 잡에 no-op이기 때문. 그래서 여기서 한 번 더 읽는다.
+        고아가 남는다. cancel_job은 종단 잡에 409, terminate_job은 종단 잡에 no-op이라
+        여기서 한 번 더 읽는다(이 삭제가 실패하면 cancel_reclaim 이 다시 지운다).
 
         행이 아예 없으면(ref 기록(record_phase_ref) 뒤에 요청이 지워졌다 -- 삭제 게이트의 조용한 창이 방금 updated_at 이 찍힌
         잡을 거르므로 좁은 창이다) 스냅숏 상태로 폴백하지 않고 같은 회수 후 "gone" 이다(예전 폴백은 스냅숏의 비종단을

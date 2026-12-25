@@ -18,6 +18,8 @@ def test_build_loops_names_and_intervals(db, settings):
         ("batch-orchestrator", settings.batch_orchestrator_interval_seconds),
         # 2026-11-19 배치 단위 백그라운드 삭제: 조건 없이(사람이 시작한 삭제 -- 반드시 끝나야 한다), 5초(설정 키 없음).
         ("batch-delete", 5),
+        # 2026-12-25 취소된 잡의 남은 객체 회수: 조건 없이, 30초(설정 키 없음).
+        ("cancel-reclaim", 30),
         ("pod-gc", settings.pod_gc_interval_seconds),
         ("artifact-base-check", settings.reconcile_interval_seconds),
         ("k8s-inventory", settings.k8s_inventory_interval_seconds)]

@@ -1030,6 +1030,15 @@ class DataJobsRepository:
                 ORDER BY updated_at ASC, job_id ASC LIMIT :n""", params)
         return [self._hydrate(r) for r in rows]
 
+    def cancelled_between(self, since: str, before: str) -> list[dict]:
+        """since 이상 before 미만에 마지막으로 바뀐 Cancelled 잡 {job_id, request_id, updated_at}, 최근 것부터(cancel_reclaim 의 후보 --
+        idx_data_jobs_state). JSON 칸은 읽지 않는다: 깨진 행 하나가 그물 전체를 멈추지 않게."""
+        return self._db.query(
+            """SELECT job_id, request_id, updated_at FROM data_jobs
+                WHERE state = :s AND updated_at >= :since AND updated_at < :before
+                ORDER BY updated_at DESC, job_id""",
+            {"s": DataJobState.CANCELLED.value, "since": since, "before": before})
+
     def mark_pods_gc(self, job_id, *, now_iso: str | None = None) -> None:
         """pod_gc 가 이 잡의 파드·vcjob 정리를 마쳤다(다시 보지 않는다). updated_at 은 건드리지 않는다 -- 그 축은 다른 집계·
         GC 창이 쓴다."""

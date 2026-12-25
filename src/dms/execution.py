@@ -119,6 +119,10 @@ class StubExecutionAdapter:
         # 스텁엔 ref 밖에 남는 객체가 없다(execution_volcano.unrecorded_refs 의 짝).
         return []
 
+    def live_refs(self, job_ids) -> dict:
+        # 스텁의 종료는 즉시다(execution_volcano.live_refs 의 짝).
+        return {}
+
     def jobs_still_in_cluster(self, job_ids) -> set:
         # 스텁의 종료는 즉시다(execution_volcano.jobs_still_in_cluster 의 짝).
         return set()
