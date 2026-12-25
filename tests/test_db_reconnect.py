@@ -385,7 +385,7 @@ def test_wire_reconnect_event_writes_a_db_reconnected_event(db):
     row = db.query_one(
         "SELECT component, severity, event_type, message FROM events")
     assert row == {"component": "db", "severity": "warning",
-                   "event_type": "db_reconnected", "message": "dialect=sqlite count=3"}
+                   "event_type": "db_reconnected", "message": f"dialect={db.dialect} count=3"}
 
 
 # ---- 연결 타임아웃: 자기 종료 장치가 실제로 발화하게 만드는 전제 ----

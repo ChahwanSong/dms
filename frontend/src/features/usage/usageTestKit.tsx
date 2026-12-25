@@ -339,7 +339,8 @@ export async function chooseStorage(name: string) {
 // 패널 = 스토리지 이름의 구역(예전 탭 패널).
 export const panelOf = (name: string) => screen.getByRole("region", { name });
 
-export const sheetOf = (target: string) => screen.findByRole("dialog", { name: target });
+// 시한 4초: 쪽을 넘기면 100행을 다시 그리는데, 혼자면 0.05초지만 전체 시험을 나눠 돌리면 2초까지 걸렸다(2026-12-25 실측 -- 기본 1초를 넘긴다).
+export const sheetOf = (target: string) => screen.findByRole("dialog", { name: target }, { timeout: 4000 });
 export const closeSheet = async () => {
   await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "닫기" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

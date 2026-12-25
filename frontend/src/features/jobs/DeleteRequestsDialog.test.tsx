@@ -411,12 +411,14 @@ function pv(b: BatchSummary, over: Record<string, unknown> = {}) {
 }
 
 test("미리보기: 로딩 중엔 제출 잠금 → 판정 칩·정확한 수·상한 상자 → 보내는 expected = 미리보기 수 + expected_max_commit_order", async () => {
+  let release = () => {};
+  const answer = new Promise<void>((r) => { release = r; });
   const big = batch(1, { request_count: null, request_count_at_least: 5001, scans: null });
   const small = batch(2, { label: "작은 배치" });
   let body: unknown = null;
   server.use(
     http.post("/api/admin/requests:delete-preview", async () => {
-      await delay(50);
+      await answer;                                    // 「확인하는 중」을 본 뒤에 답한다 -- 바쁘면 응답이 먼저 왔다
       return HttpResponse.json({ limits: LIMITS, batches: [
         pv(big, { request_count: 48210, max_commit_order: 777, verdict: "async", item_count: 4821 }), pv(small)] });
     }),
@@ -430,6 +432,7 @@ test("미리보기: 로딩 중엔 제출 잠금 → 판정 칩·정확한 수·�
   const dlg = await open();
   await userEvent.click(within(dlg).getByLabelText(ACK));
   expect(within(dlg).getByRole("status")).toHaveTextContent("상한과 작업 수를 확인하는 중…");
+  release();
   await waitFor(() => expect(within(dlg).getAllByText(/백그라운드 삭제/).length).toBeGreaterThan(0));
   const items = within(within(dlg).getByRole("list", { name: "삭제할 배치" })).getAllByRole("listitem");
   expect(items[0]).toHaveTextContent("작업 48,210개 · 항목 4,821개");

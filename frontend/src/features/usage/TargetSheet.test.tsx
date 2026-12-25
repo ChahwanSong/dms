@@ -620,7 +620,7 @@ test("시트 ↑↓ 는 쪽 경계에서 이웃 쪽으로 -- 끝 행에 오면 �
   // 같은 쪽에서 열고 닫으면 예전처럼 뒤로(-1)
   await closeSheet();
   expect([loc().get("page"), navType()]).toEqual(["2", "POP"]);
-});
+}, 20_000);
 
 test("다른 쪽의 딥링크(?page=2&target=): 위치는 전체 순서(쪽 시작 + 쪽 안 위치) · 첫 쪽의 첫 행에서 이전은 비활성", async () => {
   setup({ path: "/admin/usage?storage=cephfs-dms&page=2&target=p120", targets: { "cephfs-dms": pageRows(150) } });
