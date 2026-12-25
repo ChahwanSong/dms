@@ -109,6 +109,7 @@
 #   d71 = 그 후속(이미지 「없음」 확정은 확인용 GET 도 404 일 때만) — dms 만(2026-12-25).
 #   d72 = 취소 직후 지우지 못한 작업을 컨트롤러가 다시 지운다(cancel-reclaim 루프) — dms 만(2026-12-25, 같은 날 d73 으로).
 #   d73 = 그 재검토 반영(멈추는 객체·많은 실패가 다른 회수를 가리지 않게, 까닭을 이벤트에) — dms 만(2026-12-25).
+#   d74 = 실패·거부·시한 초과로 끝난 잡의 남은 작업도 다시 지운다(job-reclaim·job-reclaim-pods) · 상태 없는 vcjob 은 실패가 아니라 대기 — dms 만(2026-12-25).
 #   태그 bump = 아래 newTag(+ patch-config.yaml 의 DMS_JOB_IMAGE) 커밋 — **dms-k8s 에서만** 한다(2026-10-22 브랜치 분리 뒤
 #   빌드 소스는 /home/mason/dms-dev/dms-k8s 체크아웃 = origin/dms-k8s, main 은 이 클러스터와 무관).
 #   ssc 클러스터의 오버레이(overlays/testbed)는 dms-ssc 브랜치에만 있다(2026-10-26 이 브랜치에서 지웠다 — 체리픽 충돌·엉뚱한 태그 방지).
@@ -139,7 +140,7 @@ resources:
 images:
   - name: set-by-overlay.invalid/dms
     newName: 10.112.0.50:5000/dms
-    newTag: d73
+    newTag: d74
   - name: set-by-overlay.invalid/dms-agent
     newName: 10.112.0.50:5000/dms-agent
     newTag: d61
