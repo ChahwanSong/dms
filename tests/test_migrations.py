@@ -730,6 +730,7 @@ def test_migrate_creates_exactly_the_expected_tables(tmp_path):
     # batch_deletions(2026-11-19): 배치 단위 백그라운드 삭제의 묘비·진행 장부(batches 류처럼 명시 추가).
     # api_base_checks(2026-11-23): API 파드별 artifact base 점검 기록(시작 게이트에 걸린 새 파드도 보이게 -- 명시 추가).
     # nsync_site_limits(2026-12-22): nsync Site 쌍별 추가 한도(소스 Site → 목적지 Site) -- sync_pairs 류의 정책 보조 표.
+    # purged_jobs(2026-12-25): 지운 요청의 끝난 잡이 쓰던 경로(재실행 겹침 막기) -- request_purges 의 곁 표.
     assert actual == set(ALL_TABLES) | {"batches", "batch_items",
                                         "schema_migrations",
                                         "verification_codes", "sync_pairs",
@@ -741,7 +742,7 @@ def test_migrate_creates_exactly_the_expected_tables(tmp_path):
                                         "k8s_role_bindings", "k8s_storage_class_maps",
                                         "batch_schedules", "batch_schedule_runs", "batch_rounds",
                                         "batch_deletions", "api_base_checks",
-                                        "nsync_site_limits"}
+                                        "nsync_site_limits", "purged_jobs"}
 
 
 def test_migrate_creates_exactly_the_expected_indexes(tmp_path):

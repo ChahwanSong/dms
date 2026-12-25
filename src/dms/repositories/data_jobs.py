@@ -1049,7 +1049,10 @@ class DataJobsRepository:
         """since 뒤에 끝난 **성공 아닌** 잡 가운데 경로가 sides(domain.overlap_sides 모양 -- (쪽, 스토리지, 경로))의 어느 쪽과든 겹치는 것(같음·조상·
         자손), 먼저 끝난 것부터(stepper._leftover_hold 의 후보 -- 쪽끼리의 규칙은 호출자가 다시 본다). 취소된 배치의 자식이 수만 건일 수 있어 경로를
         SQL 로 거른다. 저장된 경로가 정규화된 모양(domain.validate_relative_path)이라고 보고 비교한다 -- '..' 같은 변조 행은 실행 vcjob 을 내기 전에
-        stepper 가 끊으므로 남은 작업이 있을 수 없다. JSON 칸은 읽지 않는다(깨진 행 하나가 다른 잡을 막지 않게)."""
+        stepper 가 끊으므로 남은 작업이 있을 수 없다. JSON 칸은 읽지 않는다(깨진 행 하나가 다른 잡을 막지 않게).
+
+        기록이 지워진 잡(deleted = 1, purged_jobs)도 같은 조건으로 본다 -- 정리 루프가 클러스터에 남은 것이 없음을 확인할 때까지(stage 'k8s'). 한
+        문장으로 읽으므로 그 사이에 커밋된 삭제가 잡을 양쪽 모두에서 숨기지 못한다."""
         states = sorted(s.value for s in TERMINAL_DATA_JOB_STATES - {DataJobState.SUCCEEDED})
         params, conds = {f"t{i}": v for i, v in enumerate(states)}, []
         for i, (_, storage, path) in enumerate(sides):
@@ -1065,10 +1068,13 @@ class DataJobsRepository:
                 ("storage_name", "target"), ("source_storage", "source"), ("destination_storage", "destination"))]
         if not conds:
             return []
+        cols = "job_id, request_id, operation, tool, state, storage_name, target, source_storage, source, destination_storage, destination, updated_at"
+        where = f"""state IN ({", ".join(f":t{i}" for i in range(len(states)))}) AND updated_at >= :since AND ({" OR ".join(conds)})"""
         return self._db.query(
-            f"""SELECT job_id, request_id, operation, tool, state, storage_name, target, source_storage, source,
-                       destination_storage, destination FROM data_jobs
-                WHERE state IN ({", ".join(f":t{i}" for i in range(len(states)))}) AND updated_at >= :since AND ({" OR ".join(conds)})
+            f"""SELECT {cols}, 0 AS deleted FROM data_jobs WHERE {where}
+                UNION ALL
+                SELECT {cols}, 1 AS deleted FROM purged_jobs
+                WHERE {where} AND request_id IN (SELECT request_id FROM request_purges WHERE stage = 'k8s')
                 ORDER BY updated_at, job_id""", {**params, "since": since})
 
     def mark_pods_gc(self, job_id, *, now_iso: str | None = None) -> None:

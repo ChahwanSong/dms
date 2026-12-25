@@ -536,6 +536,21 @@ def _apply_migrations(db: Database) -> None:
             updated_at TEXT NOT NULL,
             kind TEXT,
             purge_group TEXT)""",
+        # 지운 요청의 잡 가운데 성공 아닌 종단의 경로(2026-12-25). 지울 때 그 실행이 클러스터에 아직 남아 있을 수 있어, 정리 루프가 없어진 것을
+        # 확인할 때까지 겹치는 새 작업이 기다리게 한다(data_jobs.ended_overlapping). 아웃박스 행과 함께 지워진다(finish).
+        """CREATE TABLE IF NOT EXISTS purged_jobs (
+            job_id TEXT PRIMARY KEY,
+            request_id TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            tool TEXT,
+            storage_name TEXT,
+            target TEXT,
+            source_storage TEXT,
+            source TEXT,
+            destination_storage TEXT,
+            destination TEXT,
+            state TEXT NOT NULL,
+            updated_at TEXT NOT NULL)""",
         # 배치 단위 삭제의 묘비·진행 장부(2026-11-19 -- repositories/request_purges.py 「백그라운드 경로」). 행 = 컨트롤러
         # batch-delete 루프가 청크로 지우는 중인 배치(배치 행이 없는 dangling 묶음도 이 행이 묘비다). 배치 행이 있으면 그 상태도
         # 'Deleting' 이다(이중 표지). 마무리 트랜잭션이 배치 행·항목과 함께 지운다. batch_id 컬럼이라 BATCH_DELETE_TABLES 에 있다.
@@ -893,6 +908,9 @@ def _apply_migrations(db: Database) -> None:
     _ensure_columns(db)
     _backfill_storage_user_enabled(db)
     _backfill_storage_default_owner(db)
+    # purged_jobs 를 모르는 옛 이미지(d75 이하)의 컨트롤러가 정리를 끝낸 요청의 남은 행. 두 행은 한 트랜잭션에서 생기므로 정상 행은 걸리지
+    # 않는다. NOT IN 은 쓰지 않는다 -- 행이 많으면 PG 가 해시하지 못해 파드 기동(migrate)이 멈춘다.
+    db.execute("DELETE FROM purged_jobs WHERE NOT EXISTS (SELECT 1 FROM request_purges p WHERE p.request_id = purged_jobs.request_id)")
     _widen_count_columns(db)
     # requests.batch_id는 CREATE TABLE(신규 DB) 또는 _ensure_columns의 ALTER(구형 DB)로
     # 보강된 뒤에만 존재가 보장되므로, 이 인덱스는 그 이후에 생성한다.

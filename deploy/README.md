@@ -3471,7 +3471,8 @@ positional 인자(32자 hex 가 아니면 아무것도 지우지 않고 exit 2),
 남는 것: `releases.digest`·`releases.redeploy` 칸과 파드 템플릿 어노테이션 `dms.io/redeploy` 는 옛 이미지에 무해하다.
 
 마이그레이션은 자동이다(`migrate` 가 `request_purges` 테이블과 `idx_data_jobs_request`·`idx_plans_request`·
-`idx_batch_items_request` 인덱스를 만든다). 배치 단위 삭제(2026-10-11)는 `idx_requests_batch(batch_id)` 를
+`idx_batch_items_request` 인덱스를 만든다). `purged_jobs` 테이블(2026-12-25, d76)도 같다 — 이 태그보다 먼저 지운 요청의
+옛 실행은 기다리지 않는다(경로가 남아 있지 않다). 배치 단위 삭제(2026-10-11)는 `idx_requests_batch(batch_id)` 를
 `idx_requests_batch_order(batch_id, commit_order)` 로 바꾼다(새 것을 만든 뒤 옛 것을 지운다 — 한 배치만 거른 목록이 큰
 테이블에서 전체를 훑지 않게). 새 인덱스를 만드는 동안 `requests` 쓰기가 기다린다(테이블 크기에 비례 — 다른 인덱스
 추가와 같은 성질).
@@ -3768,7 +3769,7 @@ kubectl --context <ctx> get pv | grep dms-pgdata                        # Releas
 | 작업 삭제 뒤 정리가 멈춤 | 정리 상태의 `last_error` | §12 |
 | 배치 변경·재실행·`:rescan`·스케줄 무장이 409 `batch_deleting` | 그 배치가 백그라운드 삭제 중이다(묘비 — 되돌릴 수 없다) | §12 |
 | 취소·실패·거부·시한 초과로 끝난 sync·rm·scan 의 vcjob·파드가 계속 돈다 | 컨트롤러가 끝난 뒤 7일까지 다시 지운다(보통 1분 남짓, 지우면 그 요청에 이벤트 `job_reclaimed` — info 는 점검 파드만 지웠거나(nsync 점검의 나머지 한쪽이면 정상) 앞서 못 지운 것이 이미 사라졌다는 뜻이다). 남은 것은 `kubectl --context <ctx> -n dms get vcjob,pods -l dms.io/job-id=<job_id>` 로 본다. 그 요청에 `terminate_failed` 가 되풀이되면 메시지의 까닭(권한·admission webhook)을, 이벤트 `job_reclaim_blocked`(request 없음 — 포탈에 안 보인다, 컨트롤러 로그 `could not check … ended jobs`; 남긴 쪽은 vcjob 이 `job-reclaim`, 점검 파드가 `job-reclaim-pods`)가 있으면 apiserver·컨트롤러 Role 의 list 권한을 본다 | — |
-| 작업이 Executing(스캔은 사전 점검)에 머물고 이벤트 `previous_work_hold`, 또는 `previous_work_still_running` 으로 끝난다 | 같은 경로를 쓰던 앞선 작업은 취소·실패로 끝났지만 그 실행 파드·vcjob 이 클러스터에 남아 있다(함께 쓰지 않게 기다린다. 사라지면 `previous_work_released` 와 함께 저절로 이어지고, 남아 있음을 확인한 시간이 30분에 닿으면 시작하지 않고 끝난다 — 데이터는 바뀌지 않는다). 이벤트에 적힌 파드·노드를 `kubectl --context <ctx> -n dms get pods -o wide` 로 본다. Terminating 이 아니면 삭제가 안 된 것이다 — 앞선 요청의 `terminate_failed`(admission webhook·컨트롤러 Role 의 `delete` 권한)를 푼다. Terminating 에 갇혔으면 그 노드의 마운트를 복구하거나 노드를 재부팅한다 — 강제 삭제는 노드가 꺼진 것을 확인한 뒤에만(§12 의 규칙과 같다: 켜져 있으면 지운 뒤에도 계속 쓴다). `previous_work_unknown` 이면 apiserver·컨트롤러 Role 의 `list pods`·`get/list vcjobs` 를 본다 | 정리된 뒤 다시 제출(배치는 실패분 재실행) |
+| 작업이 Executing(스캔은 사전 점검)에 머물고 이벤트 `previous_work_hold`, 또는 `previous_work_still_running` 으로 끝난다 | 같은 경로를 쓰던 앞선 작업은 취소·실패로 끝났지만 그 실행 파드·vcjob 이 클러스터에 남아 있다(함께 쓰지 않게 기다린다. 사라지면 `previous_work_released` 와 함께 저절로 이어지고, 남아 있음을 확인한 시간이 30분에 닿으면 시작하지 않고 끝난다 — 데이터는 바뀌지 않는다). 이벤트에 적힌 파드·노드를 `kubectl --context <ctx> -n dms get pods -o wide` 로 본다. Terminating 이 아니면 삭제가 안 된 것이다 — 앞선 요청의 `terminate_failed`(admission webhook·컨트롤러 Role 의 `delete` 권한)를 푼다. 「지운 요청」이면 그 요청 화면은 없다 — 끝날 때의 이벤트에 정리 루프의 지연 사유(`purge_k8s_failed` = 삭제·조회 실패, `purge_waiting_pods` = 종료 대기)가 적힌다. Terminating 에 갇혔으면 그 노드의 마운트를 복구하거나 노드를 재부팅한다 — 강제 삭제는 노드가 꺼진 것을 확인한 뒤에만(§12 의 규칙과 같다: 켜져 있으면 지운 뒤에도 계속 쓴다). `previous_work_unknown` 이면 apiserver·컨트롤러 Role 의 `list pods`·`get/list vcjobs` 를 본다 | 정리된 뒤 다시 제출(배치는 실패분 재실행) |
 | 배치가 오래 「삭제 중」 | 배치 상세 진행 카드·`GET /api/admin/request-purges` 의 `batch_deletions[].last_error`·`blocked_request_id`, 컨트롤러 이벤트 `batch_delete_blocked`. 컨트롤 상태 유지보수·drain 이 켜져 있으면 루프가 쉰다 | §12·§6-3 |
 | 배치 스케줄 회차가 skipped `maintenance_mode`·`batch_schedule_drain` | 컨트롤 상태 유지보수·drain 이 켜져 있다 | §6-3 |
 | `/readyz` 503, DB 연결 오류 | `kubectl --context <ctx> -n dms get cluster dms-pg`, `python3 deploy/pg-secrets.py --context <ctx> check` | §2f·§2f-7 |

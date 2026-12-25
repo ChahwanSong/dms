@@ -70,7 +70,7 @@ import re
 
 from ..config import BATCH_DELETE_MAX_CHILDREN_CEILING
 from ..db import Database, dump_json, iso_plus, load_json, utc_now_iso
-from ..domain import TERMINAL_DATA_JOB_STATES, TERMINAL_REQUEST_STATES
+from ..domain import TERMINAL_DATA_JOB_STATES, TERMINAL_REQUEST_STATES, DataJobState
 from .batches import DELETING, _audit_schedule_delete
 from .requests import batch_match
 
@@ -83,7 +83,8 @@ PURGED_TABLES = ("requests", "results", "plans", "data_jobs", "state_transitions
 #                  삭제(delete_batch)는 batch_id 로 배치째(자식 요청과 함께) 지운다 -- request_id 로 지우는 행이 아니다.
 #   audit_log      감사는 보존한다(target_key 문자열). 삭제 기록 자신도 여기 남는다.
 #   request_purges 이 저장소의 아웃박스 -- 정리가 끝나면 finish 가 지운다.
-PURGE_EXEMPT_TABLES = ("batch_items", "audit_log", "request_purges")
+#   purged_jobs    아웃박스의 곁 표(지운 잡의 경로 -- _purge_locked 가 넣는다) -- 역시 finish 가 지운다.
+PURGE_EXEMPT_TABLES = ("batch_items", "audit_log", "request_purges", "purged_jobs")
 
 # 상태 문자열 집합 비교 -- DB 가 신뢰 경계라 열거형 변환(ValueError)을 거치지 않는다. 집합 밖 = 비종단(fail-closed).
 _TERMINAL_REQ = frozenset(s.value for s in TERMINAL_REQUEST_STATES)
@@ -183,6 +184,8 @@ _CHUNK = 500
 _JOB_COLUMNS = ("job_id, request_id, tool, operation, state, reason_code, storage_name, source_storage, "
                 "destination_storage, source, destination, target, worker_pool, files_count, bytes_count, "
                 "artifact_uri, phase_refs, created_at, updated_at")
+_PURGED_JOB_COLUMNS = ("job_id, request_id, operation, tool, storage_name, target, source_storage, source, "
+                       "destination_storage, destination, state, updated_at")
 _ROW_COLUMNS = ("request_id, jobs, artifact_base, stage, outcomes, attempts, last_error, next_attempt_at, "
                 "requested_by, requested_at, updated_at, kind, purge_group")
 # 아웃박스 행 종류(request_purges.kind): NULL = 요청 삭제(원래 의미), EXPIRY_KIND = 결과 파일 자동 만료(모듈 docstring).
@@ -550,6 +553,10 @@ class RequestPurgesRepository:
             self._in("DELETE FROM state_transitions WHERE entity_kind = :k AND entity_id IN ({})",
                      ids, {"k": kind})
         self._in("DELETE FROM scan_report_digests WHERE job_id IN ({})", job_ids)
+        # 성공 아닌 잡은 종단이어도 그 실행이 클러스터에 남아 있을 수 있다 -- 겹치는 새 작업이 기다리게 경로를 남긴다(ended_overlapping).
+        self._in(f"INSERT INTO purged_jobs ({_PURGED_JOB_COLUMNS}) SELECT {_PURGED_JOB_COLUMNS} FROM data_jobs "
+                 "WHERE request_id IN ({}) AND state <> :ok ON CONFLICT (job_id) DO NOTHING", rids,
+                 {"ok": DataJobState.SUCCEEDED.value})
         self._in("DELETE FROM data_jobs WHERE request_id IN ({})", rids)
         self._in("DELETE FROM plans WHERE request_id IN ({})", rids)
         self._in("DELETE FROM results WHERE request_id IN ({})", rids)
@@ -1889,6 +1896,15 @@ class RequestPurgesRepository:
                 ORDER BY t.lane_rank, t.next_attempt_at, t.requested_at, t.request_id""", params)
         return [self._hydrate(r) for r in rows]
 
+    def expedite(self, request_id, *, now=None) -> None:
+        """이 요청의 k8s 정리를 줄의 맨 앞으로 -- 새 작업이 그 실행이 사라지기를 기다린다(stepper._leftover_hold). 큰 배치를 지운 뒤면 제 차례가 몇
+        시간 뒤라, 아무도 지우지 않은 채 새 작업이 시한에 닿는다. 때가 된 행만: 실패·대기의 재시도 간격은 지킨다. 지운 요청이 아니면 no-op.
+        옮긴 행끼리의 순서는 남긴다(2026… → 1026…, 되풀이해도 같은 값) -- 모두 같은 시각이면 방금 다녀간 행이 다시 맨 앞이 되어(due 의 돌림차례)
+        죽은 노드의 파드 수십 건이 지울 수 있는 행을 시한까지 막는다."""
+        self._db.execute(
+            """UPDATE request_purges SET next_attempt_at = '1' || substr(next_attempt_at, 2)
+               WHERE request_id = :r AND stage = 'k8s' AND next_attempt_at <= :now""", {"r": request_id, "now": now or utc_now_iso()})
+
     def in_stage(self, stage) -> list[dict]:
         rows = self._db.query(
             f"SELECT {_ROW_COLUMNS} FROM request_purges WHERE stage = :s ORDER BY requested_at, request_id",
@@ -1995,6 +2011,7 @@ class RequestPurgesRepository:
             # _apply_state 의 잠금·영향 행 확인이 막지만, 지표(plan_rejected)가 results 만 읽으니 백스톱으로 한 번 더.
             self._db.execute("DELETE FROM results WHERE request_id = :r", {"r": request_id})
             self._in("DELETE FROM scan_report_digests WHERE job_id IN ({})", ids)
+            self._in("DELETE FROM purged_jobs WHERE job_id IN ({})", ids)
             self._in("DELETE FROM state_transitions WHERE entity_kind = 'data_job' AND entity_id IN ({})", ids)
             self._db.execute(
                 "DELETE FROM state_transitions WHERE entity_kind = 'request' AND entity_id = :r",

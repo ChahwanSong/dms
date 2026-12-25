@@ -1467,7 +1467,8 @@ class JobStepper:
     def _leftover_hold(self, job, phase) -> "str | None":
         """실행 관문의 둘째 물음(2026-12-25, _overlap_hold 다음): 이미 **끝난 것으로 적힌** 작업(취소·실패 등)의 실행이 클러스터에 아직 남아 있고
         함께 돌면 안 되면(_leftover_conflict) 이번 틱엔 phase 를 내지 않는다. 종단은 삭제를 기다리지 않으므로(삭제 실패·종료 유예·죽은 노드) 취소한
-        배치를 바로 다시 돌리면 옛 sync 와 새 sync 가 한 목적지에 함께 썼다. 남은 것을 지우는 것은 job_reclaim 이다 -- 여기는 기다리기만 한다.
+        배치를 바로 다시 돌리면 옛 sync 와 새 sync 가 한 목적지에 함께 썼다. 옛 작업의 기록이 지워졌어도 같다(ended_overlapping). 남은 것을 지우는
+        것은 job_reclaim, 지운 요청이면 request_purger 다 -- 여기는 기다리기만 하고, 그 정리를 줄의 맨 앞으로 옮긴다(expedite).
         점검·미리보기는 쓰지 않으므로 막지 않는다. None = 막지 않는다, 그 밖 = 이번 틱의 결과.
 
         - 남아 있음: 기다린다. 표식(worker_pool.leftover_hold -- 상대, 마지막으로 본 시각 seen, 확인한 시간의 합 waited)을 남기고 상대가 바뀔 때만
@@ -1505,20 +1506,27 @@ class JobStepper:
         waited = held["waited"] + min(gap, LEFTOVER_GAP_SECONDS) if same else 0
         payload = {"job_id": job["job_id"], "phase": phase, "previous_request_id": rid, "previous_job_id": prev, "object": what}
         if waited >= LEFTOVER_HOLD_SECONDS:
+            purge = self._repos.request_purges.get(rid)
+            why = "그 요청에 terminate_failed 이벤트가 있으면"
+            if purge is not None and purge["kind"] is None:      # 지운 요청 -- 그 화면이 없으니 정리 루프의 사유를 여기 적는다
+                payload["purge_error"] = purge["last_error"]
+                why = f"지운 요청이라 정리 루프가 지우는 중입니다(지연 사유 {purge['last_error'] or '없음'}). 사유가 purge_k8s_failed 이면"
             self._repos.observability.record_event(
                 component="stepper", severity="error", event_type="previous_work_still_running",
                 message=(f"앞선 작업(요청 {rid[:8]})의 실행이 {LEFTOVER_HOLD_SECONDS // 60}분이 지나도 클러스터에서 사라지지 않아 시작하지 않고 "
-                         f"끝냅니다: {what}. 그 요청에 terminate_failed 이벤트가 있으면 삭제가 거절되는 것이니 그 까닭을 먼저 풀고, 파드가 "
+                         f"끝냅니다: {what}. {why} 삭제가 거절되는 것이니 그 까닭을 먼저 풀고, 파드가 "
                          f"Terminating 에 갇혀 있으면 그 노드의 마운트를 복구하거나 노드를 재부팅한 뒤 다시 신청하세요. 파드 강제 삭제는 노드가 "
                          f"꺼진 것을 확인한 뒤에만 합니다 — 켜져 있으면 지운 뒤에도 계속 쓸 수 있습니다"),
                 payload=payload, request_id=job.get("request_id"))
             return self._fail_closed(job, reason_code="previous_work_still_running") or "overlap"
+        self._repos.request_purges.expedite(rid)
         self._set_leftover_marker(job, {"request_id": rid, "job_id": prev, "operation": rows[prev]["operation"], "seen": now, "waited": waited})
         if not same:
             self._repos.observability.record_event(
                 component="stepper", severity="warning", event_type="previous_work_hold",
-                message=(f"실행 보류 — 경로가 겹치는 앞선 작업(요청 {rid[:8]})은 끝났지만 그 실행이 클러스터에 아직 남아 있습니다: {what}. 사라지면 "
-                         f"자동으로 이어집니다({phase} 제출 전). {LEFTOVER_HOLD_SECONDS // 60}분 안에 사라지지 않으면 시작하지 않고 끝냅니다"),
+                message=(f"실행 보류 — 경로가 겹치는 앞선 작업({'지운 ' if rows[prev]['deleted'] else ''}요청 {rid[:8]})은 끝났지만 그 실행이 "
+                         f"클러스터에 아직 남아 있습니다: {what}. 사라지면 자동으로 이어집니다({phase} 제출 전). "
+                         f"{LEFTOVER_HOLD_SECONDS // 60}분 안에 사라지지 않으면 시작하지 않고 끝냅니다"),
                 payload=payload, request_id=job.get("request_id"))
         self._repos.data_jobs.touch_held(job["job_id"], expected_state=job["state"])
         return "held"
