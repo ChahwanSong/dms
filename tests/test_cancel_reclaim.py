@@ -98,6 +98,8 @@ def test_a_cancel_whose_delete_failed_is_finished_by_the_controller(db, monkeypa
     k8s.lists.clear()
     assert net.at(5) == 0 and k8s.lists == []                             # 유예 -- 취소 라우트가 아직 지우는 중일 수 있다
     assert net.at(31) == 0 and ("Job", vcjob) in k8s.objs                 # 아직 안 지워진다 -- 포기하지 않는다
+    # 취소 라우트가 방금 남긴 같은 종류의 이벤트에는 까닭이 없다 -- 그것이 이쪽의 까닭을 쿨다운으로 가리지 않는다.
+    assert [(e["component"], "webhook" in e["message"]) for e in _events(repos, rid, "terminate_failed")] == [("api", False), ("cancel-reclaim", True)]
     denied.clear()
     assert net.at(62) == 1 and ("Job", vcjob) not in k8s.objs
     [ev] = _events(repos, rid, "cancelled_job_reclaimed")
@@ -295,21 +297,42 @@ def test_new_cancels_go_before_the_backlog_a_restart_leaves(db, monkeypatch):
     assert max(map(len, asked)) == 2 and len(set.union(*asked)) == 7       # 셀렉터가 길어지지 않고, 그래도 모두 본다
 
 
-def test_known_leftovers_go_before_unseen_jobs_and_final_looks_go_last(db, monkeypatch):
-    monkeypatch.setattr(cr, "LIMIT", 1)
+def test_unseen_jobs_go_before_final_looks_and_a_delete_is_confirmed_first(db, monkeypatch):
     repos, k8s = Repositories(db), _StrictK8s()
-    _, stuck = _job(repos, db)
-    denied, net = _deny(k8s, [_obj(k8s, stuck)]), _Net(repos, k8s)
-    net.at(40)
+    first = _job(repos, db, at=iso_plus(NOW, -60))[1]
+    net = _Net(repos, k8s)
+    _obj(k8s, first)
+    assert net.at(40) == 1
+    monkeypatch.setattr(cr, "LIMIT", 1)
     for i in range(5):
         _job(repos, db, at=iso_plus(NOW, 5 + i))                          # 더 최근의 취소가 줄을 섰다
-    denied.clear()
-    assert net.at(71) == 1 and k8s.objs == {}
+    k8s.lists.clear()
+    net.at(71)
+    assert first in k8s.lists[0][1]                                       # 지운 것이 정말 사라졌는지부터
     monkeypatch.setattr(cr, "LIMIT", 10)
-    net.at(120), net.at(160)                                              # 여섯 모두 봤다 -- 15분 뒤 마지막 확인을 기다린다
+    net.at(120)                                                           # 여섯 모두 봤다 -- 15분 뒤 마지막 확인을 기다린다
     monkeypatch.setattr(cr, "LIMIT", 2)
     _obj(k8s, _job(repos, db, at=iso_plus(NOW, -86400))[1])               # 아직 안 본, 더 오래된 취소
     assert net.at(1200) == 1 and k8s.objs == {}
+
+
+def test_more_failing_jobs_than_one_lookup_holds_do_not_shut_out_the_rest(db, monkeypatch):
+    # 2026-12-25 재검토 재현: 실패한 잡을 조회 묶음(LIMIT)에 먼저 담으면, 그 수가 묶음보다 많을 때 새로 취소된 rm 은 조회조차 되지 않는다.
+    monkeypatch.setattr(cr, "LIMIT", 3)
+    repos, k8s = Repositories(db), _StrictK8s()
+    net = _Net(repos, k8s)
+
+    def slow():
+        net.clock.t += 6                                                  # 예산을 넘긴다 -- 틱마다 하나씩만 시도된다
+    stuck = [_obj(k8s, _job(repos, db)[1]) for _ in range(40)]
+    _deny(k8s, stuck, hang=slow)
+    for t in range(40, 7200, 30):
+        net.at(t)
+    assert set(k8s.tried) == set(stuck)
+    vcjob = _obj(k8s, _job(repos, db, at=iso_plus(NOW, 7200))[1])
+    for t in range(7240, 7500, 30):
+        net.at(t)
+    assert ("Job", vcjob) in k8s.deleted
 
 
 def test_a_submission_that_lands_after_the_check_is_still_caught(db):
@@ -373,6 +396,65 @@ def test_a_slow_lookup_leaves_time_to_delete(db):
     assert net.at(40) == 1 and k8s.objs == {}
 
 
+def test_a_hanging_object_does_not_hide_the_other_objects_of_its_job(db):
+    # 재시도가 늘 같은 순서면 앞 객체가 매번 시간을 다 써 뒤 객체는 창이 끝날 때까지 한 번도 시도되지 않는다(2026-12-25 재검토 재현).
+    repos, k8s = Repositories(db), _StrictK8s()
+    _, jid = _job(repos, db)
+    vcjob, pod, net = _obj(k8s, jid), _obj(k8s, jid, kind="Pod"), _Net(repos, k8s)
+
+    def slow():
+        net.clock.t += 40
+    _deny(k8s, [vcjob], exc=TimeoutError("timed out"), hang=slow)
+    for t in range(40, 86400, 30):
+        net.at(t)
+    assert set(k8s.objs) == {("Job", vcjob)} and ("Pod", pod) in k8s.deleted
+
+
+def test_an_object_that_went_away_by_itself_is_noted_once(db):
+    # 삭제의 답만 못 받았거나 사람이 지웠다 -- 요청의 마지막 이벤트가 「아직 남아 있다」로 끝나지 않는다.
+    repos, k8s = Repositories(db), _StrictK8s()
+    rid, jid = _job(repos, db)
+    vcjob, net = _obj(k8s, jid), _Net(repos, k8s)
+    _deny(k8s, [vcjob], exc=TimeoutError("timed out"))
+    net.at(40)
+    del k8s.objs[("Job", vcjob)]
+    for t in range(70, 2000, 30):
+        net.at(t)
+    [ev] = _events(repos, rid, "cancelled_job_reclaimed")
+    assert ev["severity"] == "info" and ev["payload"] == {"job_id": jid, "reclaimed": []}
+
+
+@pytest.mark.parametrize("what", ["lookup", "delete"])
+def test_the_share_of_time_it_holds_the_controller_stays_small(db, what):
+    repos, k8s = Repositories(db), _StrictK8s()
+    net, held, last = _Net(repos, k8s), 0, 7200
+    names = [_obj(k8s, _job(repos, db)[1]) for _ in range(40)]
+
+    def slow(seconds):
+        net.clock.t += seconds
+    if what == "delete":
+        _deny(k8s, names, hang=lambda: slow(4.9))                         # 하나는 예산 안, 둘이면 넘는다
+    else:
+        real, n = k8s.list_vcjob_briefs, [0]
+
+        def flaky(ns, sel):                                               # 하나 걸러 한 번 멈춘다 -- 백오프가 매번 초기화된다
+            n[0] += 1
+            if n[0] % 2:
+                slow(40)
+                raise TimeoutError("timed out")
+            return real(ns, sel)
+        k8s.list_vcjob_briefs = flaky
+        for i in range(200):
+            _obj(k8s, _job(repos, db, at=iso_plus(NOW, i * 30))[1])
+    t = 40
+    while net.clock.t < 1000 + last:
+        before = net.clock.t = max(net.clock.t, 1000.0 + t)
+        net.at(t)
+        held += net.clock.t - before
+        t = net.clock.t - 1000 + 30
+    assert held / last < 0.15
+
+
 def test_an_apiserver_that_stops_answering_does_not_take_the_controller(db):
     # 답하지 않는 삭제는 하나가 약 40초다 -- 나머지 잡을 같은 틱에 이어서 시도하지 않고, 쥔 시간보다 훨씬 오래 쉰다(단일 스레드의 stepper).
     repos, k8s = Repositories(db), _StrictK8s()
@@ -389,7 +471,8 @@ def test_an_apiserver_that_stops_answering_does_not_take_the_controller(db):
     for t in range(70, 3640, 30):
         net.at(t)
     assert len(k8s.tried) <= 10
-    assert {n: k8s.tried.count(n) for n in names} == {n: 2 for n in names}      # 오래 기다린 것부터 돌아가며 -- 하나가 앞을 독차지하지 않는다
+    counts = [k8s.tried.count(n) for n in names]
+    assert min(counts) >= 2 and max(counts) - min(counts) <= 1            # 오래 기다린 것부터 돌아가며 -- 하나가 앞을 독차지하지 않는다
     denied.clear()
     for t in range(3640, 5000, 30):
         net.at(t)

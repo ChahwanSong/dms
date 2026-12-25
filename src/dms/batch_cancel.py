@@ -319,12 +319,12 @@ def finish_pause(repos, adapter, batch_id, *, component, reterminate=False, now=
 
 def _event(repos, request_id, *, component, severity, event_type, message, payload, now=None,
            cooldown=_EVENT_COOLDOWN_SECONDS):
-    """같은 (요청, 종류) 이벤트는 쿨다운 안에 한 번만 -- 영구 실패하는 자식이 5초 틱마다 events 를 채우지 않게. 이벤트 기록
+    """같은 (요청, 종류, 남긴 쪽) 이벤트는 쿨다운 안에 한 번만 -- 영구 실패하는 자식이 5초 틱마다 events 를 채우지 않게. 이벤트 기록
     자체의 실패는 정리를 막지 않는다(record_event 가 예외를 올리지 않는다)."""
     now = now or utc_now_iso()
     if request_id is not None and repos.db.query_one(
-            "SELECT 1 AS x FROM events WHERE request_id = :r AND event_type = :t AND at > :since LIMIT 1",
-            {"r": request_id, "t": event_type, "since": iso_plus(now, -cooldown)}):
+            "SELECT 1 AS x FROM events WHERE request_id = :r AND event_type = :t AND component = :c AND at > :since LIMIT 1",
+            {"r": request_id, "t": event_type, "c": component, "since": iso_plus(now, -cooldown)}):
         return
     repos.observability.record_event(component=component, severity=severity, event_type=event_type,
                                      message=message[:500], payload=payload, request_id=request_id)

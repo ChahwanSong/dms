@@ -9,18 +9,19 @@
 - 대상은 state = Cancelled 뿐이다. DB 에 없는 잡의 객체를 고아로 단정하지 않는다(덤프에서 복원한 DB 면 도는 잡이 전부 그렇다). Failed·Rejected·
   TimedOut 잡의 남은 객체는 대상이 아니다(BACKLOG).
 - 끝난 객체는 두고 pod-gc 에 맡긴다 -- 취소가 닿기 전에 단계를 마친 자식(stepper._stop_for_batch)의 파드 로그는 그것이 유일한 사본이다.
-- 조회 실패는 모름이다: 없는 것으로 치지 않고 다시 본다. 지운 것도 다음 틱에 정말 사라졌는지 다시 본다.
+- 조회 실패는 모름이다: 없는 것으로 치지 않고 다시 본다. 지운 것도 30초쯤 뒤에 정말 사라졌는지(또는 삭제 중인지) 다시 본다.
 - 본 결과는 이 객체의 메모리에만 있다(pod_gc._retry_at 과 같은 관례). 재시작하면 창(WINDOW_SECONDS) 안의 취소를 처음부터 다시 볼 뿐이다. 잡의
   updated_at 이 바뀌면 다시 본다 -- 늦은 제출이 ref 를 남긴 것이다(data_jobs.record_phase_ref).
 - 남은 것이 없던 잡도 취소 뒤 SETTLED_SECONDS 가 지나 한 번 더 본다: 겹친 컨트롤러의 제출이 ref 도 이벤트도 남기지 못하고 늦게 들어올 수 있다.
 - 안 지워지는 객체 하나가 나머지를 막지 않는다(2026-12-25 검토 재현 -- 삭제가 늘 500 인 파드 하나 때문에 다른 잡의 rm 이 하루 종일 남았다): 지우기에
-  실패했던 잡은 그 틱의 맨 뒤에서, 그들끼리는 오래 기다린 것부터 다시 하고, 삭제 실패는 그 잡의 재시도만 늦춘다.
-- 컨트롤러는 단일 스레드라 여기서 오래 쥐면 stepper 가 굶는다: 틱마다 조회는 한 번(목록 둘)이고, BUDGET_SECONDS 를 넘기면 나머지 삭제는 다음 틱이다.
-  답하지 않는 apiserver 앞에서는 호출 하나가 약 40초라(BACKLOG) 예산을 크게 넘긴 틱 뒤에는 쥔 시간의 REST_FACTOR 배를 쉬고, 조회가 안 되면 점점
-  뜸하게 온다(_back_off). 볼 잡이 없으면 클러스터에 묻지 않는다.
+  실패했던 잡은 맨 뒤에서, 그들끼리는 오래 기다린 것부터 다시 하고(_due), 한 잡 안에서는 다시 할 때 순서를 섞는다.
+- 컨트롤러는 단일 스레드라 여기서 오래 쥐면 stepper 가 굶는다: 틱마다 조회는 한 번(목록 둘)이고, BUDGET_SECONDS 를 넘기면 나머지 삭제는 다음 틱이며,
+  넘긴 시간의 REST_FACTOR 배를 쉰다(최대 RETRY_MAX_SECONDS). 답하지 않는 apiserver 앞에서는 호출 하나가 약 40초라(BACKLOG) 멈춘 삭제 하나가
+  나머지를 6~7분씩 늦춘다. 조회가 안 되면 점점 뜸하게 온다(_back_off). 볼 잡이 없으면 클러스터에 묻지 않는다.
 """
 import json
 import logging
+import random
 import time
 from typing import NamedTuple
 
@@ -58,7 +59,7 @@ class CancelReclaimer:
         self._exec = execution_adapter
         self._monotonic = monotonic
         self._looked = {}            # job_id -> _Look
-        self._pause = 0              # 조회가 안 되어 쉬는 간격(초), 0 = 정상
+        self._pause = 0              # 조회가 안 되어 쉰 간격(초), 0 = 정상
         self._resume_at = 0.0        # 이때까지 묻지 않는다(monotonic)
 
     def run_once(self, *, now_iso: "str | None" = None) -> int:
@@ -74,43 +75,53 @@ class CancelReclaimer:
         try:
             live = live_refs([row["job_id"] for row in batch])
         except Exception as exc:  # noqa: BLE001 -- 모름: 아무것도 본 것으로 치지 않는다
-            self._back_off(exc, len(batch))
+            self._back_off(exc, len(batch), start)
             return 0
         self._pause = 0
         settled, left = iso_plus(now_iso, -SETTLED_SECONDS), []
         for row in batch:
+            seen = self._looked.get(row["job_id"]) or _Look(None, None)
             if live.get(row["job_id"]):
-                left.append((self._looked.get(row["job_id"]) or _Look(None, None), row))
-            else:
-                due = None if row["updated_at"] < settled else start + SETTLED_SECONDS
-                self._looked[row["job_id"]] = _Look(row["updated_at"], due)
-        left.sort(key=lambda x: (1, x[0].due) if x[0].failed else (0, 0))       # 안정 정렬 -- 나머지는 _due 의 순서 그대로
+                left.append((seen, row))
+                continue
+            if seen.failed:          # 답만 못 받은 삭제·사람이 지움·스스로 끝남 -- 마지막 이벤트가 「아직 남아 있다」로 끝나지 않게
+                self._note(row, "info", "남아 있던 취소된 잡의 객체가 더는 돌지 않습니다(지워졌거나 스스로 끝남)", [])
+            due = None if row["updated_at"] < settled else start + SETTLED_SECONDS
+            self._looked[row["job_id"]] = _Look(row["updated_at"], due)
         until, reclaimed = self._monotonic() + BUDGET_SECONDS, 0
         for seen, row in left:
             if self._monotonic() >= until:
                 break                # 손대지 못한 잡은 본 것으로 치지 않으니 다음 틱에 다시 고른다
-            done, failed = self._terminate(live[row["job_id"]], until)
+            refs = live[row["job_id"]]
+            if seen.failed:
+                random.shuffle(refs)     # 앞 객체가 시간을 다 쓰는 잡에서 뒤 객체도 차례가 온다
+            done, failed = self._terminate(refs, until)
             retry = min(max(seen.retry * 2, INTERVAL_SECONDS), RETRY_MAX_SECONDS)
             self._looked[row["job_id"]] = _Look(row["updated_at"], start + retry, retry, failed is not None)
             self._report(row, done, failed, now_iso)
             reclaimed += failed is None
-        end = self._monotonic()
-        if end - start > 2 * BUDGET_SECONDS:             # 답하지 않는 호출이 있었다
-            self._resume_at = end + min((end - start) * REST_FACTOR, RETRY_MAX_SECONDS)
+        self._rest(start)
         return reclaimed
 
+    def _rest(self, start, at_least=0) -> int:
+        """예산을 넘긴 시간의 REST_FACTOR 배(적어도 at_least)를 쉰다 -> 쉬는 초."""
+        end = self._monotonic()
+        rest = min(max((end - start - BUDGET_SECONDS) * REST_FACTOR, at_least), RETRY_MAX_SECONDS)
+        self._resume_at = end + rest
+        return round(rest)
+
     def _due(self, now_iso, now) -> list:
-        """이번에 볼 잡(최대 LIMIT). 순서: 남은 것이 있던 잡 → 아직 안 본 잡(최근 취소부터 -- 재시작 뒤의 밀린 확인보다 방금 취소한 rm 이 먼저다)
-        → 마지막 확인."""
+        """이번에 볼 잡(최대 LIMIT) -- 지우는 순서이기도 하다: 지운 것의 확인 → 아직 안 본 잡(최근 취소부터 -- 재시작 뒤의 밀린 확인보다 방금 취소한
+        rm 이 먼저다) → 마지막 확인 → 지우기에 실패했던 잡(오래 기다린 것부터)."""
         looked, due = {}, []
         for row in self._repos.data_jobs.cancelled_between(iso_plus(now_iso, -WINDOW_SECONDS), iso_plus(now_iso, -GRACE_SECONDS)):
             seen = self._looked.get(row["job_id"])
             if seen is None or seen.updated_at != row["updated_at"]:
-                due.append((1, row))
+                due.append(((1, 0), row))
                 continue
             looked[row["job_id"]] = seen
             if seen.due is not None and seen.due <= now:
-                due.append((0 if seen.retry else 2, row))
+                due.append(((3, seen.due) if seen.failed else (0 if seen.retry else 2, 0), row))
         self._looked = looked        # 지워졌거나 창을 벗어난 잡은 잊는다
         due.sort(key=lambda d: d[0])                     # 안정 정렬 -- 같은 순위는 최근 취소부터(질의 순서)
         return [row for _, row in due[:LIMIT]]
@@ -133,10 +144,7 @@ class CancelReclaimer:
         if done:
             # 쿨다운 없이: 정말 지웠을 때만 남는다. 거르면 요청의 마지막 이벤트가 「아직 남아 있다」로 끝날 수 있다.
             logger.warning("reclaimed objects of cancelled job=%s refs=%s", jid, done)
-            self._repos.observability.record_event(
-                component=COMPONENT, severity="warning", event_type="cancelled_job_reclaimed",
-                message=f"취소된 잡의 객체가 클러스터에 남아 있어 다시 지웠습니다: {', '.join(done)}"[:500],
-                payload={"job_id": jid, "reclaimed": done}, request_id=rid)
+            self._note(row, "warning", f"취소된 잡의 객체가 클러스터에 남아 있어 다시 지웠습니다: {', '.join(done)}", done)
         if failed is not None:
             logger.warning("could not delete objects of cancelled job=%s: %s", jid, _why(failed))
             _event(self._repos, rid, component=COMPONENT, severity="error", event_type="terminate_failed",
@@ -144,10 +152,14 @@ class CancelReclaimer:
                            f"{iso_plus(row['updated_at'], WINDOW_SECONDS)}",
                    payload={"job_id": jid, "after_cancel": True}, now=now_iso, cooldown=FAILURE_EVENT_SECONDS)
 
-    def _back_off(self, exc, jobs: int) -> None:
+    def _note(self, row, severity, message, reclaimed) -> None:
+        self._repos.observability.record_event(
+            component=COMPONENT, severity=severity, event_type="cancelled_job_reclaimed", message=message[:500],
+            payload={"job_id": row["job_id"], "reclaimed": reclaimed}, request_id=row["request_id"])
+
+    def _back_off(self, exc, jobs: int, start) -> None:
         """조회가 안 된다: 다음 시도까지 점점 길게 쉰다. 이벤트도 그 간격으로만 남는다."""
-        self._pause = min(max(self._pause * 2, INTERVAL_SECONDS), RETRY_MAX_SECONDS)
-        self._resume_at = self._monotonic() + self._pause
+        self._pause = self._rest(start, max(self._pause * 2, INTERVAL_SECONDS))
         message = f"{_why(exc)}: could not check {jobs} cancelled jobs for leftovers -- next try in {self._pause}s"
         logger.warning("%s", message)
         self._repos.observability.record_event(
