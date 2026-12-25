@@ -446,7 +446,8 @@ def test_poll_vcjob_pod_list_failure_is_poll_failed_not_a_verdict():
 
 
 @pytest.mark.parametrize("vc_phase, expected", [("Running", ExecStatus.RUNNING), ("Aborting", ExecStatus.RUNNING),
-                                                ("Completed", ExecStatus.SUCCEEDED), ("Pending", ExecStatus.PENDING)])
+                                                ("Completed", ExecStatus.SUCCEEDED), ("Pending", ExecStatus.PENDING),
+                                                (None, ExecStatus.PENDING)])
 def test_poll_vcjob_not_ended_does_not_read_pods(vc_phase, expected):
     # 끝나지 않은(또는 성공한) vcjob 은 파드를 보지 않는다 -- Aborting 중 DeadlineExceeded 파드가 있어도 아직 RUNNING.
     k8s = _FakeK8s()

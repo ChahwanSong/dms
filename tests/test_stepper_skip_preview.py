@@ -342,6 +342,20 @@ def test_recheck_failure_rejects_like_the_batch_confirm(repos):
     assert "preview" not in _phases(adapter, jid)
 
 
+def test_a_recheck_failure_on_a_stale_snapshot_leaves_the_running_child_alone(repos):
+    # 겹친 stepper(2026-12-25): 다른 쪽이 이미 승인해 실행으로 넘어간 자식이다 -- 거부도, 거부했다는 이벤트도 남기지 않는다.
+    bid = _batch(repos)
+    rid, jid = _child(repos, bid, payload_extra={"dest_owner": {"rule": "storage", "owner": "5:5", "storage": "s2",
+                                                                 "pv_root": None}})
+    adapter = StubExecutionAdapter()
+    st = _to_preflight_success(repos, adapter, jid)
+    stale = repos.data_jobs.claim_steppable()[0]
+    repos.db.execute("UPDATE data_jobs SET state = 'Executing' WHERE job_id = :j", {"j": jid})
+    st._step_one(stale)
+    assert repos.data_jobs.get_job(jid)["state"] == "Executing" and repos.requests.get(rid)["state"] != "Rejected"
+    assert _events(repos, "batch_child_recheck_rejected") == []
+
+
 def test_brake_between_the_python_check_and_the_cas_falls_back_to_the_preview(repos, monkeypatch):
     # Python 판정 뒤 SQL 전에 :skip-preview-off 가 커밋됐다 -- 승인 0 행, 정보 이벤트, 미리보기로(물러섬).
     bid = _batch(repos)

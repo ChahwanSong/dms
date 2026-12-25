@@ -20,6 +20,7 @@ import re
 
 import pytest
 
+from dms.db import iso_plus, utc_now_iso
 from dms.domain import DataJobState, RequestState
 from dms.execution import ExecStatus, ExecutionError, JobSpec, SubmitUndecided
 from dms.execution_manifests import (SPEC_FINGERPRINT_ANNOTATION, build_preflight_pod, build_volcano_job,
@@ -1125,6 +1126,213 @@ def test_stale_preview_poll_does_not_send_a_confirmed_rm_back_to_confirm_pending
     assert JobStepper(repos, _rm_volcano(repos, k8s), settings=_Settings())._step_one(stale) == "Executing"
     assert repos.data_jobs.get_job(jid)["state"] == "Executing"
     assert ("Executing", "ConfirmPending") not in _transitions(repos, jid)
+
+
+def test_a_stale_verdict_does_not_end_a_job_another_stepper_is_running(db):
+    """2026-12-25 설계 검토 재현: 낡은 스냅숏을 쥔 stepper 가 그 사이 배치 제외된 노드를 보고 fail-closed 한다. 예전엔 다른 stepper 가 이미 돌리는
+    잡이 Rejected 로 적혔고, 이제 그러면 job_reclaim 이 멀쩡한 vcjob 을 지운다."""
+    repos = Repositories(db)
+    rid, jid = _scan_job(repos)
+    k8s = _StrictK8s()
+    tick = lambda: JobStepper(repos, _volcano(repos, k8s), settings=_Settings()).run_once()[jid]  # noqa: E731
+    assert tick() == "Preflight"
+    k8s.set_status("Pod", k8s.created[0], {"phase": "Succeeded"})
+    stale = repos.data_jobs.claim_steppable()[0]
+    assert tick() == "Running"
+    [vcjob] = [n for n in k8s.created if "-execution-" in n]
+    k8s.set_status("Job", vcjob, {"state": {"phase": "Running"}})
+    repos.node_exclusions.exclude("n1", reason="점검", actor="ops")
+    JobStepper(repos, _volcano(repos, k8s), settings=_Settings())._step_one(stale)
+    job = repos.data_jobs.get_job(jid)
+    assert job["state"] == "Running" and job["reason_code"] is None and repos.requests.get(rid)["state"] == "Running"
+    assert ("Job", vcjob) in k8s.objs and k8s.deleted == []               # 끝내지 못한 잡의 것은 하나도 지우지 않는다
+    k8s.set_status("Job", vcjob, {"state": {"phase": "Aborted"}})         # 다음 틱은 새 스냅숏으로 진짜 결과를 적는다
+    assert tick() == "Failed" and repos.data_jobs.get_job(jid)["reason_code"] == "execution_failed"
+
+
+def test_a_stale_verdict_sees_an_execution_that_did_not_change_the_state(db):
+    # rm·sync 의 실행 제출은 Executing → Executing 이라 상태 비교만으로는 모른다 -- 스냅숏에 없던 단계가 근거다.
+    repos = Repositories(db)
+    rid, jid = _rm_job(repos)
+    k8s = _StrictK8s()
+    tick = _rm_to_preview_done(repos, k8s, jid)
+    assert tick() == "ConfirmPending"
+    db.execute("UPDATE data_jobs SET state = 'Executing' WHERE job_id = :j", {"j": jid})
+    assert tick() == "Executing"
+    [ep] = [n for n in k8s.created if "exec-preflight" in n]
+    k8s.set_status("Pod", ep, {"phase": "Succeeded"})
+    stale = repos.data_jobs.claim_steppable()[0]
+    assert tick() == "Executing" and "execution" in repos.data_jobs.get_job(jid)["phase_refs"]
+    repos.node_exclusions.exclude("n1", reason="점검", actor="ops")
+    JobStepper(repos, _rm_volcano(repos, k8s), settings=_Settings())._step_one(stale)
+    assert repos.data_jobs.get_job(jid)["state"] == "Executing" and repos.requests.get(rid)["state"] == "Running"
+    # 새 스냅숏의 같은 판정은 그대로 끝낸다(가드가 정상 종단을 막지 않는다 -- vcjob 은 아직 시작 전이다).
+    [vcjob] = [n for n in k8s.created if "-execution-" in n]
+    k8s.set_status("Job", vcjob, {"state": {"phase": "Pending"}})
+    assert tick() == "Failed" and ("Job", vcjob) not in k8s.objs
+    assert repos.requests.get(rid)["state"] == "Failed"
+
+
+def test_an_end_is_recorded_before_anything_is_deleted(db, monkeypatch):
+    """2026-12-25 검토 재현: B 의 실행 제출이 확실히 실패해(403) 잡을 끝내려는 동안, 겹친 A 가 같은 실행을 만들고 기록한다. 예전엔 B 가 라벨 조회로
+    찾은 A 의 vcjob 을 지운 **다음에야** 종단이 거절되어 도는 rm 이 끊겼다. 이제 종단이 먼저라 A 의 늦은 제출이 물러난다."""
+    repos = Repositories(db)
+    rid, jid = _rm_job(repos)
+    k8s = _StrictK8s()
+    tick = _rm_to_preview_done(repos, k8s, jid)
+    assert tick() == "ConfirmPending"
+    db.execute("UPDATE data_jobs SET state = 'Executing' WHERE job_id = :j", {"j": jid})
+    assert tick() == "Executing"
+    k8s.set_status("Pod", [n for n in k8s.created if "exec-preflight" in n][0], {"phase": "Succeeded"})
+    a_snapshot, b_snapshot = repos.data_jobs.claim_steppable()[0], repos.data_jobs.claim_steppable()[0]
+    b = JobStepper(repos, _rm_volcano(repos, k8s), settings=_Settings())
+
+    def refused(spec):
+        raise ExecutionError("submit_failed", "403 exceeded quota")
+    monkeypatch.setattr(b._exec, "submit", refused)
+    find, seen = b._exec.unrecorded_refs, []
+
+    def racing(job_id, recorded):
+        seen.append(repos.data_jobs.get_job(job_id)["state"])
+        JobStepper(repos, _rm_volcano(repos, k8s), settings=_Settings())._step_one(a_snapshot)
+        return find(job_id, recorded)
+    monkeypatch.setattr(b._exec, "unrecorded_refs", racing)
+    assert b._step_one(b_snapshot) == "Failed" and seen == ["Failed"]
+    assert repos.data_jobs.get_job(jid)["reason_code"] == "execution_submit_failed:submit_failed"
+    assert [n for kind, n in k8s.objs if "-execution-" in n] == [] and repos.requests.get(rid)["state"] == "Failed"
+
+
+def test_the_reason_survives_a_crash_while_leftovers_are_looked_up(db, monkeypatch):
+    # 2026-12-25 재검토 재현: 잡을 적고 요청을 적기 전에 k8s 를 기다리면, 그 사이의 재시작·취소가 요청의 사유를 orphan_recovery 로 바꾼다.
+    repos = Repositories(db)
+    rid, jid = _scan_job(repos)
+    k8s = _StrictK8s()
+    assert JobStepper(repos, _volcano(repos, k8s), settings=_Settings()).run_once()[jid] == "Preflight"
+    k8s.set_status("Pod", k8s.created[0], {"phase": "Failed"})
+    dying = JobStepper(repos, _volcano(repos, k8s), settings=_Settings())
+
+    def killed(*a):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(dying._exec, "unrecorded_refs", killed)
+    with pytest.raises(KeyboardInterrupt):
+        dying.run_once()
+    job = repos.data_jobs.get_job(jid)
+    assert (job["state"], repos.requests.get(rid)["state"]) == ("Rejected", "Rejected")
+    assert job["reason_code"] == repos.requests.last_reason_code(rid) == "preflight_failed"
+
+
+def test_a_stale_verdict_does_not_relabel_a_cancelled_request(db):
+    # 취소 라우트가 잡을 Cancelled 로 적고 요청을 적기 전, stepper 가 지워진 vcjob 을 「실패」로 읽었다 -- 요청은 적힌 결과를 따른다.
+    repos = Repositories(db)
+    rid, jid = _scan_job(repos)
+    stepper = JobStepper(repos, _volcano(repos, _StrictK8s()), settings=_Settings())
+    stale = repos.data_jobs.claim_steppable()[0]
+    repos.data_jobs.set_job_state(jid, DataJobState.CANCELLED, reason_code="cancelled_by_user", actor="alice")
+    assert stepper._finalize(stale, DataJobState.FAILED, reason_code="execution_failed") is True
+    assert (repos.requests.get(rid)["state"], repos.requests.last_reason_code(rid)) == ("Cancelled", "cancelled_by_user")
+
+
+def test_an_observed_success_is_not_turned_into_a_cancel(db):
+    # 끝까지 돈 것을 본 stepper 가 취소·일시중단의 기록과 겹쳤다: 따라 적으면 끝난 rm 이 「중단됨」이 되어 재시작이 다시 돌린다(거짓 취소 금지).
+    repos = Repositories(db)
+    rid, jid = _scan_job(repos)
+    stepper = JobStepper(repos, _volcano(repos, _StrictK8s()), settings=_Settings())
+    stale = repos.data_jobs.claim_steppable()[0]
+    repos.data_jobs.set_job_state(jid, DataJobState.CANCELLED, reason_code="stopped_by_batch_pause", actor="ops")
+    assert stepper._finalize(stale, DataJobState.SUCCEEDED, summary={"files": 3}) is True
+    assert repos.requests.get(rid)["state"] == "Succeeded" and repos.requests.result(rid)["summary"] == {"files": 3}
+
+
+def test_an_end_that_is_already_recorded_still_settles_the_request(db):
+    # 잡 종단만 적히고 요청 화해 전에 죽은 창(finalize_from_job): 낡은 스냅숏의 종단 판정이 요청까지 맞춘다.
+    repos = Repositories(db)
+    rid, jid = _scan_job(repos)
+    stepper = JobStepper(repos, _volcano(repos, _StrictK8s()), settings=_Settings())
+    stale = repos.data_jobs.claim_steppable()[0]
+    repos.data_jobs.set_job_state(jid, DataJobState.FAILED, reason_code="execution_failed", actor="stepper")
+    assert repos.requests.get(rid)["state"] == "Running"
+    assert stepper._finalize(stale, DataJobState.FAILED, reason_code="execution_failed") is True
+    assert repos.requests.get(rid)["state"] == "Failed"
+
+
+def test_a_stale_failed_poll_does_not_end_a_job_that_moved_on(db):
+    # 단계는 그대로이고 상태만 앞서 간 경우: 낡은 PreviewRunning 스냅숏이 그 사이 치워진 미리보기 vcjob 을 폴링하면 「실패」다.
+    repos = Repositories(db)
+    rid, jid = _rm_job(repos)
+    k8s = _StrictK8s()
+    tick = _rm_to_preview_done(repos, k8s, jid)
+    stale = repos.data_jobs.claim_steppable()[0]
+    assert tick() == "ConfirmPending"
+    del k8s.objs[("Job", [n for n in k8s.created if "-preview-" in n][0])]
+    JobStepper(repos, _rm_volcano(repos, k8s), settings=_Settings())._step_one(stale)
+    assert repos.data_jobs.get_job(jid)["state"] == "ConfirmPending" and repos.requests.get(rid)["state"] == "Running"
+
+
+def test_set_job_state_refuses_when_a_phase_the_caller_does_not_know_exists(db):
+    repos = Repositories(db)
+    _, jid = _scan_job(repos)
+    move = lambda **kw: repos.data_jobs.set_job_state(jid, DataJobState.FAILED, actor="stepper", **kw)  # noqa: E731
+    repos.data_jobs.set_phase_ref(jid, "preflight", "pod/p")
+    assert not move(expected_phases=()) and not move(expected_phases={"execution": "x"}) and not move(expected_state="Running")
+    assert repos.data_jobs.get_job(jid)["state"] == "Pending"
+    assert move(expected_state="Pending", expected_phases={"preflight": "pod/p", "execution": "vcjob/x"})      # 아는 단계가 더 많은 것은 상관없다
+
+
+@pytest.mark.parametrize("phase", ["preview", "execution"])
+def test_a_vcjob_volcano_has_not_picked_up_waits_and_says_so(db, phase):
+    """2026-12-25 라이브 재현: Volcano 컨트롤러가 잠깐 멈추면 vcjob 에 상태가 없다. 잡은 실패로 끝나지 않고 기다리다 이어서 돌고, 오래가면 요청에
+    한 번 알린다(PodGroup 이 없어 대시보드의 Volcano 대기에는 안 나온다)."""
+    from dms.stepper import NO_STATUS_EVENT_SECONDS, NO_STATUS_WARN_SECONDS
+    repos = Repositories(db)
+    rid, jid = _rm_job(repos)
+    k8s = _StrictK8s()
+    tick = lambda: JobStepper(repos, _rm_volcano(repos, k8s), settings=_Settings()).run_once().get(jid)  # noqa: E731
+    waiting, after = ("PreviewRunning", "ConfirmPending") if phase == "preview" else ("Executing", "Succeeded")
+    if phase == "preview":
+        assert tick() == "Preflight"
+        k8s.set_status("Pod", k8s.created[0], {"phase": "Succeeded"})
+    else:
+        assert _rm_to_preview_done(repos, k8s, jid)() == "ConfirmPending"
+        db.execute("UPDATE data_jobs SET state = 'Executing' WHERE job_id = :j", {"j": jid})
+        assert tick() == "Executing"
+        k8s.set_status("Pod", [n for n in k8s.created if "exec-preflight" in n][0], {"phase": "Succeeded"})
+    assert tick() == waiting
+    [vcjob] = [n for n in k8s.created if f"-{phase}-" in n]
+    born = lambda seconds: k8s.objs[("Job", vcjob)]["metadata"].update(creationTimestamp=iso_plus(utc_now_iso(), -seconds))  # noqa: E731
+    born(NO_STATUS_WARN_SECONDS - 30)
+    assert [tick() for _ in range(3)] == [waiting] * 3 and _events(repos, rid, "vcjob_not_picked_up") == []
+    born(86400)
+    k8s.set_status("Job", vcjob, {"state": {"phase": "Pending"}})         # 큐에서 하루 기다린 vcjob 은 Volcano 가 받은 것이다
+    assert tick() == waiting and _events(repos, rid, "vcjob_not_picked_up") == []
+    k8s.set_status("Job", vcjob, {})
+    born(NO_STATUS_WARN_SECONDS + 5)
+    assert [tick() for _ in range(3)] == [waiting] * 3
+    [ev] = _events(repos, rid, "vcjob_not_picked_up")
+    assert ev["severity"] == "warning" and vcjob in ev["message"]
+    assert ev["payload"] == {"job_id": jid, "phase": phase, "ref": f"vcjob/{vcjob}"}      # job_id·phase = 포탈이 그 단계 행에 붙인다
+    for ago, count in ((NO_STATUS_EVENT_SECONDS - 60, 1), (NO_STATUS_EVENT_SECONDS + 60, 2)):
+        db.execute("UPDATE events SET at = :t WHERE event_type = 'vcjob_not_picked_up'", {"t": iso_plus(utc_now_iso(), -ago)})
+        assert tick() == waiting and len(_events(repos, rid, "vcjob_not_picked_up")) == count
+    k8s.set_status("Job", vcjob, {"state": {"phase": "Completed"}})
+    assert tick() == after
+
+
+def test_a_warned_preview_does_not_silence_the_execution(db):
+    # 2026-12-25 검토 재현: 6시간 간격을 요청 단위로 세면, 미리보기에서 한 번 알린 요청의 컨펌된 실행은 소식 없이 기다린다.
+    repos = Repositories(db)
+    rid, jid = _rm_job(repos)
+    k8s = _StrictK8s()                                                    # creationTimestamp 가 늘 오래 전이다
+    tick = lambda: JobStepper(repos, _rm_volcano(repos, k8s), settings=_Settings()).run_once().get(jid)  # noqa: E731
+    assert tick() == "Preflight"
+    k8s.set_status("Pod", k8s.created[0], {"phase": "Succeeded"})
+    assert [tick(), tick()] == ["PreviewRunning"] * 2
+    k8s.set_status("Job", [n for n in k8s.created if "-preview-" in n][0], {"state": {"phase": "Completed"}})
+    assert tick() == "ConfirmPending"
+    db.execute("UPDATE data_jobs SET state = 'Executing' WHERE job_id = :j", {"j": jid})
+    assert tick() == "Executing"
+    k8s.set_status("Pod", [n for n in k8s.created if "exec-preflight" in n][0], {"phase": "Succeeded"})
+    assert [tick(), tick(), tick()] == ["Executing"] * 3
+    assert sorted(e["payload"]["phase"] for e in _events(repos, rid, "vcjob_not_picked_up")) == ["execution", "preview"]
 
 
 def test_two_stale_execution_submits_leave_a_single_executing_self_transition(db):

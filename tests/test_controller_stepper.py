@@ -41,7 +41,7 @@ def test_stepper_loop_registered_second(db):
     loops = build_loops(_Settings(), Repositories(db))
     assert [l.name for l in loops] == [
         "planner", "job-stepper", "storage-reconciler", "retention",
-        "batch-scheduler", "batch-orchestrator", "batch-delete", "cancel-reclaim", "pod-gc", "artifact-base-check",
+        "batch-scheduler", "batch-orchestrator", "batch-delete", "job-reclaim", "job-reclaim-pods", "pod-gc", "artifact-base-check",
         "k8s-inventory"]
     assert loops[1].interval_seconds == 5
 

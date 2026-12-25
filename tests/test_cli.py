@@ -55,8 +55,8 @@ def test_controller_once(tmp_path, monkeypatch, capsys):
     assert "batch-round-prune=ok" in out
     # 배치 단위 백그라운드 삭제(2026-11-19): 조건 없이 조립 -- 빠지면 묘비(「삭제 중」) 배치가 영원히 끝나지 않는다.
     assert "batch-delete=ok" in out
-    # 취소된 잡의 남은 객체 회수(2026-12-25): 빠지면 취소 직후의 삭제가 실패한 rm·sync 가 끝까지 돈다.
-    assert "cancel-reclaim=ok" in out
+    # 끝난 잡(성공 제외)의 남은 객체 회수(2026-12-25): 빠지면 잡을 끝내며 한 삭제가 실패한 rm·sync 가 끝까지 돈다.
+    assert "job-reclaim=ok" in out and "job-reclaim-pods=ok" in out
     # k8s 인벤토리(2026-10-25): 에이전트가 올린 동기화 결과를 적용하는 루프 -- 빠지면 결과가 received 로 영원히 쌓인다.
     assert "k8s-inventory=ok" in out
 

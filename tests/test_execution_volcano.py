@@ -167,6 +167,31 @@ def test_poll_vcjob_state_mapping():
     assert a.poll(ref) == ExecStatus.FAILED
 
 
+@pytest.mark.parametrize("status", [None, {}, {"state": {}}, {"state": {"phase": ""}}])
+def test_poll_a_vcjob_volcano_has_not_picked_up_is_pending(status):
+    # 2026-12-25 라이브 재현: Volcano 컨트롤러가 멈춘 사이 만든 vcjob 엔 상태가 없다. FAILED 로 읽으면 잡은 실패로 끝나고 vcjob 은 나중에 떠서 돈다.
+    k8s = _FakeK8s()
+    a = _adapter(k8s)
+    ref = a.submit(_spec(phase="execution"))
+    obj = k8s._objs[("Job", ref.split("/", 1)[1])]
+    obj["metadata"]["creationTimestamp"] = "2026-12-25T00:00:00Z"
+    if status is not None:
+        obj["status"] = status
+    assert a.poll(ref) == ExecStatus.PENDING
+    assert a.no_status_since(ref) == "2026-12-25T00:00:00Z" and a.no_status_since("vcjob/other") == ""
+    obj["status"] = {"state": {"phase": "Running"}}
+    assert a.poll(ref) == ExecStatus.RUNNING and a.no_status_since(ref) == ""
+
+
+@pytest.mark.parametrize("phase", ["Terminated", "SomethingNew"])
+def test_poll_a_phase_that_is_not_known_to_be_alive_is_failed(phase):
+    k8s = _FakeK8s()
+    a = _adapter(k8s)
+    ref = a.submit(_spec(phase="execution"))
+    k8s.set_status("Job", ref.split("/", 1)[1], {"state": {"phase": phase}})
+    assert a.poll(ref) == ExecStatus.FAILED
+
+
 def test_poll_missing_is_failed():
     a = _adapter(_FakeK8s())
     assert a.poll("vcjob/nonexistent") == ExecStatus.FAILED

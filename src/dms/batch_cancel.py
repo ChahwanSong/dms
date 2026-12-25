@@ -30,7 +30,7 @@ launcher/worker pod 들이 보여」).
     바로 재시작하면 옛 sync 파드와 새 sync 파드가 같은 목적지를 함께 쓴다. 조회하지 못하면 모름이라 Pausing 에 머물고, 유예 뒤에도 남았으면
     그물이 다시 지운다(reterminate_jobs). Paused 가 된 **뒤에** 나타나는 객체도 있다(중단과 겹친 stepper 의 제출이 늦게 닿고 그 한 번의 삭제가
     실패했거나 제출 결과를 모른다) -- 그래서 Paused 를 벗어나는 셋(재시작·취소·마지막 항목
-    삭제)이 클러스터를 한 번 더 본다(leftovers·clear_leftovers). 그때도 못 지운 것은 cancel_reclaim 이 다시 지운다(취소 뒤 7일까지, 2026-12-25).
+    삭제)이 클러스터를 한 번 더 본다(leftovers·clear_leftovers). 그때도 못 지운 것은 job_reclaim 이 다시 지운다(취소 뒤 7일까지, 2026-12-25).
 """
 import logging
 import random
@@ -235,7 +235,7 @@ def _terminate_each(adapter, refs) -> "Exception | None":
 
 def reterminate_jobs(repos, adapter, job_ids, *, component, limit=None, seconds=None, now=None) -> "list[str]":
     """이미 Cancelled 로 기록한 잡의 객체를 **다시** 지운다(2026-12-12 검토 실증): Cancelled 커밋 뒤의 회수(sweep_after_cancel -- 멈추는 사이
-    stepper 가 제출한 단계, ref 기록이 끊긴 객체)는 한 번뿐이라, 그 한 번이 실패하면 rm·sync 가 끝까지 돌았다. cancel_reclaim 이 같은 것을
+    stepper 가 제출한 단계, ref 기록이 끊긴 객체)는 한 번뿐이라, 그 한 번이 실패하면 rm·sync 가 끝까지 돌았다. job_reclaim 이 같은 것을
     하지만(2026-12-25), 재시작은 끈 잡이 사라지기를 기다리는 중이라 여기서 바로 지우고 Pausing 도 그물의 유예 뒤 여기서 지운다. 지우는 것은 그 잡의 phase_refs 와
     라벨(전체 job_id)로 찾은 것뿐이고 없는 것을 지우는 것은 무해하다(404 는 성공). limit 을 주면 그만큼만 무작위로 -- 계속 실패하는 잡이 다른 잡을 굶기지 않게. seconds
     를 주면 준 순서대로 하다 그 시간이 지나면 새 잡을 시작하지 않는다. 잡마다, 그 안의 객체마다 격리하고(2026-12-25 -- 앞 객체의 삭제 실패가 뒤의 실행 vcjob 을 가리지
@@ -286,7 +286,7 @@ def leftovers(repos, adapter, batch_id, *, component, now=None) -> "set[str] | N
 
 def clear_leftovers(repos, adapter, batch_id, *, component) -> None:
     """Pausing·Paused 를 재시작 **없이** 벗어나는 둘(취소·마지막 항목 삭제)의 마지막 확인: 끈 잡 가운데 클러스터에 남은 것을 한 번 더 지운다.
-    조회 실패(모름)를 「없음」으로 읽지 않는다 -- 끈 잡을 모두 지워 본다(없는 것을 지우는 것은 무해하다). 그래도 남은 것은 cancel_reclaim 이
+    조회 실패(모름)를 「없음」으로 읽지 않는다 -- 끈 잡을 모두 지워 본다(없는 것을 지우는 것은 무해하다). 그래도 남은 것은 job_reclaim 이
     다시 지우지만 그 창은 7일이고, 일시중단은 그보다 오래 갈 수 있다. 예전엔 빈 목록으로 접어, 삭제가 실패해 남은 rm·sync 가
     취소 뒤에도 끝까지 돌 수 있었다(2026-12-13 dms-ssc 이식 검토에서
     재현, 2026-12-25 이 라인에). 최근에 끈 것부터 시간 예산(_CLEAR_LEFTOVERS_SECONDS) 안에서 하고, 삭제가 실패했거나 손대지 못한 것은
@@ -318,13 +318,15 @@ def finish_pause(repos, adapter, batch_id, *, component, reterminate=False, now=
 
 
 def _event(repos, request_id, *, component, severity, event_type, message, payload, now=None,
-           cooldown=_EVENT_COOLDOWN_SECONDS):
-    """같은 (요청, 종류, 남긴 쪽) 이벤트는 쿨다운 안에 한 번만 -- 영구 실패하는 자식이 5초 틱마다 events 를 채우지 않게. 이벤트 기록
+           cooldown=_EVENT_COOLDOWN_SECONDS, per_payload=False):
+    """같은 (요청, 종류, 남긴 쪽 -- per_payload 면 payload 까지) 이벤트는 쿨다운 안에 한 번만 -- 영구 실패하는 자식이 5초 틱마다 events 를 채우지 않게. 이벤트 기록
     자체의 실패는 정리를 막지 않는다(record_event 가 예외를 올리지 않는다)."""
     now = now or utc_now_iso()
     if request_id is not None and repos.db.query_one(
-            "SELECT 1 AS x FROM events WHERE request_id = :r AND event_type = :t AND component = :c AND at > :since LIMIT 1",
-            {"r": request_id, "t": event_type, "c": component, "since": iso_plus(now, -cooldown)}):
+            "SELECT 1 AS x FROM events WHERE request_id = :r AND event_type = :t AND component = :c AND at > :since"
+            + (" AND payload = :p" if per_payload else "") + " LIMIT 1",
+            {"r": request_id, "t": event_type, "c": component, "since": iso_plus(now, -cooldown),
+             **({"p": dump_json(payload)} if per_payload else {})}):
         return
     repos.observability.record_event(component=component, severity=severity, event_type=event_type,
                                      message=message[:500], payload=payload, request_id=request_id)

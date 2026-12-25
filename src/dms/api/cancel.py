@@ -13,7 +13,7 @@ ref 없이 남은 객체(2026-11-03 B3 리뷰): stepper 가 create 에 성공하
 모두 못 본다(rm·sync 실행 vcjob 이 Cancelled 잡 밑에서 끝까지 돈다). 그래서 Cancelled 커밋 뒤 라벨(전체 job_id)로 한 번 더
 찾아 끝낸다(_sweep_unrecorded -- 어댑터 unrecorded_refs, stepper._reclaim_unrecorded 와 같은 조회).
 
-이 회수는 한 번뿐이다 -- 그때 삭제나 조회가 실패하면 컨트롤러의 cancel_reclaim 이 라벨로 찾아 지워질 때까지 다시 지운다(2026-12-25). 여기서 남기는
+이 회수는 한 번뿐이다 -- 그때 삭제나 조회가 실패하면 컨트롤러의 job_reclaim 이 라벨로 찾아 지워질 때까지 다시 지운다(2026-12-25). 여기서 남기는
 terminate_failed 이벤트는 그 그물의 입력이 아니라 사람이 읽을 기록이다.
 """
 import logging
@@ -36,7 +36,7 @@ def sweep_after_cancel(repos, adapter, snapshot) -> "str | None":
     """Cancelled 를 커밋한 **뒤** 잡을 다시 읽어 지금 상태를 돌려준다(None = 행 없음).
 
     지금 상태가 Cancelled 면 스냅숏에 없던 ref(취소 도중 stepper 가 제출한 단계)를 끝낸다 -- 이미 커밋했으니 실패는 되돌릴
-    수 없어 숨기지 않고 terminate_failed 이벤트(error)로 남긴다(다시 지우는 것은 cancel_reclaim).
+    수 없어 숨기지 않고 terminate_failed 이벤트(error)로 남긴다(다시 지우는 것은 job_reclaim).
     Cancelled 가 아니면(stepper 가 먼저 종단 -- 성공·실패) 아무것도 끝내지 않는다: 그 잡의 산출물을 지우지 않고, 호출자가 실제 결과로 요청을 맞추고 409 를 준다(거짓 취소 금지)."""
     cur = repos.data_jobs.get_job(snapshot["job_id"])
     if cur is None:

@@ -20,7 +20,7 @@ _POD_PHASE = {"Pending": ExecStatus.PENDING, "Running": ExecStatus.RUNNING,
 _VCJOB_PHASE = {"Pending": ExecStatus.PENDING, "Running": ExecStatus.RUNNING,
                 "Inqueue": ExecStatus.PENDING,
                 "Completed": ExecStatus.SUCCEEDED, "Completing": ExecStatus.RUNNING,
-                "Failed": ExecStatus.FAILED, "Aborted": ExecStatus.FAILED,
+                "Failed": ExecStatus.FAILED, "Aborted": ExecStatus.FAILED, "Terminated": ExecStatus.FAILED,
                 "Aborting": ExecStatus.RUNNING, "Terminating": ExecStatus.RUNNING,
                 "Restarting": ExecStatus.RUNNING}
 _KIND = {"pod": "Pod", "vcjob": "Job"}
@@ -91,7 +91,7 @@ def _vcjob_deadline_exceeded(obj) -> bool:
 
 
 # 끝난(실패한) vcjob phase -- 시한 초과를 task 파드에서 확인하는 상태(VolcanoExecutionAdapter._task_pod_deadline_exceeded).
-# Terminated 는 TerminateJob 정책이 내는데 DMS 매니페스트엔 그 정책이 없다(_VCJOB_PHASE 밖 -- 종전 FAILED 그대로).
+# Terminated 는 TerminateJob 정책(DMS 매니페스트엔 없다)이나 Volcano 가 처리를 포기한 잡에서 온다 -- 파드의 시한 때문이 아니다.
 _VCJOB_ENDED_PHASES = ("Failed", "Aborted")
 
 
@@ -309,6 +309,7 @@ class VolcanoExecutionAdapter:
                                   else (lambda: artifact_base))
         self._summary_paths = {}   # ref -> artifact summary.json path (in-memory 빠른 경로)
         self._adopted = {}         # ref -> [채택한 객체 이름](B3 -- take_adopted)
+        self._no_status = ("", "")  # (ref, 만든 시각): 마지막 vcjob poll 에 상태가 없었다(no_status_since)
         # 객체 이름 -> 「create 결과 모름 + 다시 읽으니 없음」의 첫 관측 시각(SUBMIT_UNDECIDED_WINDOW_SECONDS). 판정이 나면 지운다.
         self._undecided_since = {}
 
@@ -494,21 +495,23 @@ class VolcanoExecutionAdapter:
                 out.append(f"pod/{n}")
         return out
 
-    def live_refs(self, job_ids) -> "dict[str, list[str]]":
-        """이 잡들의 객체 가운데 **아직 돌고 있거나 앞으로 돌 수 있는** 것의 ref(2026-12-25, cancel_reclaim) -- {job_id: [ref]}, 없는 잡은 키가 없다.
-        고르는 객체는 unrecorded_refs 와 같다(vcjob 과 preflight 파드 -- 라벨의 **전체** id, 삭제 중 제외). 다른 점은 끝난 것을 빼는 것과, 잡 수와
-        무관하게 목록 두 번이라는 것이다(집합 셀렉터). 조회 실패는 올린다(모름). 라벨 값이 될 수 없는 id 는 그런 객체가 있을 수 없으니 묻지 않는다."""
+    def live_refs(self, job_ids, kind) -> "dict[str, list[str]]":
+        """이 잡들의 객체(kind = "vcjob" | "pod" -- preflight 파드) 가운데 **아직 돌고 있거나 앞으로 돌 수 있는** 것의 ref(2026-12-25, job_reclaim) --
+        {job_id: [ref]}, 없는 잡은 키가 없다. 고르는 객체는 unrecorded_refs 와 같다(라벨의 **전체** id, 삭제 중 제외). 다른 점은 끝난 것을 빼는 것과,
+        잡 수와 무관하게 목록 한 번이라는 것이다(집합 셀렉터). 조회 실패는 올린다(모름). 라벨 값이 될 수 없는 id 는 그런 객체가 있을 수 없으니 묻지 않는다."""
         ids = sorted({j for j in job_ids if isinstance(j, str) and _LABEL_VALUE_RE.fullmatch(j)})
         if not ids:
             return {}
         sel = f"dms.io/job-id in ({','.join(ids)})"
-        found = [("vcjob", v) for v in self._k8s.list_vcjob_briefs(self._namespace, sel) if v.get("phase") not in _VCJOB_FINISHED]
-        found += [("pod", p) for p in self._k8s.list_pod_briefs(self._namespace, f"{sel},dms.io/phase", field_selector=_POD_UNFINISHED)
-                  if p.get("phase") not in ("Succeeded", "Failed")]
+        if kind == "vcjob":
+            briefs, ended = self._k8s.list_vcjob_briefs(self._namespace, sel), _VCJOB_FINISHED
+        else:
+            briefs = self._k8s.list_pod_briefs(self._namespace, f"{sel},dms.io/phase", field_selector=_POD_UNFINISHED)
+            ended = ("Succeeded", "Failed")
         out = {}
-        for prefix, brief in found:
-            if brief.get("deleting") is not True:
-                out.setdefault((brief.get("labels") or {}).get("dms.io/job-id"), []).append(f"{prefix}/{brief['name']}")
+        for brief in briefs:
+            if brief.get("phase") not in ended and brief.get("deleting") is not True:
+                out.setdefault((brief.get("labels") or {}).get("dms.io/job-id"), []).append(f"{kind}/{brief['name']}")
         return out
 
     def jobs_still_in_cluster(self, job_ids) -> "set[str]":
@@ -634,16 +637,26 @@ class VolcanoExecutionAdapter:
             return ExecStatus.RUNNING
         if prefix == "pod":
             return self._poll_pod(name)
+        self._no_status = ("", "")
         obj = self._k8s.get(_KIND[prefix], name, self._namespace)
         if obj is None:
             return ExecStatus.FAILED
         phase = ((obj.get("status") or {}).get("state") or {}).get("phase")
+        if not phase:
+            # Volcano 가 아직 상태를 쓰지 않았다(2026-12-25 라이브 재현): 모름은 실패가 아니다. FAILED 로 읽으면 Volcano 컨트롤러가 한 틱(5초)만
+            # 늦어도 잡은 실패로 끝나고, vcjob 은 남아 나중에 떠서 rm·sync 를 돌린다. 상태를 쓴 뒤에야 파드를 만드니 아직 시작 전이다.
+            self._no_status = (ref, str((obj.get("metadata") or {}).get("creationTimestamp") or ""))
+            return ExecStatus.PENDING
         status = _VCJOB_PHASE.get(phase, ExecStatus.FAILED)
         if status == ExecStatus.FAILED and (
                 _vcjob_deadline_exceeded(obj)
                 or (phase in _VCJOB_ENDED_PHASES and self._task_pod_deadline_exceeded(name))):
             return ExecStatus.TIMED_OUT
         return status
+
+    def no_status_since(self, ref) -> str:
+        """직전 vcjob poll 이 이 ref 였고 상태가 없었으면 만든 시각(ISO), 아니면 ""."""
+        return self._no_status[1] if self._no_status[0] == ref else ""
 
     def _task_pod_deadline_exceeded(self, name) -> bool:
         """끝난(Failed·Aborted) vcjob 의 task 파드 중 하나라도 activeDeadlineSeconds 로 죽었는가(2026-11-04 기능 점검 결함 #4).

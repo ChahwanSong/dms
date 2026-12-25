@@ -35,7 +35,7 @@ import time
 from . import k8s_access
 from .artifact_base import (PROCESS_RUNNER, availability_check, identity_job_ids, resolve_artifact_base,
                             strip_scheme)
-from .batch_cancel import stop_reached, stop_reason
+from .batch_cancel import _event, stop_reached, stop_reason
 from .db import iso_plus, utc_now_iso
 from .domain import (DataJobState, DomainValidationError, TERMINAL_DATA_JOB_STATES, chown_problem,
                      destructive_operation, managed_abs_path, overlap_sides, path_conflict, skip_previewable)
@@ -166,8 +166,11 @@ class StorageMissingAtStep(Exception):
         super().__init__(f"storage {storage_name!r} missing at step time")
 
 
-# 회수하지 못한 객체의 안내(다시 지우는 것은 cancel_reclaim -- 취소된 잡만 본다)
-_UNTRACKED = "추적 밖에서 돌 수 있음(취소된 잡이면 컨트롤러가 다시 지운다, 아니면 확인·정리 필요)"
+# 회수하지 못한 객체의 안내(다시 지우는 것은 job_reclaim -- 잡이 성공 아닌 종단으로 끝난 뒤 7일까지)
+_UNTRACKED = "추적 밖에서 돌 수 있음(잡이 끝나면 컨트롤러가 다시 지운다)"
+# Volcano 가 이만큼 지나도 vcjob 에 상태를 쓰지 않으면 요청에 알린다 -- 잡은 기다리기만 하고 대시보드의 Volcano 대기에도 안 나온다(PodGroup 이 없다).
+NO_STATUS_WARN_SECONDS = 300
+NO_STATUS_EVENT_SECONDS = 6 * 3600     # 그 경고의 간격 -- 자주 남기면 요청의 다른 이벤트(포탈은 최근 100개)를 밀어낸다
 
 
 class IdentityMissingAtStep(Exception):
@@ -654,6 +657,19 @@ class JobStepper:
         job["worker_pool"] = new_wp
         return new_wp
 
+    def _note_no_status(self, job, phase, ref) -> None:
+        """Volcano 가 vcjob 을 오래 받지 않으면(상태 없음 -- poll 은 대기로 읽는다) 요청에 경고를 남긴다(NO_STATUS_WARN_SECONDS). 실패로 끝내지는
+        않는다: vcjob 이 남아 있으면 Volcano 가 돌아왔을 때 끝난 잡 밑에서 돈다."""
+        since = getattr(self._exec, "no_status_since", None)    # 스텁·테스트 어댑터엔 없을 수 있다
+        created = since(ref) if since is not None else ""
+        if created and created < iso_plus(utc_now_iso(), -NO_STATUS_WARN_SECONDS):
+            _event(self._repos, job.get("request_id"), component="stepper", severity="warning", event_type="vcjob_not_picked_up",
+                   # 지난 일로 적는다 -- 이 문장은 작업이 돌고 끝난 뒤에도 그 단계 행에 남는다.
+                   message=f"Volcano 가 이 작업을 {NO_STATUS_WARN_SECONDS // 60}분 넘게 받지 않아 기다렸습니다({ref} 에 상태가 없음 -- "
+                           "volcano-controllers 확인)",
+                   # job_id·phase = 포탈이 그 단계 행에 붙인다(_note_adopted 와 같은 규약). 미리보기의 경고가 실행의 경고를 막지 않게 ref 마다.
+                   payload={"job_id": job["job_id"], "phase": phase, "ref": ref}, cooldown=NO_STATUS_EVENT_SECONDS, per_payload=True)
+
     def _raise_if_cpu_short(self, job, phase):
         """제출됐지만 아직 스케줄 전(PENDING)인 미리보기·실행 vcjob 의 노드 CPU 재검사(2026-10-16 리뷰). 제출 직전 재클램프
         (_clamp_to_node_cpu)는 그 순간 상한을 모르면(옛 에이전트의 롤아웃 창·Node 읽기 실패) 그대로 내보낸다(fail-open) --
@@ -729,22 +745,14 @@ class JobStepper:
             request_id=job.get("request_id"))
         return new_wp
 
-    def _finalize(self, job, job_state, *, reason_code=None, summary=None, diag=None, polled=False, attempted=()):
+    def _finalize(self, job, job_state, *, reason_code=None, summary=None, diag=None, polled=False, attempted=()) -> bool:
+        """잡과 요청을 끝낸다. 반환 False = 다른 stepper 가 이미 옮긴 잡이라 끝내지 않았다(아래 스냅숏 CAS)."""
         # 슬라이스 25 §2.2: diag=(phase, ref) 가 오면 종단 전이 **전에** 박제한다.
         # 순서가 계약이다 -- 박제 후 크래시하면 잡이 비종단으로 남아 다음 틱이
         # finalize 를 재시도하고(archive 는 IS NULL 이 중복을 막는다), 역순이면
         # 종단 잡은 다시 스텝되지 않아 박제 기회가 영영 사라진다.
         if diag is not None:
             self._archive_diag(job, *diag)
-        # 성공 아닌 종단은 ref 기록 없이 남은 이 잡의 객체(B3 창)를 라벨로 찾아 회수한다 -- **여기 한 곳**에서(2026-11-03 리뷰
-        # 2회차 [1]). 앞 틱이 다음 단계를 만들고 ref 기록이 끊겼는데 이번 틱이 그것을 채택하기 전에 잡을 끝내는 경로는 fail-closed·
-        # 배치 취소 정지만이 아니다 -- 앞 단계 파드가 사라져 폴링이 FAILED 로 읽거나(preflight_failed·execution_recheck_failed),
-        # 소유자 측정이 거부해도(pv_owner_unknown·changed) 잡은 종단이고 실행 vcjob 은 ref 없이 돈다(pod_gc 는 phase_refs 만 본다).
-        # 종단 전이 **전에** 한다(박제와 같은 이유 -- 전이 뒤 크래시면 종단 잡은 다시 스텝되지 않는다). 성공은 마지막 단계(실행)까지
-        # ref 가 기록된 뒤에만 오므로 조회하지 않는다. attempted = 호출자가 이미 지우려 한 ref(_fail_submit 의 strays -- 같은
-        # 객체를 두 번 보고하지 않게).
-        if job_state != DataJobState.SUCCEEDED:
-            self._reclaim_unrecorded(job, skip=attempted)
         # 배치 멈춤(취소·일시중단)이 지운 vcjob·파드를 실패로 본 것이면 Cancelled 로 기록한다(2026-10-16 검증 지적: 취소가 죽인 자식이
         # Failed·Rejected 로 실패 수에 들어가 「실패분 재실행」 대상이 됐다). **증거**가 있을 때만: 배치가 멈추는 상태이고
         # 멈춤이 이 자식의 객체를 지우러 왔다(batch_cancel.stop_reached -- 라우트·그물이 지우기 **전에** 남긴다). 취소가 아직 닿지 않은
@@ -754,11 +762,35 @@ class JobStepper:
              or (job_state == DataJobState.REJECTED and polled))
                 and (stopped := self._batch_stop_reason(job)) is not None and stop_reached(self._repos, job["request_id"])):
             job_state, reason_code = DataJobState.CANCELLED, stopped
-        self._repos.data_jobs.set_job_state(job["job_id"], job_state,
-                                            reason_code=reason_code, actor="stepper")
+        # 스냅숏 CAS(2026-12-25, _advance 의 짝): 리스가 풀린 두 컨트롤러가 겹치면 낡은 스냅숏의 판정(그 사이 cordon 된 노드의 fail-closed 등)이
+        # 다른 쪽이 이미 실행을 낸 잡을 실패로 적는다 -- 예전엔 표기만 틀렸지만 이제 job_reclaim 이 그 멀쩡한 rm·sync 를 지운다. 다른 stepper 가 옮긴
+        # 잡이면 끝내지 않는다(다음 틱이 새 스냅숏으로 판정한다). 이미 종단이면 요청만 맞춘다 -- 내 낡은 판정이 아니라 적힌 결과로(취소 라우트가 잡을
+        # 적고 요청을 적기 전에 끼면, 사용자가 취소한 요청이 「실패」가 됐다). 관측한 성공은 낡은 판정이 아니니 그대로 둔다(거짓 취소 금지 -- 끝난 rm 이
+        # 일시중단에 걸린 항목으로 적히면 재시작이 다시 돌린다).
+        if not self._repos.data_jobs.set_job_state(job["job_id"], job_state, reason_code=reason_code, actor="stepper",
+                                                   expected_state=job["state"], expected_phases=job.get("phase_refs") or ()):
+            current = self._repos.data_jobs.get_job(job["job_id"])
+            if current is not None and DataJobState(current["state"]) not in TERMINAL_DATA_JOB_STATES:
+                logger.warning("stepper overlap job=%s: %s(%s) not applied, now %s", job["job_id"], job_state.value,
+                               reason_code, current["state"])
+                return False
+            if current is not None and job_state != DataJobState.SUCCEEDED and current["state"] != job_state.value:
+                job_state, reason_code, summary = DataJobState(current["state"]), current["reason_code"], None
         self._repos.requests.finalize_from_job(
             job["request_id"], job_state, reason_code=reason_code, summary=summary,
             actor="stepper")
+        # 성공 아닌 종단은 ref 기록 없이 남은 이 잡의 객체(B3 창)를 라벨로 찾아 회수한다 -- **여기 한 곳**에서(2026-11-03 리뷰
+        # 2회차 [1]). 앞 틱이 다음 단계를 만들고 ref 기록이 끊겼는데 이번 틱이 그것을 채택하기 전에 잡을 끝내는 경로는 fail-closed·
+        # 배치 취소 정지만이 아니다 -- 앞 단계 파드가 사라져 폴링이 FAILED 로 읽거나(preflight_failed·execution_recheck_failed),
+        # 소유자 측정이 거부해도(pv_owner_unknown·changed) 잡은 종단이고 실행 vcjob 은 ref 없이 돈다(pod_gc 는 phase_refs 만 본다).
+        # 잡과 요청을 적은 **뒤에** 한다(2026-12-25 검토 재현). 앞에 두면(예전) 겹친 stepper 가 막 만든 vcjob 을 지운 다음에야 위 CAS 가 거절하고, 둘
+        # 사이에 두면 k8s 를 기다리는 동안 죽거나 취소가 와서 요청·배치 항목의 사유가 orphan_recovery 로 바뀐다. 적은 뒤엔 다른 쪽의 늦은
+        # 제출도 스스로 물러나고(_reclaim_if_terminal), 여기서 죽으면 job_reclaim 이 지운다. 성공은 마지막
+        # 단계(실행)까지 ref 가 기록된 뒤에만 오므로 조회하지 않는다. attempted = 호출자가 이미 지우려 한 ref(_fail_submit 의 strays --
+        # 같은 객체를 두 번 보고하지 않게).
+        if job_state != DataJobState.SUCCEEDED:
+            self._reclaim_unrecorded(job, skip=attempted)
+        return True
 
     def _stop_for_batch(self, job) -> bool:
         """멈추는(취소 중·취소됨·일시중단) 배치의 자식은 다음 단계(사전 점검·미리보기·실행 전 재점검·실행)를 제출하지 않고 Cancelled 로 끝낸다
@@ -1026,8 +1058,8 @@ class JobStepper:
             회수도 하지 않고 지금 상태를 돌려준다. 지문은 그 사이 바뀐 행 값(재클램프 등)에서 갈릴 수 있어, 이 확인 없이 (2)로
             가면 남이 돌리는 객체를 지우고 잡을 죽인다.
         (2) 어댑터가 알려 온 이 잡의 남은 객체(exc.strays -- 라벨 셋은 같고 지문만 다른 기존 객체, 복합 preflight 의 앞쪽에서
-            이번 제출이 만들거나 채택한 파드)를 terminate 한다. ref 가 기록되지 않으므로 지금 아니면 아무도 못 치운다(pod_gc 는
-            phase_refs 만 본다) -- 잡은 「시작하지 못함」인데 객체만 돌면 rm 이 화면 밖에서 지운다.
+            이번 제출이 만들거나 채택한 파드)를 terminate 한다. ref 가 기록되지 않아 pod_gc 가 못 치운다(phase_refs 만 본다 -- 여기서
+            실패하면 job_reclaim 이 라벨로 찾아 다시 지운다) -- 잡은 「시작하지 못함」인데 객체만 돌면 rm 이 화면 밖에서 지운다.
         (3) 종전대로 원문 박제(_record_submit_failure -- 회수 결과도 같은 기록에) + 종단."""
         taken = self._phase_taken(job, phase)
         if taken is not None:
@@ -1067,10 +1099,10 @@ class JobStepper:
         return reclaimed, failed
 
     def _reclaim_unrecorded(self, job, *, skip=()) -> None:
-        """종단 직전(_finalize -- 성공 아닌 종단 전부), 이 잡의 객체 중 phase_refs 에 없는 것(앞 틱이 만들고 ref 기록이 끊긴 객체 --
+        """종단을 적은 직후(_finalize -- 성공 아닌 종단 전부), 이 잡의 객체 중 phase_refs 에 없는 것(앞 틱이 만들고 ref 기록이 끊긴 객체 --
         B3 창)을 회수한다(2026-11-03 리뷰). 그런 객체는 다음 틱의 같은 제출이 채택해 잇지만, 다음 틱이 그 제출에 닿기 **전에** 잡을
         끝내면(fail-closed -- 그 사이 노드 cordon·스토리지 결측·CPU 부족·신원 가드, 배치 취소 정지, 앞 단계 파드 소실로 폴링이
-        FAILED, 소유자 측정 거부) 아무도 추적하지 않는다. 찾기는 어댑터의 라벨 조회(unrecorded_refs -- 전체 job_id 라벨이라 남의
+        FAILED, 소유자 측정 거부) 아무도 추적하지 않는다(이 회수가 실패하면 job_reclaim 이 종단 뒤에 다시 지운다). 찾기는 어댑터의 라벨 조회(unrecorded_refs -- 전체 job_id 라벨이라 남의
         것은 안 걸린다). 비교 기준은 지금 DB 의 phase_refs(스냅숏 뒤 기록된 것까지). skip = 호출자가 이미 지우려 한 ref. 조회 실패는
         terminate_failed 이벤트로 남기고 종단을 막지 않는다(_fail_closed 의 terminate 실패와 같은 원칙)."""
         fn = getattr(self._exec, "unrecorded_refs", None)
@@ -1144,7 +1176,7 @@ class JobStepper:
         FOR UPDATE SKIP LOCKED가 곧바로 풀린다. 그 창에서 취소된 잡도 _step_one이
         그대로 제출해 버리고, 뒤따르는 set_job_state는 종단 가드가 삼키므로 클러스터에만
         고아가 남는다. cancel_job은 종단 잡에 409, terminate_job은 종단 잡에 no-op이라
-        여기서 한 번 더 읽는다(이 삭제가 실패하면 cancel_reclaim 이 다시 지운다).
+        여기서 한 번 더 읽는다(이 삭제가 실패하면 job_reclaim 이 다시 지운다).
 
         행이 아예 없으면(ref 기록(record_phase_ref) 뒤에 요청이 지워졌다 -- 삭제 게이트의 조용한 창이 방금 updated_at 이 찍힌
         잡을 거르므로 좁은 창이다) 스냅숏 상태로 폴백하지 않고 같은 회수 후 "gone" 이다(예전 폴백은 스냅숏의 비종단을
@@ -1175,13 +1207,15 @@ class JobStepper:
     def _fail_closed(self, job, *, reason_code):
         """신뢰 경계가 깨진 잡(미지 tool·스텝 시점 스토리지 결측)의 종단 처리.
 
-        살아 있을 수 있는 phase_refs 는 _reclaim_if_terminal 관례대로 best-effort
-        terminate 하고, 실패는 terminate_failed 이벤트로 남긴다 -- 고아 리소스를
-        조용히 두지 않는다(설계 §4). 이미 끝난 파드의 terminate 는 무해하다. 앞 틱이 만들고 ref 기록이 끊긴 객체(B3 창 --
+        종단을 적은 뒤(다른 stepper 가 이미 옮긴 잡이면 적히지 않고, 그러면 지우지도 않는다 -- _finalize) 살아 있을 수 있는
+        phase_refs 는 _reclaim_if_terminal 관례대로 best-effort terminate 하고, 실패는 terminate_failed 이벤트로 남긴다 --
+        고아 리소스를 조용히 두지 않는다(설계 §4)(그 뒤는 job_reclaim). 이미 끝난 파드의 terminate 는 무해하다. 앞 틱이 만들고 ref 기록이 끊긴 객체(B3 창 --
         이번 틱이 그것을 채택하기 전, 제출 전에 여기로 왔다)는 phase_refs 에 없으므로 _finalize 가 라벨로 찾아 함께 회수한다
         (_reclaim_unrecorded, 2026-11-03 리뷰)."""
         target = (DataJobState.FAILED if job["state"] in self._EXEC_STATES
                   else DataJobState.REJECTED)
+        if not self._finalize(job, target, reason_code=reason_code):
+            return
         for ref in (job["phase_refs"] or {}).values():
             try:
                 self._exec.terminate(ref)
@@ -1190,7 +1224,6 @@ class JobStepper:
                     component="stepper", severity="warning",
                     event_type="terminate_failed", message=exc.reason_code,
                     payload={"ref": ref}, request_id=job.get("request_id"))
-        self._finalize(job, target, reason_code=reason_code)
         return target.value
 
     def _step_one(self, job) -> str:
@@ -1547,10 +1580,10 @@ class JobStepper:
         try:
             k8s_access.recheck_request(self._repos, req, settings=self._settings)
         except DomainValidationError as exc:
-            self._finalize(job, DataJobState.REJECTED, reason_code=exc.reason_code)
-            self._repos.observability.record_event(
-                component="stepper", severity="warning", event_type="batch_child_recheck_rejected",
-                message=f"skip-preview approval: {exc.reason_code} -- {exc}"[:500], request_id=job.get("request_id"))
+            if self._finalize(job, DataJobState.REJECTED, reason_code=exc.reason_code):
+                self._repos.observability.record_event(
+                    component="stepper", severity="warning", event_type="batch_child_recheck_rejected",
+                    message=f"skip-preview approval: {exc.reason_code} -- {exc}"[:500], request_id=job.get("request_id"))
             return DataJobState.REJECTED.value
         by = batch["skip_preview_by"]
         env_listed = by in frozenset(self._settings.privileged_requesters)
@@ -1607,6 +1640,7 @@ class JobStepper:
         if status == ExecStatus.PENDING:
             self._raise_if_blocked(job)
             self._raise_if_cpu_short(job, "execution")   # 제출 뒤 알려진 노드 CPU 상한(_raise_if_cpu_short docstring)
+            self._note_no_status(job, "execution", ref)
         if status in (ExecStatus.PENDING, ExecStatus.RUNNING):
             return job["state"]
         if status == ExecStatus.SUCCEEDED:
@@ -1710,6 +1744,7 @@ class JobStepper:
         if status == ExecStatus.PENDING:
             self._raise_if_blocked(job)
             self._raise_if_cpu_short(job, "preview")    # _poll_execution 과 같은 노드 CPU 재검사
+            self._note_no_status(job, "preview", ref)
         if status in (ExecStatus.PENDING, ExecStatus.RUNNING):
             return "PreviewRunning"
         if status == ExecStatus.SUCCEEDED:

@@ -49,7 +49,7 @@ class ExecutionError(Exception):
         self.detail = detail
         # 제출 실패인데 클러스터에 이 잡의 객체가 남은 경우의 ref 들(2026-11-03 B3 리뷰): 채택 판정에서 라벨(전체 job_id·phase·
         # tool)은 같지만 지문이 다른 기존 객체, 복합 preflight 의 앞쪽에서 이번 제출이 만들거나 채택한 파드. 잡은 곧 종단되고
-        # ref 는 기록되지 않으므로 아무도 추적·회수하지 않는다 -- stepper 가 「다른 stepper 가 이 단계를 이미 기록했나」를 DB 로
+        # ref 는 기록되지 않으므로 아무도 추적하지 않는다 -- stepper 가 「다른 stepper 가 이 단계를 이미 기록했나」를 DB 로
         # 확인한 **뒤** terminate 한다(어댑터는 DB 를 모르므로 스스로 지우지 않는다 -- stepper._fail_submit).
         self.strays = list(strays)
         super().__init__(f"{reason_code}: {detail}" if detail else reason_code)
@@ -119,7 +119,7 @@ class StubExecutionAdapter:
         # 스텁엔 ref 밖에 남는 객체가 없다(execution_volcano.unrecorded_refs 의 짝).
         return []
 
-    def live_refs(self, job_ids) -> dict:
+    def live_refs(self, job_ids, kind) -> dict:
         # 스텁의 종료는 즉시다(execution_volcano.live_refs 의 짝).
         return {}
 

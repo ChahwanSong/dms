@@ -538,13 +538,17 @@ class DataJobsRepository:
                 {"r": request_id, "n": limit})
         return [self._hydrate(r) for r in rows]
 
-    def set_job_state(self, job_id, to_state: DataJobState, *, reason_code=None, actor, expected_state=None) -> bool:
+    def set_job_state(self, job_id, to_state: DataJobState, *, reason_code=None, actor, expected_state=None,
+                      expected_phases=None) -> bool:
         """전이. 반환 True = 전이했다(state_transitions 행이 남았다), False = 종단 가드 또는 expected_state 불일치로 하지 않았다.
 
         expected_state(2026-11-03, B3 리뷰): 주면 잠근 행의 현재 상태가 그 값일 때만 전이한다(CAS). stepper 는 잠금 없는 claim
         스냅숏으로 스텝하므로, 리스가 풀린 두 컨트롤러(30초 넘는 틱)가 겹치면 낡은 스냅숏의 전진 전이가 다른 쪽이 이미 앞으로 보낸
         잡을 뒤로 끌어당긴다(Running→Preflight, 컨펌된 rm 의 Executing→ConfirmPending). 불일치는 조용히 no-op 이다 -- 다른
-        stepper 가 이미 진행시킨 정상 경합이라 이벤트를 남기지 않는다(종단 가드와 달리 사람이 볼 일이 없다)."""
+        stepper 가 이미 진행시킨 정상 경합이라 이벤트를 남기지 않는다(종단 가드와 달리 사람이 볼 일이 없다).
+
+        expected_phases(2026-12-25, stepper._finalize): 호출자가 아는 단계 이름들. 잠근 행의 phase_refs 에 그 밖의 단계가 있으면 전이하지
+        않는다 -- 실행 제출은 Executing → Executing 이라 상태만 견주면 다른 stepper 가 그 사이 낸 실행을 놓친다."""
         now = utc_now_iso()
         guard_tripped = False
         moved_ok = False
@@ -554,7 +558,7 @@ class DataJobsRepository:
         lock = " FOR UPDATE" if self._db.dialect == "postgresql" else ""
         with self._db.transaction():
             current = self._db.query_one(
-                f"""SELECT state, request_id, created_at, submit_wait_seconds
+                f"""SELECT state, request_id, created_at, submit_wait_seconds, phase_refs
                    FROM data_jobs WHERE job_id = :j{lock}""", {"j": job_id})
             if current is None:
                 raise KeyError(job_id)
@@ -565,7 +569,8 @@ class DataJobsRepository:
                 # 한 잡 때문에 죽여선 안 된다. 일어나지 않은 전이는 state_transitions에
                 # 기록하지 않는다 -- 진단 이벤트는 트랜잭션 밖에서(아래) 남긴다.
                 guard_tripped = True
-            elif expected_state is not None and current["state"] != _state_value(expected_state):
+            elif ((expected_state is not None and current["state"] != _state_value(expected_state))
+                  or (expected_phases is not None and set(load_json(current["phase_refs"]) or {}) - set(expected_phases))):
                 pass                       # 다른 stepper 가 먼저 옮겼다(위 docstring) -- 전이도 이벤트도 없다
             else:
                 # 제출 대기(슬라이스 17 설계 §2.3): Pending -> 첫 비-Pending 엣지에서만
@@ -1030,14 +1035,15 @@ class DataJobsRepository:
                 ORDER BY updated_at ASC, job_id ASC LIMIT :n""", params)
         return [self._hydrate(r) for r in rows]
 
-    def cancelled_between(self, since: str, before: str) -> list[dict]:
-        """since 이상 before 미만에 마지막으로 바뀐 Cancelled 잡 {job_id, request_id, updated_at}, 최근 것부터(cancel_reclaim 의 후보 --
-        idx_data_jobs_state). JSON 칸은 읽지 않는다: 깨진 행 하나가 그물 전체를 멈추지 않게."""
+    def ended_between(self, since: str, before: str) -> list[dict]:
+        """since 이상 before 미만에 마지막으로 바뀐 **성공 아닌** 종단 잡 {job_id, request_id, state, updated_at}, 최근 것부터(job_reclaim 의
+        후보 -- idx_data_jobs_state, 20만 행에 0.3초). JSON 칸은 읽지 않는다: 깨진 행 하나가 그물 전체를 멈추지 않게."""
+        states = sorted(s.value for s in TERMINAL_DATA_JOB_STATES - {DataJobState.SUCCEEDED})
         return self._db.query(
-            """SELECT job_id, request_id, updated_at FROM data_jobs
-                WHERE state = :s AND updated_at >= :since AND updated_at < :before
+            f"""SELECT job_id, request_id, state, updated_at FROM data_jobs
+                WHERE state IN ({", ".join(f":s{i}" for i in range(len(states)))}) AND updated_at >= :since AND updated_at < :before
                 ORDER BY updated_at DESC, job_id""",
-            {"s": DataJobState.CANCELLED.value, "since": since, "before": before})
+            {**{f"s{i}": v for i, v in enumerate(states)}, "since": since, "before": before})
 
     def mark_pods_gc(self, job_id, *, now_iso: str | None = None) -> None:
         """pod_gc 가 이 잡의 파드·vcjob 정리를 마쳤다(다시 보지 않는다). updated_at 은 건드리지 않는다 -- 그 축은 다른 집계·
