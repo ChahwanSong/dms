@@ -738,6 +738,7 @@ docstring·`execution_manifests.summary_failure_reason`·`stepper._run_failure_r
   2026-12-15(겹치는 nsync 조합 비교 게이트) 한 번 더: 전수 1회차에서 E3 「배치 스케줄러 목록 · 스케줄 배지」가 scan 배치를 만들자마자 부른
   `POST /api/admin/batches/{id}:cancel` 이 500(53/54) — 그 파일 단독 5/5, 로그를 실행 중 복사하며 돌린 전수 2회차 54/54(api·controller Traceback 0). 하네스가
   두 프로세스가 살아 있어 tmpdir 를 지워 1회차 원인은 또 못 봤다(그 변경은 placement 만이라 취소 경로와 무관). 다음에 재현을 노릴 때는 수기 래퍼가 실행 중 하네스 tmpdir 의 *.log 를 1초마다 복사해 두면 된다(2회차가 그렇게 돌았다).
+  2026-12-25(재실행 겹침 막기 게이트) 또 한 번: 전수 1회차에서 E24 의 Site 쌍 한도 `PUT` 이 500(56 통과·1 실패·1 미실행) — 그 파일 단독 두 번 4/4, 로그를 복사하며 돌린 전수 2회차 58/58(Traceback 0). 원인은 이번에도 못 봤다.
 - 📝 **근거 컬럼 이전 이미지로 되돌렸을 때**: 옛 이미지는 `failure_evidence` 를 모르므로 그동안 재실행된 항목은 옛 근거를 들고 있을 수 있다 — 새
   이미지에서 다음 종단 때 고쳐진다(`batch_reasons` 모듈 docstring).
 

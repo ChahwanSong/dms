@@ -213,8 +213,8 @@ PostgreSQL(제어면) + React 포탈 + 노드 에이전트 + Volcano gang-schedu
 
 ## 테스트·검증
 
-- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~11분, 7590+ passed · 32 skipped — 2026-12-25 끝난 잡의 재회수(d74) 기준)
-- 프론트: `cd frontend && npx vitest run` (2848+ passed, 154 파일 — 2026-12-22 d68 기준) · `npx tsc -b`
+- 백엔드: `PYTHONPATH=<워크트리>/src <venv>/bin/python -m pytest tests -q` (~11분, 7680+ passed · 32 skipped — 2026-12-25 재실행 겹침 막기(d75) 기준)
+- 프론트: `cd frontend && npx vitest run` (2853+ passed, 154 파일 — 2026-12-25 d75 기준) · `npx tsc -b`
 - e2e(실 브라우저): `cd frontend && npm run test:e2e` (58 passed, 24 spec — 빌드 포함, 2026-12-25 d71 기준 — SQLite 하네스 흔들림은 BACKLOG) — **CI 없음, 수기 게이트**(이미지 빌드 전 게이트는
   `deploy/README.md` §8 「이미지 빌드 전 게이트」)
 - 배포 문서·스크립트 계약: 절 번호·출력 문구를 바꾸면 `tests/test_ingress_contract.py`·`test_install_stages.py`·`test_addons_render.py` 등이
