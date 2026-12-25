@@ -2738,8 +2738,9 @@ cd frontend && npm run test:e2e
 # = npm run build && tsc -p tsconfig.e2e.json && playwright test  (빌드까지 한 방)
 ```
 
-- 시나리오 39건(18개 파일, 2026-11-19 기준 — `npx playwright test --list` 로 센다), 빌드를 포함해 몇 분이다. 하네스가 백엔드를 띄우고 끝나면 스스로
-  죽인다(tmp DB 포함 정리).
+- 시나리오 58건(24개 파일, 2026-12-25 기준 — `npx playwright test --list` 로 센다), 빌드를 포함해 약 6분이다. 하네스가 백엔드를 띄우고 끝나면 스스로
+  죽인다(tmp DB 포함 정리). 실패한 시나리오가 있으면 서버 로그와 DB 를 `/tmp/dms-e2e-*` 에 남기고 경로를 찍는다 — `api.log`·`controller.log` 부터 보고, 다 보면
+  지운다.
 - **이 게이트는 수기다 — CI 는 없다.** 이 저장소에는 이 스위트를 자동으로 돌려주는 것이 없다. 사람이 빌드 전에 돌리는 것이 유일한 강제력이다.
 - **무엇을 잡는가**(프론트 단위 테스트 `npx vitest run` 이 구조적으로 못 보는 넷): 기하(넓은 표가 레이아웃을 밀어내는 회귀 — jsdom 에는 레이아웃이 없다),
   실 HTTP 왕복(세션 쿠키 로그인, `dist` 서빙 + SPA fallback — vite dev 서버가 가리는 경로), 폴링(목록 수렴·상세의 종단 뒤 중지), 풀스택 부팅

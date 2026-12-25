@@ -166,7 +166,8 @@ export default async function globalSetup(): Promise<void> {
     //    (storages.create 의 존재 확인 후 INSERT)이 그 창에서 락 승격에 실패한다.
     //    시드는 컨트롤러를 필요로 하지 않으므로 경합 창 자체를 없애는 것이 맞고,
     //    "컨트롤러가 살아 있다"는 주장은 아래 스토리지 Ready 폴링이 그대로 증명한다.
-    //    (운영 DB 는 PostgreSQL 이라 이 경합은 e2e 하네스 한정 문제다.)
+    //    (운영 DB 는 PostgreSQL 이라 이 경합은 e2e 하네스 한정 문제다. 2026-12-25 부터는 SQLite 트랜잭션이 BEGIN IMMEDIATE 라
+    //    승격 실패 자체가 없다 -- db.transaction. 순서는 그대로 둔다: 시드에 컨트롤러가 필요 없는 것은 여전하다.)
     await seed("admin 부트스트랩", `${BASE_URL}/api/admin/accounts`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-admin-token": ADMIN_TOKEN },

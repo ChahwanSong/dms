@@ -14,7 +14,8 @@ export default defineConfig({
   // 남겨진 test.only 하나가 스위트를 1건으로 줄이고도 초록이 되는 걸 막는다.
   forbidOnly: true,
   timeout: 60_000,
-  reporter: [["list"]],
+  // failure-flag: 실패한 시나리오가 있으면 teardown 이 서버 로그를 지우지 않게 알린다(그 파일 머리 주석).
+  reporter: [["list"], ["./e2e/harness/failure-flag.ts"]],
   outputDir: "./test-results",
   use: {
     baseURL: "http://127.0.0.1:8093",

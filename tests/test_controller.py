@@ -179,7 +179,7 @@ def test_lease_begin_death_recovers_in_the_same_tick_without_crash(db, monkeypat
             self.died = False
 
         def execute(self, sql, params=None):
-            if sql == "BEGIN" and not self.died:
+            if sql.startswith("BEGIN") and not self.died:
                 self.died = True
                 raise _Dead("connection lost")
             return self._real.execute(sql, params)

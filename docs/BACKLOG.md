@@ -730,15 +730,7 @@ docstring·`execution_manifests.summary_failure_reason`·`stepper._run_failure_r
 - 🧹 **dsync 결과 타일 「복사한 크기」는 실패 파일도 든다**(기존 성질 — d58 실증에서 봄): 값은 최종 블록 Data(목록 합계)라 데이터 복사에 실패한 파일·
   지연 쓰기로 비운 파일도 들어 있다(「복사한 항목」은 「Failed to copy」 줄을 뺀다). copy_failed > 0 이면 라벨을 「대상 크기」로 바꾸거나 단서를 붙이는
   것을 검토.
-- 🧹 **e2e 하네스(SQLite) 흔들림·진단 자료 유실** — 2026-12-09 통합 게이트에서 전수 세 번 중 두 번 실패했다(1회 하네스 컨트롤러 프로세스 죽음 →
-  E20 시간 초과, 1회 E4 제출 500). 같은 코드로 단독·세 번째 전수는 통과(11-26 에도 「SQLite 잠금으로 하네스 컨트롤러가 죽어 1건 실패」 기록). 원인 후보는
-  SQLite deferred 트랜잭션의 읽기 → 쓰기 승격 SQLITE_BUSY(교착 회피라 busy 대기 없이 즉시 — `db.transaction` 은 `BEGIN`)이지만 확정하지 못했다:
-  하네스 `global-teardown.ts` 는 두 프로세스가 살아 있으면 시나리오가 실패해도 tmpdir(로그)을 지우고, 프로세스가 죽은 경우는 남기지만 수기 래퍼가
-  `/dev/shm` 을 지웠다. 처방 후보: 시나리오 실패 시에도 로그를 남기기(playwright 결과로 판정), SQLite 연결만 `BEGIN IMMEDIATE`(운영은 PostgreSQL 이라 무관).
-  2026-12-15(겹치는 nsync 조합 비교 게이트) 한 번 더: 전수 1회차에서 E3 「배치 스케줄러 목록 · 스케줄 배지」가 scan 배치를 만들자마자 부른
-  `POST /api/admin/batches/{id}:cancel` 이 500(53/54) — 그 파일 단독 5/5, 로그를 실행 중 복사하며 돌린 전수 2회차 54/54(api·controller Traceback 0). 하네스가
-  두 프로세스가 살아 있어 tmpdir 를 지워 1회차 원인은 또 못 봤다(그 변경은 placement 만이라 취소 경로와 무관). 다음에 재현을 노릴 때는 수기 래퍼가 실행 중 하네스 tmpdir 의 *.log 를 1초마다 복사해 두면 된다(2회차가 그렇게 돌았다).
-  2026-12-25(재실행 겹침 막기 게이트) 또 한 번: 전수 1회차에서 E24 의 Site 쌍 한도 `PUT` 이 500(56 통과·1 실패·1 미실행) — 그 파일 단독 두 번 4/4, 로그를 복사하며 돌린 전수 2회차 58/58(Traceback 0). 원인은 이번에도 못 봤다.
+- ~~**e2e 하네스(SQLite) 흔들림·진단 자료 유실**~~ — 해소(2026-12-25, CHANGELOG 「브라우저 e2e 의 간헐 500·컨트롤러 죽음은 SQLite 잠금 승격이었다 — SQLite 트랜잭션을 BEGIN IMMEDIATE 로, 실패하면 서버 로그를 남긴다」).
 - 📝 **근거 컬럼 이전 이미지로 되돌렸을 때**: 옛 이미지는 `failure_evidence` 를 모르므로 그동안 재실행된 항목은 옛 근거를 들고 있을 수 있다 — 새
   이미지에서 다음 종단 때 고쳐진다(`batch_reasons` 모듈 docstring).
 

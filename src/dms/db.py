@@ -244,7 +244,11 @@ class Database:
             # 이 시점 _txn_depth == 0 이라 단독 문장과 같은 규칙을 탄다.
             # 컨트롤러 리스 획득이 정확히 여기서 죽으므로(§1-6) 이 허용이
             # 컨트롤러 무크래시 같은-틱 복구(§2.5)의 실체다.
-            self._run("BEGIN", None)
+            # SQLite(개발·시험)는 IMMEDIATE 다(2026-12-25): 그냥 BEGIN 은 첫 쓰기에서야 쓰기 잠금을 잡는데, 이미 읽은 트랜잭션이
+            # 쓰려는 순간 다른 프로세스가 쓰는 중이면 busy 대기(5초) 없이 바로 「database is locked」 다(서로 기다리는 교착을
+            # 피하려는 SQLite 의 규칙 -- WAL 이어도 같다). e2e 하네스에서 api 는 500, 컨트롤러는 리스 획득에서 종료됐다. 처음부터
+            # 쓰기 잠금을 잡으면 여기서 기다린다. PostgreSQL 은 읽기가 남의 쓰기를 막지 않아 그런 실패가 없다 -- BEGIN 그대로다.
+            self._run("BEGIN IMMEDIATE" if self.dialect == "sqlite" else "BEGIN", None)
             self._txn_depth += 1
             try:
                 yield self
@@ -273,6 +277,10 @@ class Database:
                         # 유실을 성공으로 위장한다(§2.3 yield 이후 금지의 극단).
                         # 다음 호출자를 위한 재연결만 하고 정직하게 던진다.
                         self._reconnect(cause=exc)
+                    elif self.dialect == "sqlite" and self._conn.in_transaction:
+                        # SQLite 는 COMMIT 이 busy 로 실패해도 트랜잭션을 열어 둔다(다른 프로세스의 읽기가 5초 넘게 끝나지 않을
+                        # 때). 닫지 않으면 쥔 잠금과 함께 이 연결의 다음 BEGIN 이 재시작 전까지 모두 실패한다.
+                        self._conn.execute("ROLLBACK")
                     raise
 
 

@@ -49,9 +49,15 @@ export default async function globalTeardown(): Promise<void> {
 
   const healthy = targets.length === 2 && dead.length === 0;
   // 이상이 있었으면 tmpdir(=로그·DB)를 **남긴다** -- 진단 자료를 지우면서
-  // "확인해 보라"고 하는 것은 정리가 아니라 증거 인멸이다.
-  if (healthy && tmpDir && tmpDir.includes("dms-e2e-")) {
+  // "확인해 보라"고 하는 것은 정리가 아니라 증거 인멸이다. 실패한 시나리오도 이상이고, 결과를 모르는 것도 「통과」가 아니다
+  // (failure-flag.ts -- 값이 없으면 모름).
+  const failures = process.env.DMS_E2E_FAILURES;
+  if (healthy && failures === "0" && tmpDir && tmpDir.includes("dms-e2e-")) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  } else if (healthy && tmpDir) {
+    const why = failures === undefined ? "시나리오 결과를 모른다(도중에 멈췄거나, 시나리오를 읽다가 실패했거나, --reporter 로 돌렸다)" : `실패 ${failures}건`;
+    console.log(`[e2e harness] ${why} -- 서버 로그와 DB 를 남겼다(다 보면 지워도 된다): ` +
+      `${tmpDir}/api.log ${tmpDir}/controller.log`);
   }
 
   if (targets.length !== 2) {
