@@ -660,7 +660,8 @@ test("지표 정렬 창 안내 + 검색(filesystem -- SQL): 맞는 수(정확)�
   await userEvent.click(await screen.findByRole("button", { name: "hot 비율 정렬" }));
   expect(await screen.findByText("최근 스캔된 10,000개 안에서 정렬")).toBeInTheDocument();
   await userEvent.type(screen.getByLabelText("경로·PV 이름 검색"), "solo");
-  expect(await screen.findByRole("button", { name: "solo" })).toBeInTheDocument();
+  // 100행이 남은 표에서 역할+이름을 찾는 한 번이 1초 가까이 걸린다 -- 기본 시한(1초)은 전체 시험을 나눠 돌리면 넘긴다
+  expect(await screen.findByRole("button", { name: "solo" }, { timeout: 4000 })).toBeInTheDocument();
   await waitFor(() => expect(screen.queryByText(/개 안에서 정렬/)).toBeNull());
   await userEvent.clear(screen.getByLabelText("경로·PV 이름 검색"));
   await userEvent.type(screen.getByLabelText("경로·PV 이름 검색"), "t");
